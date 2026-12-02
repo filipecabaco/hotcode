@@ -97,6 +97,16 @@ A *new* one is loaded first, before the batch, so nothing that the batch switche
 module that is not there yet, and it is unloaded again if the batch fails. *Replacing* a loaded
 one is blocked: it would unload its library under running processes.)
 
+```elixir
+# what step 6 does for one process, in order (simplified from Hotcode.Loader):
+:sys.suspend(pid)                                   # messages queue, sockets stay open
+:code.prepare_loading(binaries)                     # all or nothing
+:code.finish_loading(prepared)                      # every module switches at once
+:sys.replace_state(pid, &Hotcode.StructMigrator.migrate(&1, changed_structs))
+:sys.change_code(pid, mod, old_vsn, extra)          # your code_change/3, or Hotcode.Versioned
+:sys.resume(pid)
+```
+
 ### 7. Migrate, per process
 
 For each suspended process, in a fixed order: structs in its state that changed shape are

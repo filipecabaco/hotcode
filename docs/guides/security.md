@@ -52,6 +52,56 @@ The signed bytes are the statement exactly as written, prefixed with `hotcode-v1
 HTTP requests use a different prefix (`hotcode-v1-req\n`), so a signature can never be reused
 across the two.
 
+## In practice
+
+A node that trusts two people and needs both for every deploy and rollback:
+
+```elixir
+# config/runtime.exs
+config :hotcode,
+  trusted_keys: [
+    %{name: "alice", public: "QwsIC7hunlG7..."},          # PUBLIC keys only
+    %{name: "bob", public: "8mH2x0Zr1d9..."}
+  ],
+  threshold: 2,
+  audience: "prod",
+  allowed_prefixes: ["MyApp", "Jason"],                   # a patch may touch these, nothing else
+  store_dir: "/var/lib/my_app/hotcode"
+```
+
+```
+mix hotcode.build https://prod:4747 --out patch.hcp --key alice.key
+mix hotcode.sign patch.hcp --key alice.key       # prints what it authorizes, asks first
+mix hotcode.sign patch.hcp --key bob.key         # bob sees the same list, refuses a mismatch
+mix hotcode.push patch.hcp https://prod:4747 --key alice.key
+```
+
+What bob sees before signing (and what a forged envelope cannot hide):
+
+```
+  type:        deploy
+  audience:    prod
+  version:     8f2c1d0
+  expires:     2026-12-02 18:45:00Z
+  app version: jason 1.4.4
+  ACCEPTS:     breaking version changes of jason       <- only if alice passed --accept-major jason
+  replaces:    MyApp.Billing
+  signatures:  1 so far
+```
+
+What each refusal looks like to the caller:
+
+```elixir
+Hotcode.Loader.deploy_binary(envelope_with_one_signature)
+#=> {:error, {:insufficient_signatures, %{required: 2, valid: 1}}}
+
+Hotcode.Loader.deploy_binary(envelope_for_staging)
+#=> {:error, {:wrong_audience, "staging"}}
+
+Hotcode.Loader.deploy_binary(envelope_touching_erlang_ssl)
+#=> {:error, {:policy_denied, [:ssl]}}
+```
+
 ## What the node checks, in order
 
 1. The node is not locked (kill switch) and not in failure lockout.

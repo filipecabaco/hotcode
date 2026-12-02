@@ -180,6 +180,67 @@ pushes checked with no anomaly outside the regression window, the NIF version we
 never restarted), **the 10 Postgres backends opened at the start were still the same 10 at the
 end**, and the table held exactly one row per request the observer saw (18,728 and 18,728).
 
+The code that matters, from the example. The facade, which is the only thing a deploy changes
+to switch NIFs (v1 calls `V1`; v3 ships `V2` and this one line changes):
+
+```elixir
+defmodule Native do
+  @nif Native.Nif.V2          # was Native.Nif.V1
+
+  def hash(binary), do: (Native.Stats.record(); @nif.checksum(binary))
+  def version, do: @nif.version()
+end
+```
+
+The new NIF module, with its Rust library embedded in the beam so the patch carries it:
+
+```elixir
+defmodule Native.Nif.V2 do
+  @on_load :load_nif
+  @so_path Path.expand("../../priv/nif_v2.so", __DIR__)
+  @external_resource @so_path
+  @so File.read!(@so_path)
+
+  def load_nif do                                   # a fresh file every time
+    base = Path.join(System.tmp_dir!(), "edge_nif_v2_#{System.os_time(:microsecond)}")
+    File.write!(base <> ".so", @so)
+    :erlang.load_nif(String.to_charlist(base), 0)
+  end
+
+  def checksum(_binary), do: :erlang.nif_error(:nif_not_loaded)
+  def version, do: :erlang.nif_error(:nif_not_loaded)
+end
+```
+
+```rust
+// native/crates/v2/src/lib.rs
+#[rustler::nif]
+fn checksum(data: rustler::Binary) -> u32 {
+    data.as_slice().iter().fold(0x811c9dc5, |h, b| (h ^ *b as u32).wrapping_mul(0x01000193))
+}
+rustler::init!("Elixir.Native.Nif.V2");
+```
+
+A LiveView holding the shared struct in its assigns, which Hotcode reshapes on every deploy
+without any configuration:
+
+```elixir
+def handle_event("inc", _params, socket) do
+  {counter, reply} = Edge.Counter.bump(socket.assigns.counter, inspect(self()))
+  {:reply, reply, assign(socket, counter: counter)}      # reply arrives in the diff under "r"
+end
+```
+
+And the node's configuration, which is all the demo needs:
+
+```elixir
+config :hotcode,
+  trusted_keys: [%{name: "alice", public: public_key}],
+  audience: "demo",
+  allowed_prefixes: ["Edge", "EdgeWeb", "Native", "Phoenix.LiveView", "Jason"],
+  store_dir: store, server: [port: 4752]
+```
+
 How the pieces fit together:
 
 * **A Rustler NIF cannot be upgraded in place**, so a new version ships as a **new module**

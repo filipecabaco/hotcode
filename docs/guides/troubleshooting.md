@@ -84,6 +84,48 @@ node's operator lists `APP` in `allow_app_restart`. See
 | `{:rollback_unavailable, modules}` | the old binaries were not available when this deploy was made (it was forced) | restart the node onto a known release |
 | `{:lingering_old_code, _}` | as above, found *before* any state was touched | stop the lingering processes, retry |
 
+## Fixes, in code
+
+**A process crashes right after a deploy with a `KeyError` on a field you just added.** Its
+state still has the old shape: Hotcode did not find it. Processes running code under
+`allowed_prefixes` are found by their state; code *outside* it (a library's process holding
+your struct) needs `carriers`:
+
+```elixir
+config :hotcode,
+  allowed_prefixes: ["MyApp", "MyAppWeb"],        # "MyApp" does NOT match "MyAppWeb"
+  carriers: [Bandit.DelegatingHandler]
+```
+
+**The connection supervisor died during a deploy (or just under load).** Connection processes
+restarted after a normal exit count against its restart intensity:
+
+```elixir
+DynamicSupervisor.start_child(
+  MyApp.Sessions,
+  Supervisor.child_spec({MyApp.Session, socket}, restart: :temporary)
+)
+```
+
+**Callers crash for a few milliseconds when a process is swapped or restarted.** Tolerate the gap:
+
+```elixir
+def count(tries \\ 100) do
+  GenServer.call(__MODULE__, :count)
+catch
+  :exit, _ when tries > 0 -> Process.sleep(10); count(tries - 1)
+end
+
+def record, do: GenServer.cast(__MODULE__, :record)    # fire and forget: a gap is harmless
+```
+
+**`:major_bump` blocks a dependency update.** Read the changelog, then say so, in the signed
+statement:
+
+```
+mix hotcode.deploy https://prod:4747 --key alice.key --accept-major jason
+```
+
 ## Common situations
 
 ### Modules outside your prefix are "not shipped"
