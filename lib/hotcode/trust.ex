@@ -1,0 +1,347 @@
+defmodule Hotcode.Trust do
+  @moduledoc """
+  Decides whether a node will run code someone sends it. Everything here is
+  default-deny.
+
+  ## Configuration
+
+      config :hotcode,
+        # Ed25519 PUBLIC keys. No private key or shared secret ever lives on a node.
+        trusted_keys: ["base64-public-key", %{name: "alice", public: "base64..."}],
+        threshold: 2,                      # distinct signers required (two-person rule); default 1
+        audience: "prod-eu",               # must equal the envelope's audience
+        allowed_prefixes: ["MyApp"],       # which modules a patch may touch (required)
+        locked: false                      # kill switch; see Hotcode.lock/0
+
+  With no `trusted_keys`, or no `allowed_prefixes`, every deploy is refused.
+
+  ## What `verify/2` checks, in order
+
+    1. the node is not locked and not in failure lockout (`Hotcode.Guard`)
+    2. `threshold` distinct trusted keys signed the statement (Ed25519)
+    3. the statement is a deploy for this `audience`, inside its time window, with
+       `seq` greater than the last accepted one
+    4. the patch's SHA-256 equals `bundle_sha256` (the signature covers the patch)
+    5. the patch unpacks, and its manifest matches its beams
+    6. **policy**: every module touched must match `allowed_prefixes`, and none may
+       be part of Hotcode, Erlang/OTP or the Elixir standard library
+
+  Step 6 is blast-radius control, not isolation: code you are allowed to deploy can
+  still do anything your application can. What it prevents is a stolen signing key
+  being used to replace `:crypto`, `:ssl`, `:code` or Hotcode's own checks.
+  """
+
+  @core_apps ~w(kernel stdlib elixir compiler crypto erts sasl public_key ssl inets asn1 logger mix iex)a
+
+  # -- keys -----------------------------------------------------------------
+
+  @doc "Generates an Ed25519 key pair. Both are raw 32-byte binaries."
+  def generate_key do
+    {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
+    {pub, priv}
+  end
+
+  @doc "The 32-byte public key belonging to a 32-byte private key."
+  @spec public_from_private(binary()) :: binary()
+  def public_from_private(priv) do
+    {pub, ^priv} = :crypto.generate_key(:eddsa, :ed25519, priv)
+    pub
+  end
+
+  @doc "A short stable id for a public key (first 16 hex chars of its SHA-256)."
+  @spec fingerprint(binary()) :: String.t()
+  def fingerprint(pub), do: pub |> Hotcode.Hash.sha256() |> binary_part(0, 16)
+
+  @doc "Reads a private key written by `mix hotcode.gen_key`."
+  def read_private_key!(path) do
+    # never let a malformed file put its contents into an error message or CI log
+    with {:ok, text} <- File.read(path),
+         [header, b64 | _] <- String.split(text, ~r/\r?\n/, trim: true),
+         "hotcode-ed25519-private" <- String.trim(header),
+         {:ok, key} <- Base.decode64(String.trim(b64)),
+         32 <- byte_size(key) do
+      key
+    else
+      _ -> raise ArgumentError, "#{path} is not a valid hotcode private key file"
+    end
+  end
+
+  @doc "The configured trusted keys as `%{fingerprint => {public_key, name}}`."
+  @spec trusted_keys() :: %{String.t() => {binary(), String.t() | nil}}
+  def trusted_keys do
+    Application.get_env(:hotcode, :trusted_keys, [])
+    |> Enum.map(fn
+      %{public: b64} = k -> {Base.decode64!(b64), Map.get(k, :name)}
+      b64 when is_binary(b64) -> {Base.decode64!(b64), nil}
+    end)
+    |> Map.new(fn {pub, name} -> {fingerprint(pub), {pub, name}} end)
+  end
+
+  @doc "Distinct signers required for a deploy or rollback (`config :hotcode, :threshold`, default 1)."
+  def threshold, do: Application.get_env(:hotcode, :threshold, 1)
+
+  @doc "The environment name every signed statement must carry."
+  def audience, do: Application.get_env(:hotcode, :audience)
+
+  @doc "Are keys and `allowed_prefixes` configured? Until they are, every deploy is refused."
+  @spec configured?() :: boolean()
+  def configured? do
+    trusted_keys() != %{} and Application.get_env(:hotcode, :allowed_prefixes, []) != []
+  end
+
+  # -- request authentication (HTTP) ------------------------------------------
+
+  @doc """
+  Header values `{fingerprint, signature_b64, body_length, body_sha256}` for a request
+  bound to `nonce`, a challenge issued by THE node being called
+  (`Hotcode.Guard.issue_nonce/0`). The signature covers the body's length and hash, so
+  the server can check it BEFORE reading the body: a caller without a trusted key never
+  makes the node buffer anything. Only that node can have issued the nonce and it is
+  used up on first use, so the request cannot be replayed or aimed at another node.
+  """
+  def sign_request(private_key, nonce, method, path, body) do
+    len = byte_size(body)
+    sha = Hotcode.Hash.sha256(body)
+
+    sig =
+      :crypto.sign(:eddsa, :none, request_message(nonce, method, path, len, sha), [
+        private_key,
+        :ed25519
+      ])
+
+    {fingerprint(public_from_private(private_key)), Base.encode64(sig), len, sha}
+  end
+
+  @doc "Verifies the signature over the CLAIMED body length and hash, then uses the nonce up."
+  def verify_request(fp, sig_b64, nonce, method, path, len, sha) do
+    with {:ok, {pub, name}} <- Map.fetch(trusted_keys(), fp) |> tag(:unknown_key),
+         {:ok, sig} <- Base.decode64(sig_b64 || ""),
+         true <-
+           (is_binary(nonce) and is_integer(len) and is_binary(sha)) or {:error, :bad_request},
+         true <-
+           :crypto.verify(:eddsa, :none, request_message(nonce, method, path, len, sha), sig, [
+             pub,
+             :ed25519
+           ]) or {:error, :bad_signature},
+         :ok <- Hotcode.Guard.consume_nonce(nonce) do
+      {:ok, name || fp}
+    else
+      {:error, _} = e -> e
+      _ -> {:error, :bad_request_auth}
+    end
+  end
+
+  defp request_message(nonce, method, path, len, sha),
+    do: "hotcode-v1-req\n#{nonce}\n#{String.upcase(to_string(method))}\n#{path}\n#{len}\n#{sha}"
+
+  defp tag(:error, reason), do: {:error, reason}
+  defp tag({:ok, v}, _), do: {:ok, v}
+
+  # -- envelope verification ------------------------------------------------
+
+  @doc """
+  Verifies an envelope. Options: `:last_seq` (reject `seq` at or below it),
+  `:mode` (`:deploy` default; `:plan` skips the replay check; `:stored` re-checks a
+  patch read back from disk: signatures, hash and policy, but not time or replay).
+  """
+  def verify(envelope_binary, opts \\ []) do
+    mode = Keyword.get(opts, :mode, :deploy)
+    now = Keyword.get_lazy(opts, :now, fn -> System.os_time(:millisecond) end)
+
+    with :ok <- ready(),
+         :ok <- check_size(envelope_binary),
+         {:ok, env} <- Hotcode.Envelope.unpack(envelope_binary),
+         {:ok, signers} <- check_signatures(env, mode),
+         {:ok, st} <- parse_statement(env.statement, "deploy"),
+         :ok <- check_statement(st, mode, now, Keyword.get(opts, :last_seq, 0)),
+         :ok <- check_bundle_hash(env.bundle, st),
+         {:ok, bundle} <- Hotcode.Bundle.unpack(env.bundle),
+         :ok <- check_version(bundle, st),
+         :ok <- check_policy(bundle) do
+      {:ok, %{bundle | trust: :verified},
+       %{
+         statement: st,
+         seq: st["seq"],
+         signers: signers,
+         force: st["force"] == true,
+         restart_apps: st["restart_apps"] || [],
+         accept_major: st["accept_major"] || []
+       }}
+    end
+  end
+
+  @doc """
+  Verifies a signed rollback (see `Hotcode.Envelope.build_rollback/1`). Same
+  signature threshold, audience, expiry and replay rules as a deploy.
+  Options: `:last_seq`, `:now`.
+  """
+  def verify_rollback(envelope_binary, opts \\ []) do
+    now = Keyword.get_lazy(opts, :now, fn -> System.os_time(:millisecond) end)
+
+    with :ok <- ready(),
+         :ok <- check_size(envelope_binary),
+         {:ok, env} <- Hotcode.Envelope.unpack(envelope_binary),
+         {:ok, signers} <- check_signatures(env, :deploy),
+         {:ok, st} <- parse_statement(env.statement, "rollback"),
+         :ok <- check_statement(st, :deploy, now, Keyword.get(opts, :last_seq, 0)) do
+      {:ok,
+       %{statement: st, seq: st["seq"], signers: signers, target_version: st["target_version"]}}
+    end
+  end
+
+  @max_envelope 64 * 1024 * 1024
+  defp check_size(bin) when byte_size(bin) <= @max_envelope, do: :ok
+  defp check_size(_), do: {:error, :too_large}
+
+  @doc "Is this key fingerprint trusted? Cheap pre-check before reading a request body."
+  def known_key?(fp), do: is_binary(fp) and Map.has_key?(trusted_keys(), fp)
+
+  defp ready do
+    cond do
+      trusted_keys() == %{} ->
+        {:error, {:not_configured, "set config :hotcode, trusted_keys (see mix hotcode.gen_key)"}}
+
+      Application.get_env(:hotcode, :allowed_prefixes, []) == [] ->
+        {:error, {:not_configured, "set config :hotcode, allowed_prefixes"}}
+
+      Application.get_env(:hotcode, :audience) == nil ->
+        {:error, {:not_configured, "set config :hotcode, audience"}}
+
+      true ->
+        :ok
+    end
+  end
+
+  # a dry run only needs proof that a trusted person asked; a deploy needs the threshold
+  defp check_signatures(env, mode) do
+    required = if mode == :plan, do: 1, else: threshold()
+    keys = trusted_keys()
+
+    signers =
+      for %{"fp" => fp, "sig" => sig} <- env.signatures,
+          is_binary(fp) and is_binary(sig),
+          {:ok, {pub, name}} <- [Map.fetch(keys, fp)],
+          {:ok, raw} <- [Base.decode64(sig)],
+          :crypto.verify(:eddsa, :none, Hotcode.Envelope.signed_message(env.statement), raw, [
+            pub,
+            :ed25519
+          ]),
+          uniq: true,
+          do: name || fp
+
+    if length(signers) >= required,
+      do: {:ok, signers},
+      else: {:error, {:insufficient_signatures, %{valid: length(signers), required: required}}}
+  end
+
+  # Types are validated here, once, so nothing downstream can crash on a field that
+  # is signed but has the wrong shape.
+  defp parse_statement(bytes, type) do
+    with {:ok, %{"v" => 1, "type" => ^type} = st} <- JSON.decode(bytes),
+         true <- is_binary(st["audience"]),
+         true <-
+           is_integer(st["seq"]) and is_integer(st["issued_at"]) and is_integer(st["expires_at"]),
+         # seq IS the issue time. An arbitrary value could be used to push the node's
+         # replay counter to the sky and block every later deploy and rollback.
+         true <- st["seq"] == st["issued_at"],
+         true <- type_fields_ok?(type, st) do
+      {:ok, st}
+    else
+      _ -> {:error, :bad_statement}
+    end
+  end
+
+  defp type_fields_ok?("rollback", st), do: is_binary(st["target_version"])
+
+  defp type_fields_ok?("deploy", st) do
+    is_binary(st["version"]) and is_binary(st["bundle_sha256"]) and
+      (is_nil(st["force"]) or is_boolean(st["force"])) and base_ok?(st["base"]) and
+      restart_ok?(st["restart_apps"]) and restart_ok?(st["accept_major"])
+  end
+
+  defp restart_ok?(nil), do: true
+  defp restart_ok?(apps) when is_list(apps), do: Enum.all?(apps, &is_binary/1)
+  defp restart_ok?(_), do: false
+
+  defp base_ok?(nil), do: true
+
+  defp base_ok?(base) when is_map(base),
+    do: Enum.all?(base, fn {k, v} -> is_binary(k) and (is_nil(v) or is_binary(v)) end)
+
+  defp base_ok?(_), do: false
+
+  defp check_statement(st, mode, now, last_seq) do
+    cond do
+      st["audience"] != audience() ->
+        {:error, {:wrong_audience, st["audience"]}}
+
+      mode == :stored ->
+        :ok
+
+      not is_integer(st["expires_at"]) or now > st["expires_at"] ->
+        {:error, :expired}
+
+      not is_integer(st["issued_at"]) or st["issued_at"] > now + 60_000 ->
+        {:error, :issued_in_the_future}
+
+      mode == :deploy and not (is_integer(st["seq"]) and st["seq"] > last_seq) ->
+        {:error, {:replayed_or_stale, last_seq}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_bundle_hash(nil, _st), do: {:error, :malformed_envelope}
+
+  defp check_bundle_hash(bundle, st) do
+    if Hotcode.Hash.file(bundle) == st["bundle_sha256"],
+      do: :ok,
+      else: {:error, :bundle_hash_mismatch}
+  end
+
+  defp check_version(bundle, st),
+    do: if(bundle.version == st["version"], do: :ok, else: {:error, :version_mismatch})
+
+  # -- policy ---------------------------------------------------------------
+
+  defp check_policy(bundle) do
+    touched = Map.keys(bundle.modules) ++ bundle.removed
+    prefixes = Application.get_env(:hotcode, :allowed_prefixes, [])
+    core = core_modules()
+
+    denied = for m <- touched, denied?(m, prefixes, core), do: m
+    if denied == [], do: :ok, else: {:error, {:policy_denied, Enum.sort(denied)}}
+  end
+
+  @doc """
+  Would the module policy let a patch touch `mod`? The same rule the node applies,
+  exposed so `mix hotcode.build` can leave out what the node would refuse anyway.
+  """
+  def module_allowed?(mod, prefixes), do: not denied?(mod, prefixes, core_modules())
+
+  defp denied?(mod, prefixes, core) do
+    name = module_name(mod)
+
+    String.starts_with?(name, "Hotcode") or MapSet.member?(core, mod) or
+      not Enum.any?(prefixes, &prefix_match?(name, &1))
+  end
+
+  defp prefix_match?(name, prefix) do
+    if String.ends_with?(prefix, "*"),
+      do: String.starts_with?(name, String.trim_trailing(prefix, "*")),
+      else: name == prefix or String.starts_with?(name, prefix <> ".")
+  end
+
+  defp module_name(mod), do: mod |> Atom.to_string() |> String.replace_prefix("Elixir.", "")
+
+  defp core_modules do
+    allowed = Application.get_env(:hotcode, :allow_core_overrides, [])
+
+    for app <- @core_apps,
+        mod <- Application.spec(app, :modules) || [],
+        mod not in allowed,
+        into: MapSet.new(),
+        do: mod
+  end
+end

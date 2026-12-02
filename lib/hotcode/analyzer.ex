@@ -1,0 +1,188 @@
+defmodule Hotcode.Analyzer do
+  @moduledoc """
+  Preflight checks: looks at what a patch changes and flags the cases hot loading
+  cannot or should not handle.
+
+  Each finding is `%{severity: :block | :warn | :info, module: mod | nil, code: atom, message: binary}`.
+  `:block` findings abort the deploy unless it is forced.
+
+  | code | severity | why |
+  |---|---|---|
+  | `:otp_mismatch` | block | beams from another OTP release may not load |
+  | `:elixir_mismatch` | warn | stdlib/consolidated protocol layout may differ |
+  | `:self_upgrade` | block | the loader cannot replace itself while running |
+  | `:nif` | block, warn if the module is new | replacing a NIF library is unsafe (processes die on purge); a NEW module replaces nothing |
+  | `:on_load` | block, warn if the module is new | `@on_load` runs on every load; same distinction |
+  | `:application_callback` | block | `Application.start/2` does not run again, so the change would not apply |
+  | `:dependency_bump` | info, warn (pre-release) | an application changes version by semver patch/minor, see `Hotcode.Semver` |
+  | `:major_bump` | block, warn if the signers accepted it | a major bump, a downgrade or a non-semver version of an application: breaking by contract |
+  | `:supervisor` | warn | child specs are updated for restarts, running children are not started/stopped |
+  """
+
+  @doc """
+  Options: `:versions` (`%{app => version}` the node runs) and `:accept_major` (application
+  names the signers accepted a major bump of).
+  """
+  @spec run(Hotcode.Bundle.t(), [module()], [module()], keyword()) :: [map()]
+  def run(bundle, changed, removed, opts \\ []) do
+    version_findings(bundle) ++
+      bump_findings(bundle, opts) ++
+      load_findings(bundle, changed) ++
+      Enum.flat_map(changed, &module_findings(&1, bundle.modules[&1].binary)) ++
+      Enum.flat_map(removed, fn mod ->
+        [finding(:info, mod, :removed, "#{inspect(mod)} will be unloaded")]
+      end)
+  end
+
+  defp bump_findings(bundle, opts) do
+    running = Keyword.get(opts, :versions, %{})
+    accepted = Keyword.get(opts, :accept_major, [])
+
+    for {app, to} <- Enum.sort(bundle.versions),
+        from = running[app],
+        kind = Hotcode.Semver.classify(from, to),
+        kind != :same do
+      msg = "#{app} #{from} -> #{to} (#{kind})"
+
+      cond do
+        Hotcode.Semver.needs_acceptance?(kind) and app in accepted ->
+          finding(:warn, nil, :major_bump, msg <> "; the signers accepted this")
+
+        Hotcode.Semver.needs_acceptance?(kind) ->
+          finding(
+            :block,
+            nil,
+            :major_bump,
+            msg <> ": breaking by semver; the signers must accept it (--accept-major #{app})"
+          )
+
+        kind == :prerelease ->
+          finding(
+            :warn,
+            nil,
+            :dependency_bump,
+            msg <> ": a pre-release carries no stability promise"
+          )
+
+        true ->
+          finding(:info, nil, :dependency_bump, msg)
+      end
+    end
+  end
+
+  def blocking(findings), do: Enum.filter(findings, &(&1.severity == :block))
+
+  defp version_findings(bundle) do
+    otp =
+      if bundle.otp && bundle.otp != System.otp_release(), do: [otp_mismatch(bundle)], else: []
+
+    elixir =
+      if bundle.elixir && minor(bundle.elixir) != minor(System.version()) do
+        [
+          finding(
+            :warn,
+            nil,
+            :elixir_mismatch,
+            "built with Elixir #{bundle.elixir}, node runs #{System.version()}"
+          )
+        ]
+      else
+        []
+      end
+
+    otp ++ elixir
+  end
+
+  defp otp_mismatch(bundle) do
+    finding(
+      :block,
+      nil,
+      :otp_mismatch,
+      "built with OTP #{bundle.otp}, node runs OTP #{System.otp_release()}"
+    )
+  end
+
+  # @on_load is not recorded in any beam chunk, so ask the loader itself: it
+  # refuses on_load modules in atomic loading, and refuses beams it cannot read.
+  # prepare_loading has no side effects; the prepared code is just discarded.
+  defp load_findings(bundle, changed) do
+    entries = for m <- changed, do: {m, ~c"hotcode://#{m}", bundle.modules[m].binary}
+
+    case :code.prepare_loading(entries) do
+      {:ok, _discarded} ->
+        []
+
+      {:error, errors} ->
+        for {mod, reason} <- errors do
+          case reason do
+            :on_load_not_allowed ->
+              native_finding(mod, :on_load, "#{inspect(mod)} has an @on_load hook")
+
+            other ->
+              finding(
+                :block,
+                mod,
+                :unloadable,
+                "#{inspect(mod)} cannot be loaded: #{inspect(other)}"
+              )
+          end
+        end
+    end
+  end
+
+  # Replacing a loaded module that has @on_load or a NIF is dangerous: the old library is
+  # unloaded when the old code is purged, and processes running it die. Adding a NEW such
+  # module replaces nothing, so it is safe (this is the pattern for Rustler, which cannot
+  # upgrade a library in place: ship each version as a new module and switch a facade).
+  defp native_finding(mod, code, message) do
+    if :code.is_loaded(mod) == false do
+      finding(
+        :warn,
+        mod,
+        code,
+        message <> "; it is a NEW module, so nothing is replaced and no restart is needed"
+      )
+    else
+      finding(:block, mod, code, message)
+    end
+  end
+
+  defp minor(version), do: version |> String.split(".") |> Enum.take(2) |> Enum.join(".")
+
+  defp module_findings(mod, binary) do
+    {:ok, {_, chunks}} = :beam_lib.chunks(binary, [:attributes, :imports])
+    attrs = chunks[:attributes]
+    imports = chunks[:imports]
+    behaviours = List.wrap(attrs[:behaviour]) ++ List.wrap(attrs[:behavior])
+
+    [
+      if String.starts_with?(Atom.to_string(mod), "Elixir.Hotcode.") do
+        finding(:block, mod, :self_upgrade, "#{inspect(mod)} belongs to Hotcode itself")
+      end,
+      if {:erlang, :nif_error, 1} in imports or {:erlang, :load_nif, 2} in imports do
+        native_finding(mod, :nif, "#{inspect(mod)} contains a NIF")
+      end,
+      if Application in behaviours do
+        finding(
+          :block,
+          mod,
+          :application_callback,
+          "#{inspect(mod)} is an Application callback; start/2 will not run again"
+        )
+      end,
+      if Supervisor in behaviours or :supervisor in behaviours do
+        finding(
+          :warn,
+          mod,
+          :supervisor,
+          "#{inspect(mod)} is a Supervisor: child specs update for future restarts, running children are not started or stopped"
+        )
+      end
+    ]
+    |> Enum.reject(&is_nil/1)
+  end
+
+  @doc false
+  def finding(severity, module, code, message),
+    do: %{severity: severity, module: module, code: code, message: message}
+end

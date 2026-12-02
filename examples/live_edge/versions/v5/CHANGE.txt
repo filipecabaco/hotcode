@@ -1,0 +1,1 @@
+the fixed release: the count also lives in `cents` (a change of meaning, migrated safely)

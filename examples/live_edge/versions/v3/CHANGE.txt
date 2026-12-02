@@ -1,0 +1,1 @@
+the NIF is upgraded (Rust v1 -> v2) as a NEW module next to the old one, and a new Postgres column is read: no restart, no socket touched

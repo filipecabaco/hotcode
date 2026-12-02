@@ -1,0 +1,1 @@
+baseline: a counter, replying `v1 n=N`

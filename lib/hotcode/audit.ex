@@ -1,0 +1,50 @@
+defmodule Hotcode.Audit do
+  @moduledoc """
+  Every deploy attempt, accepted or refused, leaves a trace in three places:
+
+    * `Logger` at `:notice`
+    * telemetry `[:hotcode, :audit]` (measurements `%{}`, metadata `%{event:, ...}`)
+      so you can alert on `:rejected` / `:lockout`
+    * an append-only JSON-lines file, `audit.log` in `:store_dir`, when configured
+
+  Events: `:deployed`, `:rolled_back`, `:rejected`, `:failed`, `:lockout`, `:locked`.
+  """
+
+  require Logger
+
+  @doc """
+  Records one event. `opts[:file]` (default `true`) controls the `audit.log` entry; it is
+  `false` for unauthenticated noise that anyone could use to grow the file.
+  """
+  @spec record(atom(), map(), keyword()) :: :ok
+  def record(event, meta \\ %{}, opts \\ []) do
+    meta =
+      Map.merge(
+        %{event: event, node: node(), at: DateTime.utc_now() |> DateTime.to_iso8601()},
+        meta
+      )
+
+    Logger.notice("hotcode audit: #{inspect(meta)}")
+    :telemetry.execute([:hotcode, :audit], %{}, meta)
+    # unauthenticated noise (anyone can send garbage) must not grow the file
+    if Keyword.get(opts, :file, true), do: write(meta)
+    :ok
+  end
+
+  defp write(meta) do
+    with dir when is_binary(dir) <- Hotcode.Store.dir() do
+      File.mkdir_p!(dir)
+      line = meta |> Map.new(fn {k, v} -> {k, printable(v)} end) |> JSON.encode!()
+      File.write(Path.join(dir, "audit.log"), line <> "\n", [:append])
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp printable(v) when is_binary(v) or is_number(v) or is_boolean(v) or is_nil(v), do: v
+  defp printable(v) when is_atom(v), do: Atom.to_string(v)
+  defp printable(v) when is_list(v), do: Enum.map(v, &printable/1)
+  defp printable(v), do: inspect(v)
+end

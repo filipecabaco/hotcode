@@ -1,0 +1,18 @@
+# build output
+/_build/
+/deps/
+/doc/
+/cover/
+*.ez
+erl_crash.dump
+*.beam
+
+# native libraries built by the examples
+**/native/priv/*.so
+**/native/priv/*.dylib
+**/native/crates/*/target/
+
+# local tooling / secrets
+.expert/
+.elixir_ls/
+*.key

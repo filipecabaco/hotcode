@@ -1,0 +1,125 @@
+# Troubleshooting
+
+Every refusal Hotcode makes names its reason. This guide lists them, what each means and what
+to do. Reasons appear in the output of `mix hotcode.*`, in `{:error, reason}` tuples from the
+API, and in the audit log.
+
+## First checks
+
+```
+mix hotcode.status TARGET --key alice.key
+mix hotcode.deploy TARGET --key alice.key --dry-run
+```
+
+`status` shows the deployed version, history and `accepting`. `--dry-run` shows the plan and
+every analyzer finding without changing anything.
+
+## Authorization errors
+
+| reason | meaning | fix |
+|---|---|---|
+| `{:not_configured, _}` | the node has no `trusted_keys`, `allowed_prefixes` or `audience` | set all three (see [Getting started](getting-started.md#3-configure-the-node)) |
+| `{:insufficient_signatures, %{valid: n, required: m}}` | fewer than `threshold` *distinct trusted* keys signed | have the missing signers run `mix hotcode.sign`; check each key is in `trusted_keys` |
+| `{:wrong_audience, name}` | the patch was built for another environment | build against the right node, or fix `audience` |
+| `:expired` | the patch is older than its window (15 min) | rebuild; use `--ttl-minutes` if review takes longer |
+| `:issued_in_the_future` | the signer's clock is more than a minute ahead | fix the clock |
+| `{:replayed_or_stale, last_seq}` | the node already accepted this patch or a later one | rebuild; a patch can only be applied once |
+| `:bad_statement`, `:malformed_envelope`, `{:bad_envelope, _}` | not a valid envelope | rebuild with `mix hotcode.build` |
+| `:bundle_hash_mismatch` | the patch does not match what was signed | someone modified the file; rebuild and re-sign |
+| `:version_mismatch` | the patch version differs from the signed version | rebuild |
+| `:too_large` | the envelope or its contents exceed the size cap | ship less in one patch |
+| `{:policy_denied, modules}` | the patch touches modules outside `allowed_prefixes`, or core/Hotcode modules | allow the prefix, or do not patch those modules |
+| `{:base_mismatch, modules}` | the node runs different code than the patch was built against | rebuild against the node as it is now (someone else deployed, or a node is out of step) |
+| `{:unbound_modules, modules}` | the signed `base` does not cover every module the patch touches | rebuild with `mix hotcode.build` |
+| `:locked` | the kill switch is engaged | `Hotcode.unlock/0` once safe |
+| `{:locked_out, ms}` | too many rejected envelopes | wait, or `Hotcode.unlock/0` |
+| `:unsigned_patch_rejected` | an unsigned bundle was handed to the loader (API use) | sign it, or use the tasks |
+| `401` over HTTP, no detail | deliberate: every authentication failure looks identical | check the key is trusted, the URL, and that the request was made with `--key` |
+
+## Analyzer findings
+
+`{:error, {:blocked, findings}}` lists findings with severity `:block`. Each has a `code`:
+
+| code | severity | meaning | what to do |
+|---|---|---|---|
+| `:otp_mismatch` | block | built with a different OTP than the node runs | build with the node's OTP |
+| `:elixir_mismatch` | warn | different Elixir minor version | build with the node's Elixir |
+| `:self_upgrade` | block | the patch touches Hotcode itself | upgrade Hotcode with a normal rolling deploy |
+| `:nif` | **warn** if the module is new, **block** if it replaces a loaded one | a module contains a NIF | a new one needs nothing (this is how a [side-by-side NIF](restart-free.md#nifs-ship-a-new-module-beside-the-old-one) ships). Replacing one: in-place application restart (below), or a rolling restart |
+| `:on_load` | warn if new, block if replacing | a module has `@on_load` | same |
+| `:dependency_bump` | info, warn for a pre-release | an application changes version by semver patch or minor | informational |
+| `:major_bump` | block, warn if accepted | a major bump, a `0.x` minor bump, a downgrade or a non-semver version | read the changelog, then `--accept-major APP` at build time, see [dependency bumps](operations.md#dependency-bumps) |
+| `:application_callback` | block | an `Application` callback changed; `start/2` will not run again | same |
+| `:unloadable` | block | a beam cannot be loaded on this node | usually an OTP mismatch; rebuild |
+| `:no_rollback_binary` | block | the beam on disk differs from the one loaded, so rollback could not be guaranteed | deploy from a *different* build directory than the node runs from, or restart the node onto a known release |
+| `:supervisor` | warn | a supervisor's child specs changed | see [restart-free replacement](restart-free.md#supervision-reconciliation) |
+| `:removed` | info | a module will be unloaded | informational |
+
+**Blocks that need a restart can be lifted** for a *replaced* `:nif`, `:on_load` and
+`:application_callback` if *both* the signers pass `--restart-app APP` at build time and the
+node's operator lists `APP` in `allow_app_restart`. See
+[In-place application restart](restart-free.md#in-place-application-restart). A signed
+`--force` overrides any block, which is almost never what you want.
+
+## Deploy-time failures
+
+| reason | meaning | what to do |
+|---|---|---|
+| `{:lingering_old_code, %{module => pids}}` | processes still run a displaced version of a module, so the old slot cannot be purged. A hard purge would kill them | stop those processes. Typical causes: a plain `spawn` loop that never makes a remote call, or a fun stored in state or ETS that points at old code |
+| `{:migration_failed, %{...}}` | a process could not migrate. `reverted`, `killed` and `code_restored` say what was undone | fix `migrate/2` or `code_change/3`; reproduce with the state of the `failed` process |
+| `{:load_failed, reasons}` | the VM refused to load the new beams | usually an OTP mismatch or a corrupt beam |
+| `{:vetoed_by_hook, hook, reason}` | your `before_deploy/1` said no | resolve what the hook checks, retry |
+| `{:suspend_failed, pid, reason}` | a process did not respond to `:sys.suspend` in time. Nothing was changed | the process is blocked inside a call; find out why, or deploy at a quieter moment. If a `carriers` entry matches processes that wait on the deploy itself, the deploy can never finish: Hotcode excludes its own endpoint's processes, but your own request-handling processes must not be carriers |
+| `{:app_restart_refused, app, reason}` | an in-place restart was not allowed or possible | `{:not_permitted, ..}` the operator did not allow it; `{:has_dependents, ..}` another running app needs it; `{:has_included_applications, ..}` |
+| `{:app_restart_failed, app, reason}` | the new code could not start the app; **the deploy was undone** | fix `start/2` |
+| `{:app_restart_failed, app, reason, :undo_incomplete, _}` | the undo could not finish; **the node is locked** | follow the [runbook](operations.md#a-node-is-locked-node_locked-or-accepting-false-in-status) |
+| `{:crashed, %{code_restored: bool}}` | an exception mid-deploy | read the Logger output for the stacktrace; if `code_restored: false` the node is locked |
+
+## Rollback failures
+
+| reason | meaning | what to do |
+|---|---|---|
+| `:nothing_to_roll_back` | the node has no hot-deployed version | nothing to do |
+| `{:rollback_target_mismatch, %{asked:, running:}}` | the signed rollback names a different version than the node runs | someone deployed since; re-issue the rollback against the current version |
+| `{:rollback_unavailable, modules}` | the old binaries were not available when this deploy was made (it was forced) | restart the node onto a known release |
+| `{:lingering_old_code, _}` | as above, found *before* any state was touched | stop the lingering processes, retry |
+
+## Common situations
+
+### Modules outside your prefix are "not shipped"
+
+`mix hotcode.build` prints `not shipped: N module(s) differ but are outside the node's
+allowed_prefixes`. This usually means a dependency built in a different directory than the
+running release: rebar3 builds embed `?FILE`, so the beams differ byte for byte though
+nothing changed. It is harmless: those modules are left out. If you *do* intend to patch a
+dependency, add its prefix to `allowed_prefixes` and build in the same path as the release.
+
+### "Nothing to deploy" although I changed code
+
+The node already runs this build, or the only differences are outside `allowed_prefixes`
+(printed as *not shipped*). Check you built with the same `MIX_ENV` as the release.
+
+### The deploy is refused with `:no_rollback_binary` on a dev node
+
+You deployed from the directory the node runs from. The `mix compile` that preceded the
+deploy overwrote the beams on disk, so the code on disk no longer equals what is loaded and a
+rollback could not restore the old code. Run the node from one directory and deploy from
+another (the `tcp_counter` example does exactly this).
+
+### `base_mismatch` right after a successful deploy
+
+You are deploying the same envelope twice, or deploying a patch built before someone else's
+deploy. Rebuild: the patch is only valid on top of the exact code it was built against.
+
+### A node did not pick up a deploy after restarting
+
+Check `store_dir` is set and writable, that the node's `audit.log` shows `persist_failed`, and
+that the stored patch still fits the release: a release that has moved past it discards the
+patch at boot (the log says `no_longer_fits_this_release`).
+
+### Connections dropped during a deploy
+
+Hotcode itself does not close sockets. Check whether the process that owned the socket was one
+of the ones replaced (`Hotcode.Swap`, child spec change, application restart) and whether it was
+refused for handoff (see the `lost` list in the report and [what can be handed
+off](restart-free.md#what-can-be-handed-off)).

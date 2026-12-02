@@ -1,0 +1,1 @@
+`history` is DROPPED (automatic) and `born` is added (`migrate(9, _)` decides what old connections get)

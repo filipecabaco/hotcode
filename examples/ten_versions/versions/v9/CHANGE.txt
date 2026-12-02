@@ -1,0 +1,1 @@
+the Ticker's child spec changes (50 ms, was 200): swapped, its tick count kept
