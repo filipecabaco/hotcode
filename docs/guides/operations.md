@@ -88,6 +88,10 @@ and emitted as telemetry only.
 | `[:hotcode, :rollback]` | `duration_ms` | `version`, `result` |
 | `[:hotcode, :audit]` | none | everything in the audit entry |
 
+Cluster convergence adds `[:hotcode, :cluster, :diverged]`, `:converged`, `:node_down`,
+`:cannot_converge`, `:converge_failed` and `:auto_rollback`, described in
+[Clusters](clusters.md#every-node-watches-the-cluster).
+
 ```elixir
 # an exported function, not a closure: telemetry detaches a handler whose module a deploy replaced
 :telemetry.attach("hotcode-alerts", [:hotcode, :audit], &MyApp.Alerts.handle/4, nil)
@@ -156,7 +160,7 @@ node 1: deploy ─▶ settle ─▶ health check ✓ ─▶ node 2: deploy ─�
   compatible across both, and a format change takes three releases (readers, then writers
   gated by `Hotcode.Cluster.applied?/1` and `--requires`, then cleanup). See
   [Clusters and mixed versions](clusters.md).
-* `--local` deploys only to the node that answers, which is a reasonable canary.
+* `--local` deploys only to the node that answers, which works as a canary.
 
 ## Dependency bumps
 

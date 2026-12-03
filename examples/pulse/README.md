@@ -1,8 +1,8 @@
 # pulse: moving a live Phoenix app between versions, and proving nothing broke
 
 A small Phoenix app with **Phoenix Channels** (a websocket, `room:lobby`), **Ecto/Postgres**, a
-**Rust NIF**, a **raw TCP feed** and a **second OTP application**, and its next nine versions
-inside it (`versions/vN`). You move the running node forward and back with the real `mix
+**Rust NIF**, a **raw TCP feed** with an **ETS table** and a **second OTP application**, and its
+next eleven versions inside it (`versions/vN`). You move the running node forward and back with the real `mix
 hotcode.*` tasks, while a separate **bench and liveness checker** hammers it and verifies every
 answer. The node needs **two signatures** (alice and bob) for every deploy and every rollback.
 
@@ -38,7 +38,9 @@ elixir ctl.exs maintenance off
 elixir ctl.exs up                 # v8: a new supervisor child, started by the deploy; nothing uses it yet
 elixir ctl.exs up                 # v9: the child is used; the TCP feed's process is REPLACED, its connections kept
 elixir ctl.exs up                 # v10: two people sign; the stats application is restarted IN PLACE
-elixir ctl.exs goto 3             # down x4: v9, v8, v6, v3 (each undone, the tree and the app included)
+elixir ctl.exs up                 # v11: the feed's ETS rows are rewritten; signed with --requires
+elixir ctl.exs up                 # v12: REFUSED by the node (its table could not be rolled back)
+elixir ctl.exs goto 3             # down x5: v10, v9, v8, v6, v3 (each undone, the rows, the tree and the app included)
 ```
 
 Then q in terminal 2 (the checker's verdict), and in terminal 1:
@@ -74,11 +76,28 @@ system temp directory; nothing touches a database you already run. `ctl.exs` kee
 say. Every `up` is
 
 ```
-mix hotcode.deploy http://127.0.0.1:4752 --key WORK/keys/alice.key --key WORK/keys/bob.key
+mix hotcode.deploy http://127.0.0.1:4752 --json --key WORK/keys/alice.key --key WORK/keys/bob.key
 ```
 
 and every `down` is `mix hotcode.rollback` with the same two keys: holding both keys in one place
-is a shortcut for the demo. v10 goes the way two people would, one step at a time:
+is a shortcut for the demo. With `--json` the last line of the output is the result as JSON, and
+the exit code says what happened (see the [CI guide](../../docs/guides/ci.md#exit-codes-and---json)).
+`up` prints both:
+
+```
+  --json: exit 0, ok true, status deployed                               # deployed
+  --json: exit 4, ok false, error.kind refused (exit_code 4)             # refused before anything was loaded (the veto)
+  --json: exit 5, ok false, error.kind failed (exit_code 5)              # loaded, then put back (v4, v5, v12)
+```
+
+v11 is deployed twice, with `--requires`, which names releases that must be live on the node:
+
+```
+mix hotcode.deploy http://127.0.0.1:4752 --json --requires V7_PATCH --key ... --key ...    # refused: requires_not_applied
+mix hotcode.deploy http://127.0.0.1:4752 --json --requires V10_PATCH --key ... --key ...   # deployed
+```
+
+v10 goes the way two people would, one step at a time:
 
 ```
 mix hotcode.build http://127.0.0.1:4752 --out WORK/v10.hcp --key WORK/keys/alice.key
@@ -94,72 +113,91 @@ mix hotcode.push WORK/v10.hcp http://127.0.0.1:4752 --key WORK/keys/alice.key   
 
 (`--yes` skips the question `mix hotcode.sign` asks a person after showing what the signature
 authorizes.) `maintenance on|off` creates and removes `WORK/MAINTENANCE`, the file the node's
-hook looks at. `restart` kills the node's VM by its pid and runs `mix run --no-halt` again in the
-same checkout, which still holds v1 on disk.
+hook looks at. `restart` opens a connection to the feed, kills the node's VM by its pid (SIGTERM,
+so the VM shuts down in order), reads what the feed said on that connection, runs `mix run
+--no-halt` again in the same checkout, which still holds v1 on disk, and then `mix hotcode.status
+--json`.
 
 ## What you should see
 
 ```
 up: v1 -> v2  the Counter struct in every channel gains a field (migrated in place); replies {v, count, ck, prev}
-  patch 1796259310: 3 changed, 0 new, 0 removed (8000 bytes)
+  patch 1796342120: 3 changed, 0 new, 0 removed (8010 bytes)
     ~ Elixir.Pulse
     ~ Elixir.Pulse.Counter
     ~ Elixir.PulseWeb.RoomChannel
   16 process(es) will be suspended and migrated
+    [warn] compiled with MIX_ENV=dev: build patches with MIX_ENV=prod, the environment of the release
   deployed: 16 process(es) migrated
-  hook: deployed patch 1796259310: pulse v2
-node now on v2 (1010 ms: build the patch, sign, send, apply)
+  --json: exit 0, ok true, status deployed
+  hook: deployed patch 1796342120: pulse v2
+node now on v2 (1096 ms: build the patch, sign, send, apply)
 
 up: v3 -> v4  REFUSED on purpose: the Ticker's state migration raises on the live state
-  patch 1796259320: 1 changed, 0 new, 0 removed (6367 bytes)
+  patch 1796342131: 1 changed, 0 new, 0 removed (6375 bytes)
     ~ Elixir.Pulse.Ticker
   1 process(es) will be suspended and migrated
-  node: Pulse.Ticker.migrate(1, state) raised: invalid Unix time 1796259305263
-REFUSED by the node, as intended (855 ms): everything was put back, it still runs v3. `up` now goes to v5.
+    [warn] compiled with MIX_ENV=dev: build patches with MIX_ENV=prod, the environment of the release
+  node: Pulse.Ticker.migrate(1, state) raised: invalid Unix time 1796342115715
+  --json: exit 5, ok false, error.kind failed (exit_code 5)
+REFUSED by the node, as intended (848 ms): everything was put back, it still runs v3. `up` now goes to v5.
 
 up: v3 -> v5  REFUSED on purpose: the Ticker's migration is fixed but its downgrade clause is missing
-  patch 1796259325: 1 changed, 0 new, 0 removed (6102 bytes)
+  patch 1796342136: 1 changed, 0 new, 0 removed (6101 bytes)
     ~ Elixir.Pulse.Ticker
   1 process(es) will be suspended and migrated
+    [warn] compiled with MIX_ENV=dev: build patches with MIX_ENV=prod, the environment of the release
   node: refused, it could not be rolled back: Pulse.Ticker has no downgrade(2, _) clause: add one so this deploy can be rolled back
-REFUSED by the node, as intended (894 ms): everything was put back, it still runs v3. `up` now goes to v6.
+  --json: exit 5, ok false, error.kind failed (exit_code 5)
+REFUSED by the node, as intended (864 ms): everything was put back, it still runs v3. `up` now goes to v6.
 
 up: v6 -> v8  a NEW supervisor child (Pulse.Census), started by the deploy; nothing uses it yet
-  patch 1796259352: 2 changed, 1 new, 0 removed (8462 bytes)
+  patch 1796342163: 2 changed, 1 new, 0 removed (8457 bytes)
+    not shipped: 1 module(s) differ but are outside the node's allowed_prefixes (often a dependency built in another directory): Elixir.Mix.Tasks.Phx
     ~ Elixir.Pulse
     ~ Elixir.Pulse.Workers
     ~ Elixir.Pulse.Census
   1 process(es) will be suspended and migrated
+    [warn] compiled with MIX_ENV=dev: build patches with MIX_ENV=prod, the environment of the release
     [warn] Pulse.Workers is a Supervisor: its running children are reconciled after the deploy (added: started, removed: stopped, changed spec: replaced)
-VETOED by the node's before_deploy hook (Pulse.Hooks: :maintenance_window) (837 ms): nothing was loaded, it still runs v6. `elixir ctl.exs maintenance off`, then `up` again.
+  --json: exit 4, ok false, error.kind refused (exit_code 4)
+VETOED by the node's before_deploy hook (Pulse.Hooks: :maintenance_window) (851 ms): nothing was loaded, it still runs v6. `elixir ctl.exs maintenance off`, then `up` again.
 
 up: v6 -> v8  a NEW supervisor child (Pulse.Census), started by the deploy; nothing uses it yet
-  patch 1796259356: 2 changed, 1 new, 0 removed (8463 bytes)
+  patch 1796342167: 2 changed, 1 new, 0 removed (8458 bytes)
+    not shipped: 1 module(s) differ but are outside the node's allowed_prefixes (often a dependency built in another directory): Elixir.Mix.Tasks.Phx
     ~ Elixir.Pulse
     ~ Elixir.Pulse.Workers
     ~ Elixir.Pulse.Census
   1 process(es) will be suspended and migrated
+    [warn] compiled with MIX_ENV=dev: build patches with MIX_ENV=prod, the environment of the release
     [warn] Pulse.Workers is a Supervisor: its running children are reconciled after the deploy (added: started, removed: stopped, changed spec: replaced)
   deployed: 1 process(es) migrated
-  hook: deployed patch 1796259356: pulse v8; Pulse.Workers: added Pulse.Census
-node now on v8 (841 ms: build the patch, sign, send, apply)
+  --json: exit 0, ok true, status deployed
+  hook: deployed patch 1796342167: pulse v8; Pulse.Workers: added Pulse.Census
+node now on v8 (1010 ms: build the patch, sign, send, apply)
 
 up: v8 -> v9  the Ticker uses the census; the TCP feed's child spec changes, so its process is REPLACED (sockets kept)
-  patch 1796259361: 4 changed, 0 new, 0 removed (14539 bytes)
+  patch 1796342172: 4 changed, 0 new, 0 removed (15865 bytes)
+    not shipped: 1 module(s) differ but are outside the node's allowed_prefixes (often a dependency built in another directory): Elixir.Mix.Tasks.Phx
     ~ Elixir.Pulse
     ~ Elixir.Pulse.Feed
     ~ Elixir.Pulse.Ticker
     ~ Elixir.Pulse.Workers
   3 process(es) will be suspended and migrated
+    [warn] compiled with MIX_ENV=dev: build patches with MIX_ENV=prod, the environment of the release
     [warn] Pulse.Workers is a Supervisor: its running children are reconciled after the deploy (added: started, removed: stopped, changed spec: replaced)
   deployed: 3 process(es) migrated
-  hook: deployed patch 1796259361: pulse v9; Pulse.Workers: changed Pulse.Feed
-node now on v9 (870 ms: build the patch, sign, send, apply)
+  --json: exit 0, ok true, status deployed
+  feed: terminate/2 while swapping: 4 connection(s) handed over, none closed
+  hook: deployed patch 1796342172: pulse v9; Pulse.Workers: changed Pulse.Feed
+node now on v9 (860 ms: build the patch, sign, send, apply)
 
 down: v9 -> v8  (mix hotcode.rollback, signed by alice and bob)
   signed rollback accepted; processes killed: none
-  hook: rolled_back patch 1796259361: pulse v8; Pulse.Workers: changed Pulse.Feed
-node now on v8 (622 ms)
+  feed: terminate/2 while swapping: 4 connection(s) handed over, none closed
+  hook: rolled_back patch 1796342172: pulse v8; Pulse.Workers: changed Pulse.Feed
+node now on v8 (646 ms)
 ```
 
 The checker prints one line a second (which version and format the 16 long-lived clients are
@@ -221,87 +259,99 @@ per-client convergence table is cut):
 ```
 Per version window (between two moves; latency of the long-lived clients)
    answering   from      secs  replies  req/s  p50 ms  p99 ms  max ms  nif  failures
-   v1/f1       00:55:06    4.0     1940    486     0.3     1.5   186.4       0
-   v2/f2       00:55:10    5.7     2817    492     0.3     0.8     9.6       0
-   v3/f3       00:55:16   20.3    10294    507     0.3     0.8   169.5    2  0
-   v6/f3       00:55:36    5.0     2494    503     0.3     0.6     7.1    2  0
-   v7/f3       00:55:41    6.2     3123    506     0.3     0.5     7.4    2  0 (+4397 expected)  <- the regression
-   v6/f3       00:55:47    9.2     4656    507     0.3     0.8     2.7    2  0
-   v8/f3       00:55:56    4.8     2427    507     0.3     0.7     1.3    2  0
-   v9/f3       00:56:01    8.5     4288    506     0.3     0.7     1.5    2  0
-   v10/f3      00:56:09    4.0     2020    507     0.4     1.0    12.1    2  0
-   v9/f3       00:56:13    4.0     2021    507     0.4     0.8     5.5    2  0
-   v8/f3       00:56:17    4.0     2040    508     0.4     0.7     1.5    2  0
-   v6/f3       00:56:21    4.1     2075    507     0.3     0.7     1.7    2  0
-   v3/f3       00:56:25    3.1     1585    504     0.4     0.8     1.3    2  0
+   v1/f1       23:55:16    4.1     1942    475     0.3     1.1   279.9       0
+   v2/f2       23:55:20    5.9     2824    481     0.3     1.0     6.8       0
+   v3/f3       23:55:26   20.6    10427    507     0.3     0.8   314.2    2  0
+   v6/f3       23:55:47    5.0     2534    507     0.3     0.7     6.7    2  0
+   v7/f3       23:55:52    6.2     3149    507     0.3     0.6     5.6    2  0 (+4428 expected)  <- the regression
+   v6/f3       23:55:58    9.5     4840    507     0.3     0.6     1.4    2  0 (+11 expected)
+   v8/f3       23:56:07    4.8     2469    509     0.3     0.6     1.0    2  0
+   v9/f3       23:56:12    8.6     4366    507     0.3     0.6     1.0    2  0
+   v10/f3      23:56:21    5.9     3018    510     0.3     0.9    11.6    2  0
+   v11/f3      23:56:27    8.8     4480    510     0.3     0.8     3.5    2  0
+   v10/f3      23:56:36    4.1     2062    509     0.3     0.8     1.4    2  0
+   v9/f3       23:56:40    4.0     2044    508     0.3     0.7     5.6    2  0
+   v8/f3       23:56:44    4.0     2043    507     0.4     0.9     1.4    2  0
+   v6/f3       23:56:48    4.1     2098    507     0.4     0.9     2.1    2  0
+   v3/f3       23:56:52    3.2     1630    506     0.4     0.9     1.6    2  0
 
 Convergence: after each move, how long until each long-lived client (never reconnected) got its first reply in the new version and format
    move                at            reached  p50 ms  max ms
-   v1/f1 -> v2/f2      00:55:10.286    16/16      16      30
-   v2/f2 -> v3/f3      00:55:16.013    16/16       1       1
-   v3/f3 -> v6/f3      00:55:36.329    16/16      11      38
-   v6/f3 -> v7/f3      00:55:41.285    16/16       8      25
-   v7/f3 -> v6/f3      00:55:47.454    16/16      20      35
-   v6/f3 -> v8/f3      00:55:56.633    16/16      18      30
-   v8/f3 -> v9/f3      00:56:01.423    16/16      16      27
-   v9/f3 -> v10/f3     00:56:09.889    16/16       4      20
-   v10/f3 -> v9/f3     00:56:13.875    16/16      14      25
-   v9/f3 -> v8/f3      00:56:17.865    16/16      16      30
-   v8/f3 -> v6/f3      00:56:21.884    16/16      14      29
-   v6/f3 -> v3/f3      00:56:25.980    16/16      10      26
+   v1/f1 -> v2/f2      23:55:20.818    16/16       7      17
+   v2/f2 -> v3/f3      23:55:26.686    16/16       0       0
+   v3/f3 -> v6/f3      23:55:47.237    16/16      16      35
+   v6/f3 -> v7/f3      23:55:52.235    16/16      14      24
+   v7/f3 -> v6/f3      23:55:58.452    16/16      17      34
+   v6/f3 -> v8/f3      23:56:07.997    16/16       9      27
+   v8/f3 -> v9/f3      23:56:12.843    16/16       8      29
+   v9/f3 -> v10/f3     23:56:21.462    16/16       3      26
+   v10/f3 -> v11/f3    23:56:27.379    16/16      19      40
+   v11/f3 -> v10/f3    23:56:36.171    16/16      13      37
+   v10/f3 -> v9/f3     23:56:40.225    16/16      11      21
+   v9/f3 -> v8/f3      23:56:44.251    16/16      17      39
+   v8/f3 -> v6/f3      23:56:48.281    16/16      12      32
+   v6/f3 -> v3/f3      23:56:52.417    16/16      12      29
+
 
 Checks
   [ok]   no failure outside the regression: no error, timeout, closed socket or channel, rejoin, wrong answer or gap (0 found)
-  [ok]   41780 replies on 16 long-lived channels and 3942 brand-new clients, every answer verified here
-  [ok]   every long-lived client reached the newest version after each of the 12 moves, and none switched on its own (0 problems)
+  [ok]   49926 replies on 16 long-lived channels and 4724 brand-new clients, every answer verified here
+  [ok]   every long-lived client reached the newest version after each of the 14 moves, and none switched on its own (0 problems)
   [ok]   every brand-new client got the version that was live at that moment (0 did not)
-  [ok]   the regression (v7) WAS visible from outside: 4397 wrong answers or gaps while it was live
+  [ok]   the regression (v7) WAS visible from outside: 4439 wrong answers or gaps while it was live
   [ok]   v4, a release the node had to refuse, never answered anything
   [ok]   v5, a release the node had to refuse, never answered anything
-  [ok]   TCP feed: 42000 lines on 4 connections that stayed open, each answered once, in order and intact; the process behind them was replaced 2 time(s), every connection saw it
-  [ok]   stats application: served 0 -> 45722, exactly one per answer (45722 counted, 45722 answers); generations of its start/2 seen: 1 -> 2 -> 1; never went backwards
-  [ok]   hooks: 12 notice(s) from Pulse.Hooks (deployed v2, deployed v3, deployed v6, deployed v7, rolled_back v6, deployed v8, deployed v9, deployed v10, rolled_back v9, rolled_back v8, rolled_back v6, rolled_back v3), each reached all 16 long-lived clients
-  [ok]   census: 163 ticks counted the joined clients (16..18), 0 implausible
+  [ok]   v12, a release the node had to refuse, never answered anything
+  [ok]   TCP feed: 50392 lines on 4 connections that stayed open, each answered once, in order and intact; the process behind them was replaced 2 time(s), every connection saw it
+  [ok]   stats application: served 0 -> 54650, exactly one per answer (54650 counted, 54650 answers); generations of its start/2 seen: 1 -> 2 -> 1; never went backwards
+  [ok]   hooks: 14 notice(s) from Pulse.Hooks (deployed v2, deployed v3, deployed v6, deployed v7, rolled_back v6, deployed v8, deployed v9, deployed v10, deployed v11, rolled_back v10, rolled_back v9, rolled_back v8, rolled_back v6, rolled_back v3), each reached all 16 long-lived clients
+  [ok]   census: 311 ticks counted the joined clients (16..18), 0 implausible
   [ok]   Postgres: the 5 backends the app held at the start are the SAME processes at the end (5 kept)
-  [ok]   Postgres: one row per answered request (45722 rows added, 45722 answers)
+  [ok]   Postgres: one row per answered request (54650 rows added, 54650 answers)
 
-VERDICT: GREEN  v1/f1 -> v2/f2 -> v3/f3 -> v6/f3 -> v7/f3 -> v6/f3 -> v8/f3 -> v9/f3 -> v10/f3 -> v9/f3 -> v8/f3 -> v6/f3 -> v3/f3: no client saw anything it should not have.
+VERDICT: GREEN  v1/f1 -> v2/f2 -> v3/f3 -> v6/f3 -> v7/f3 -> v6/f3 -> v8/f3 -> v9/f3 -> v10/f3 -> v11/f3 -> v10/f3 -> v9/f3 -> v8/f3 -> v6/f3 -> v3/f3: no client saw anything it should not have.
 
 (after the restart, the second checker)
 
 Checks
   [ok]   no failure outside the regression: no error, timeout, closed socket or channel, rejoin, wrong answer or gap (0 found)
-  [ok]   5208 replies on 16 long-lived channels and 490 brand-new clients, every answer verified here
+  [ok]   5249 replies on 16 long-lived channels and 494 brand-new clients, every answer verified here
   [ok]   every long-lived client reached the newest version after each of the 2 moves, and none switched on its own (0 problems)
   [ok]   every brand-new client got the version that was live at that moment (0 did not)
   [ok]   v4, a release the node had to refuse, never answered anything
   [ok]   v5, a release the node had to refuse, never answered anything
-  [ok]   TCP feed: 5300 lines on 4 connections that stayed open, each answered once, in order and intact; the process behind them was replaced 0 time(s), every connection saw it
-  [ok]   stats application: served 0 -> 5698, exactly one per answer (5698 counted, 5698 answers); generations of its start/2 seen: 1; never went backwards
+  [ok]   v12, a release the node had to refuse, never answered anything
+  [ok]   TCP feed: 5352 lines on 4 connections that stayed open, each answered once, in order and intact; the process behind them was replaced 0 time(s), every connection saw it
+  [ok]   stats application: served 0 -> 5743, exactly one per answer (5743 counted, 5743 answers); generations of its start/2 seen: 1; never went backwards
   [ok]   hooks: 2 notice(s) from Pulse.Hooks (rolled_back v2, rolled_back v1), each reached all 16 long-lived clients
   [ok]   Postgres: the 5 backends the app held at the start are the SAME processes at the end (5 kept)
-  [ok]   Postgres: one row per answered request (5698 rows added, 5698 answers)
+  [ok]   Postgres: one row per answered request (5743 rows added, 5743 answers)
 
 VERDICT: GREEN  v3/f3 -> v2/f2 -> v1/f1: no client saw anything it should not have.
 
 Demo checks (the checkers' recordings against when each move happened)
   [ok]   the checker's own verdict is green (exit 0)
-  [ok]   the long-lived clients went v1/f1 -> v2/f2 -> v3/f3 -> v6/f3 -> v7/f3 -> v6/f3 -> v8/f3 -> v9/f3 -> v10/f3 -> v9/f3 -> v8/f3 -> v6/f3 -> v3/f3
-  [ok]   after each of the 12 moves EVERY long-lived client got the new format (slowest: 38 ms after the first)
-  [ok]   the node refused v4 and said why: Pulse.Ticker.migrate(1, state) raised: invalid Unix time 1796259305263
+  [ok]   the long-lived clients went v1/f1 -> v2/f2 -> v3/f3 -> v6/f3 -> v7/f3 -> v6/f3 -> v8/f3 -> v9/f3 -> v10/f3 -> v11/f3 -> v10/f3 -> v9/f3 -> v8/f3 -> v6/f3 -> v3/f3
+  [ok]   after each of the 14 moves EVERY long-lived client got the new format (slowest: 40 ms after the first)
+  [ok]   the node refused v4 and said why: Pulse.Ticker.migrate(1, state) raised: invalid Unix time 1796342115715
   [ok]   the node refused v5 and said why: refused, it could not be rolled back: Pulse.Ticker has no downgrade(2, _) clause: add one so this deploy can be rolled back
-  [ok]   every failure the checker saw (4397) happened while v7 was live, none outside it (0)
-  [ok]   the regression showed both bugs: wrong checksums (3421) and skipped ticks (976)
+  [ok]   every failure the checker saw (4439) happened while v7 was live, none outside it (0)
+  [ok]   the regression showed both bugs: wrong checksums (3447) and skipped ticks (992)
   [ok]   every reply in format 3 was computed by the NEW Rust module (nif 2)
-  [ok]   the column added before v3 (expand) was written: 40499 rows record their NIF
+  [ok]   the column added before v3 (expand) was written: 49377 rows record their NIF
   [ok]   HOOK: during the maintenance window the node's before_deploy hook vetoed v8, and nothing answered as v8 before the flag was lifted
-  [ok]   HOOK: after_deploy/after_rollback announced the 12 moves that changed code, and nothing else, to every client: 12 notices
+  [ok]   HOOK: after_deploy/after_rollback announced the 14 moves that changed code, and nothing else, to every client: 14 notices
   [ok]   TREE: v8 added Pulse.Census to the running tree, its rollback removed it again
-  [ok]   TREE: only v9, the next deploy, used it: 163 ticks counted the joined clients (16..18), the first after v9 was pushed
-  [ok]   SWAP: v9 changed the feed's child spec and its rollback changed it back: the process behind the 4 TCP connections was replaced twice (<0.1008.0> -> <0.6830.0>, <0.6830.0> -> <0.8467.0>), during those two moves, no connection reopened, 42000 lines answered once and in order
+  [ok]   TREE: only v9, the next deploy, used it: 311 ticks counted the joined clients (16..18), the first after v9 was pushed
+  [ok]   SWAP: v9 changed the feed's child spec and its rollback changed it back: the process behind the 4 TCP connections was replaced twice (<0.1015.0> -> <0.7106.0>, <0.7106.0> -> <0.10252.0>), during those two moves, no connection reopened, 50392 lines answered once and in order (their counts are rows of the feed's table: the keeper held it while its owner was replaced)
+  [ok]   SWAPPING?: the replaced feed process ran terminate/2 in both swaps with swapping?() true and closed none of its 4 connections; on the real shutdown before the restart it said bye: a connection open across the stop got "bye" and was closed by the node
   [ok]   TWO SIGNERS: v10 pushed with one signature was refused (insufficient_signatures), with two but without --restart-app it was refused (application_callback), then deployed
-  [ok]   APP RESTART: the stats application's start/2 generations went 1 -> 2 -> 1 (restarted in place by v10 and by its rollback), its counter went 0 -> 45722: never back, one per answer
-  [ok]   RESTART: the node booted from its v1 checkout and re-applied its stored patches by itself: re-applied pulse v2, pulse v3 (and none of the rolled-back ones)
+  [ok]   APP RESTART: the stats application's start/2 generations went 1 -> 2 -> 1 (restarted in place by v10 and by its rollback), its counter went 0 -> 54650: never back, one per answer
+  [ok]   TABLE: v11 rewrote the feed table's rows v1 -> v2 through migrate/2 and its rollback took them back through downgrade/2, 4 rows each time, while their connections kept counting
+  [ok]   TABLE: the node refused v12 and said why: table :pulse_feed could not be rolled back after this migration (table :pulse_feed: no downgrade(3, _) clause matches the row {#Port<0.33>, 9572, 4704, 0}): add the downgrade clause; the rows stayed on v2
+  [ok]   REQUIRES: v11 signed with --requires naming v7's rolled-back patch was refused before anything was loaded (requires_not_applied, exit 4); naming v10's live patch it was deployed
+  [ok]   CLI: every mix hotcode.deploy --json ended with a JSON line and the exit code CI reads: 7 deployed (["exit 0, ok true, status deployed"]), the vetoed one ["exit 4, ok false, error.kind refused (exit_code 4)"], the refused v4, v5 and v12 ["exit 5, ok false, error.kind failed (exit_code 5)"]
+  [ok]   RESTART: the node booted from its v1 checkout and re-applied its stored patches by itself: re-applied pulse v2, pulse v3 (and none of the rolled-back ones); mix hotcode.status --json lists 2
   [ok]   RESTART: the second checker found it on v3/f3 from the first answer, then went v3/f3 -> v2/f2 -> v1/f1 with the two rollbacks; its verdict is green (exit 0)
 
 DEMO: GREEN
@@ -321,6 +371,9 @@ How to read it:
   `--expect-bad` (default 7) are expected, and the verdict demands that they were seen.
 * **The TCP feed**: 4 connections that stayed open for the whole run, every line answered once,
   in order, with the right count; the pid that answered changed twice (v9 and its rollback).
+  The counts are rows of an ETS table, so a right count after v9, v11, v12 and their rollbacks
+  means the table survived its owner's replacement and its rows were migrated, put back and
+  downgraded without losing a line.
 * **The stats application**: its counter must count every answer exactly once (`served` went up
   by exactly the number of answers), never go backwards, and the generation of the
   `start/2` that ran went 1 -> 2 -> 1 (v10 and its rollback restarted it in place).
@@ -360,6 +413,9 @@ each):
   answers were never counted (`served 0 -> 45732`); no tick happened to fall in those 30 ms, so
   `served` was not caught going backwards, but it can be. With the wait left in, the same 30 ms
   are harmless (the checker's verdict is green).
+* Make versions/v12 also change `Pulse.version/0` (to 12): the refused release is loaded while
+  its rows are migrated and checked, and in that run 4 channel replies said v12
+  (`refused_release_answered`, and a `STRAY` switch of 4 clients).
 * Deploy a build that keeps some clients on the old reply format: the convergence table shows
   `HELD BACK: c13,c14,c15,c16`; a client that flips back to the old format on its own shows as
   `STRAY: c05 switched on its own`.
@@ -367,7 +423,7 @@ each):
 ## What each version changes
 
 Every `versions/vN` directory holds only the files that differ from the version before it, in
-full. `ctl.exs` builds version N as the project plus every overlay up to N (skipping the two
+full. `ctl.exs` builds version N as the project plus every overlay up to N (skipping the
 releases the node refuses, and v7 once it has been rolled back: v8 is built on v6), writes it
 into the dev checkout, compiles, and deploys it. `down` is `mix hotcode.rollback`: the node keeps
 what it needs to go back.
@@ -509,8 +565,22 @@ defmodule Pulse.Workers do
 end
 ```
 
-The **TCP feed**: one process owns every feed connection (its state maps each socket to its
-count), and another owns the listening socket, which is never handed off:
+The **TCP feed**: one process owns every feed connection, and another owns the listening socket,
+which is never handed off. The feed process keeps its sockets in its state and each
+connection's count in an ETS table, a `Hotcode.Table`, so that a deploy can change what a row
+holds (versions/v11) and the table survives its owner being replaced (versions/v9):
+
+```elixir
+# lib/pulse/feed/lines.ex
+defmodule Pulse.Feed.Lines do
+  @moduledoc """
+  The feed's ETS table, `:pulse_feed`: one row per open connection, `{socket, lines}`, the
+  number of lines that connection has sent. `Pulse.Feed` is its only writer.
+  ...
+  """
+  use Hotcode.Table, vsn: 1, name: :pulse_feed
+end
+```
 
 ```elixir
 # lib/pulse/feed.ex
@@ -519,14 +589,10 @@ defmodule Pulse.Feed do
   A raw TCP feed beside the websocket (port 4044, line based). A client sends lines; each is
   answered with `"<n> <line> <pid>"`: `n` counts the lines this connection has sent, `pid` is
   the process that answered.
-
-  ONE process owns every feed connection, and its state maps each socket to its count. That
-  is the shape `Hotcode.Swap` can replace: when versions/v9 changes this child's spec, the
-  process is replaced by a new one, and its state and its sockets travel through the
-  `Hotcode.Holder` (config `retain_state: [Pulse.Feed]`). Clients keep their connection and
-  their count; only the `pid` in the answers changes.
+  ...
   """
   use GenServer
+  alias Pulse.Feed.Lines
 
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
@@ -534,29 +600,65 @@ defmodule Pulse.Feed do
   def adopt(pid, socket), do: GenServer.call(pid, {:adopt, socket})
 
   @impl true
-  def init(nil), do: {:ok, %{conns: %{}}}
+  def init(nil) do
+    # terminate/2 runs on a supervisor's shutdown only in a process that traps exits
+    Process.flag(:trap_exit, true)
+    # a new table, or the one the keeper held since the previous owner stopped
+    {:ok, _} = Lines.create()
+    {:ok, %{conns: %{}}}
+  end
 
   @impl true
   def handle_call({:adopt, socket}, _from, st) do
     :ok = :inet.setopts(socket, active: true)
-    {:reply, :ok, put_in(st.conns[socket], 0)}
+    :ets.insert(:pulse_feed, {socket, 0})
+    {:reply, :ok, put_in(st.conns[socket], true)}
   end
 
   @impl true
   def handle_info({:tcp, socket, line}, st) do
-    n = st.conns[socket] + 1
+    n = :ets.update_counter(:pulse_feed, socket, {2, 1})
     me = self() |> :erlang.pid_to_list() |> to_string()
     :gen_tcp.send(socket, [Integer.to_string(n), " ", String.trim_trailing(line), " ", me, "\n"])
-    {:noreply, put_in(st.conns[socket], n)}
+    {:noreply, st}
   end
 
-  def handle_info({:tcp_closed, socket}, st),
-    do: {:noreply, %{st | conns: Map.delete(st.conns, socket)}}
+  def handle_info({:tcp_closed, socket}, st), do: {:noreply, forget(st, socket)}
+  def handle_info({:tcp_error, socket, _reason}, st), do: {:noreply, forget(st, socket)}
+  # the exits of closed sockets (it traps exits) and the table handed over by the keeper
+  def handle_info(_other, st), do: {:noreply, st}
 
-  def handle_info({:tcp_error, socket, _reason}, st),
-    do: {:noreply, %{st | conns: Map.delete(st.conns, socket)}}
+  @impl true
+  def terminate(reason, st) do
+    if Hotcode.Swap.swapping?() do
+      # the sockets were handed to the process that replaces this one: closing them here
+      # would drop the clients
+      Pulse.Hooks.log(
+        "feed: terminate/2 while swapping: #{map_size(st.conns)} connection(s) handed over, none closed"
+      )
+    else
+      for socket <- Map.keys(st.conns) do
+        :gen_tcp.send(socket, "bye\n")
+        :gen_tcp.close(socket)
+      end
+
+      Pulse.Hooks.log(
+        "feed: terminate/2 on #{inspect(reason)}: said bye to #{map_size(st.conns)} connection(s) and closed them"
+      )
+    end
+  end
+
+  defp forget(st, socket) do
+    :ets.delete(:pulse_feed, socket)
+    %{st | conns: Map.delete(st.conns, socket)}
+  end
 end
 ```
+
+`Hotcode.Swap` stops the process it replaces with the supervisor's own `:shutdown`, the same
+reason a real shutdown gives, and by then its sockets belong to the replacement. Any process can
+close a port, owner or not, so without the `swapping?/0` test this `terminate/2` would close the
+connections the new process was about to receive.
 
 ```elixir
 # lib/pulse/feed/acceptor.ex
@@ -741,7 +843,8 @@ defmodule Pulse.Hooks do
     * `before_deploy/1` VETOES every deploy while the maintenance flag file exists
       (`elixir ctl.exs maintenance on`): nothing is loaded, nothing changes.
     * `after_deploy/1` and `after_rollback/1` write a line to the hook log (what changed in
-      the supervision tree, which application was restarted in place) and announce the move
+      the supervision tree, which application was restarted in place, which table's rows
+      changed version) and announce the move
       to every client in `room:lobby` (a `"notice"` event the checker counts).
 
   They run inside the deploy, on the node, so they are quick and never raise.
@@ -808,7 +911,28 @@ defmodule Pulse.Hooks do
         "#{app} restarted in place, state restored: #{restored}, lost: #{length(lost)}"
       end
 
-    tree ++ apps
+    tree ++ apps ++ tables()
+  end
+
+  # Hotcode.Table versions that moved since the last deploy or rollback (the report does not
+  # list tables, so the hook compares what the keeper says now with what it said last time)
+  defp tables do
+    now = Map.new(Hotcode.Table.versions(), fn {name, t} -> {name, {t.vsn, t.size}} end)
+    before = :persistent_term.get({__MODULE__, :tables}, %{})
+    if now != before, do: :persistent_term.put({__MODULE__, :tables}, now)
+
+    for {name, {vsn, size}} <- now,
+        {old, _} <- [Map.get(before, name)],
+        old != vsn,
+        do: "table #{inspect(name)} rows v#{old} -> v#{vsn} (#{size} rows)"
+  end
+
+  @doc "Appends a line to the hook log (also used by Pulse.Feed.terminate/2)."
+  def log(text) do
+    if log = Application.get_env(:pulse, :hook_log),
+      do: File.write(log, "#{System.os_time(:millisecond)} #{text}\n", [:append])
+
+    :ok
   end
 
   defp name(pid) do
@@ -1420,6 +1544,16 @@ only a new process can have. A changed spec means the running process must be re
 suspended, its state and its 4 sockets move to `Hotcode.Holder`, a new process starts from the
 new code, gets them back, and the bytes that arrived in between are replayed to it in order.
 
+The counts are not in the state: they are rows of the feed's table. When the old process stops,
+the table passes to Hotcode's table keeper (its ETS heir), and `Lines.create()` in the new
+process's `init/1` takes it over with its rows. The old process runs its `terminate/2` with
+`swapping?/0` true and closes nothing; the hook log shows it:
+
+```
+  feed: terminate/2 while swapping: 4 connection(s) handed over, none closed
+  hook: deployed patch 1796259361: pulse v9; Pulse.Workers: changed Pulse.Feed
+```
+
 ```elixir
 # versions/v9/lib/pulse/ticker.ex
 defmodule Pulse.Ticker do
@@ -1476,9 +1610,13 @@ end
 # versions/v9/lib/pulse/feed.ex: init/1
   # v9: the mailbox lives off the process heap (many connections, bursts of lines). A
   # process flag can only be set by the process itself: code_change/3 cannot do it, a NEW
-  # process started from this init/1 can. Its state and sockets are then handed over.
+  # process started from this init/1 can. Its state, sockets and table are then handed over.
   def init(nil) do
     Process.flag(:message_queue_data, :off_heap)
+    # terminate/2 runs on a supervisor's shutdown only in a process that traps exits
+    Process.flag(:trap_exit, true)
+    # a new table, or the one the keeper held since the previous owner stopped
+    {:ok, _} = Lines.create()
     {:ok, %{conns: %{}}}
   end
 ```
@@ -1571,10 +1709,137 @@ up: v9 -> v10  a new Application.start/2 in the stats app: restarted IN PLACE; t
 node now on v10 (4529 ms: build the patch, sign, send, apply)
 ```
 
+### v11: an ETS table changes what it stores, signed with `--requires`
+
+The feed's table gains a byte count per connection: rows go from `{socket, lines}` to
+`{socket, lines, bytes}`. The feed process reads and writes the new shape, so both modules change
+in the same patch:
+
+```elixir
+# versions/v11/lib/pulse/feed/lines.ex
+defmodule Pulse.Feed.Lines do
+  @moduledoc """
+  The feed's ETS table, `:pulse_feed`: one row per open connection. `Pulse.Feed` is its only
+  writer.
+
+  v11: a row also counts the bytes the connection has sent, `{socket, lines, bytes}`. The
+  deploy rewrites every row through `migrate/2` while `Pulse.Feed` (changed in the same patch)
+  is suspended; a rollback runs `downgrade/2` first, then loads the old code.
+  """
+  use Hotcode.Table, vsn: 2, name: :pulse_feed
+
+  # the bytes sent before this release were not counted: they start at 0
+  @impl true
+  def migrate(1, {socket, lines}), do: {socket, lines, 0}
+
+  @impl true
+  def downgrade(2, {socket, lines, _bytes}), do: {socket, lines}
+end
+```
+
+```elixir
+# versions/v11/lib/pulse/feed.ex: the two lines that use the new rows
+    # v11: rows are {socket, lines, bytes} (Pulse.Feed.Lines, vsn 2)
+    :ets.insert(:pulse_feed, {socket, 0, 0})
+    ...
+    [n, _bytes] = :ets.update_counter(:pulse_feed, socket, [{2, 1}, {3, byte_size(line)}])
+```
+
+```elixir
+# versions/v11/lib/pulse.ex: the only line that differs
+  def version, do: 11
+```
+
+The node loads the new code with the feed process suspended (its module changed), copies the
+rows, runs each through `migrate(1, row)`, runs a sample of the results back through
+`downgrade(2, row)` to prove the deploy can be undone, then replaces the rows. The feed resumes on
+the new shape and its 4 connections keep counting from where they were. The rollback runs
+`downgrade(2, row)` from the v11 module before the old code is loaded. The deploy report does not
+list tables, so `Pulse.Hooks` compares `Hotcode.Table.versions/0` before and after each move.
+
+`ctl.exs` signs v11 with `--requires`, which puts release names in the signed statement; the
+node refuses the release unless each one is live. The first attempt names v7's patch, which was
+rolled back, so it is refused before anything is loaded. The second names v10's patch:
+
+```
+up: v10 -> v11  the feed's ETS table gains a byte count: its rows are rewritten (Hotcode.Table); signed with --requires v10
+  requires 1796341994 (v7's patch, rolled back: not live)
+    --json: exit 4, ok false, error.kind refused (exit_code 4)
+    refused, as intended (requires_not_applied)
+  requires 1796342023 (v10's patch, live)
+  patch 1796342030: 3 changed, 0 new, 0 removed (11442 bytes)
+    not shipped: 1 module(s) differ but are outside the node's allowed_prefixes (often a dependency built in another directory): Elixir.Mix.Tasks.Phx
+    ~ Elixir.Pulse
+    ~ Elixir.Pulse.Feed
+    ~ Elixir.Pulse.Feed.Lines
+  1 process(es) will be suspended and migrated
+    [warn] compiled with MIX_ENV=dev: build patches with MIX_ENV=prod, the environment of the release
+  deployed: 1 process(es) migrated
+  --json: exit 0, ok true, status deployed
+  hook: deployed patch 1796342030: pulse v11; table :pulse_feed rows v1 -> v2 (4 rows)
+node now on v11 (1790 ms: build the patch, sign, send, apply)
+```
+
+### v12: a table change that could not be rolled back, refused
+
+v12 adds a last-seen time to each row, `{socket, lines, bytes, last_at}`, with `migrate(2, row)`
+but no `downgrade(3, row)`:
+
+```elixir
+# versions/v12/lib/pulse/feed/lines.ex
+defmodule Pulse.Feed.Lines do
+  @moduledoc """
+  The feed's ETS table, `:pulse_feed`: one row per open connection. `Pulse.Feed` is its only
+  writer.
+
+  v12: a row also says when the connection last sent a line, `{socket, lines, bytes, last_at}`.
+  """
+  use Hotcode.Table, vsn: 3, name: :pulse_feed
+
+  @impl true
+  def migrate(1, {socket, lines}), do: {socket, lines, 0}
+  def migrate(2, {socket, lines, bytes}), do: {socket, lines, bytes, 0}
+
+  # THE MISTAKE: downgrade(3, _) was forgotten, so this release could not be rolled back. The
+  # node migrates the rows, runs a sample back down the chain, finds no clause, puts the rows
+  # back as they were and refuses the release.
+  @impl true
+  def downgrade(2, {socket, lines, _bytes}), do: {socket, lines}
+end
+```
+
+The node migrates the rows on a copy, runs a sample back down the chain, finds no clause, and
+refuses the release: the rows are put back as they were and the old code is loaded again. The
+feed process was suspended the whole time, so no client saw the new shape. v12 does not change
+`Pulse.version/0`, for the reason v4 and v5 do not: the new code is loaded while the rows are
+migrated, and channel processes, which the deploy does not suspend, call it. A first v12 that
+did change it was answered as v12 by 4 replies before the refusal, and the checker went red. This is the table
+version of v5. The check runs on a sample of up to 200 rows; on an empty table there is nothing
+to run, and the missing clause would only show at rollback.
+
+```
+up: v11 -> v12  REFUSED on purpose: the feed's table changes again but has no downgrade clause (no way back)
+  patch 1796342035: 2 changed, 0 new, 0 removed (10519 bytes)
+    not shipped: 1 module(s) differ but are outside the node's allowed_prefixes (often a dependency built in another directory): Elixir.Mix.Tasks.Phx
+    ~ Elixir.Pulse.Feed
+    ~ Elixir.Pulse.Feed.Lines
+  1 process(es) will be suspended and migrated
+    [warn] compiled with MIX_ENV=dev: build patches with MIX_ENV=prod, the environment of the release
+  node: table :pulse_feed could not be rolled back after this migration (table :pulse_feed: no downgrade(3, _) clause matches the row {#Port<0.33>, 9648, 4832, 0}): add the downgrade clause
+  --json: exit 5, ok false, error.kind failed (exit_code 5)
+REFUSED by the node, as intended (848 ms): everything was put back, it still runs v11. `up` has nothing left.
+
+down: v11 -> v10  (mix hotcode.rollback, signed by alice and bob)
+  signed rollback accepted; processes killed: none
+  hook: rolled_back patch 1796342030: pulse v10; table :pulse_feed rows v2 -> v1 (4 rows)
+node now on v10 (659 ms)
+```
+
 ### Going back down, and a restart
 
-`down` rolls back the last deploy. Each rollback runs the new code's `downgrade/2` and struct
-downgrades first, then loads the old code: v10 -> v9 restarts the stats application again on
+`down` rolls back the last deploy. Each rollback runs the new code's `downgrade/2` (for process
+state and for table rows) and struct downgrades first, then loads the old code: v11 -> v10 takes
+the feed's rows back to `{socket, lines}`, v10 -> v9 restarts the stats application again on
 its old `start/2` (its counter's state kept), v9 -> v8 puts the feed's old child spec back and
 replaces its process again (connections kept), v8 -> v6 removes the census from the tree, v6 ->
 v3 undoes the dependency bump, v3 -> v2 unloads `Pulse.Native.V2` (the column stays), and v2 ->
@@ -1587,19 +1852,23 @@ hook: rolled_back patch 1796257871: pulse v6; Pulse.Workers: removed Pulse.Censu
 ```
 
 `elixir ctl.exs restart` stops the node's VM and starts it again in the same checkout, which
-holds v1 on disk. Every patch the node applied and did not roll back was stored in its
+holds v1 on disk. Before the stop it opens a feed connection: this is a real shutdown, so the
+feed's `terminate/2` (with `swapping?/0` false) says `bye` on it and closes it. Every patch the node applied and did not roll back was stored in its
 `store_dir` as the signed envelope; at boot Hotcode verifies each one again and re-applies it
 before the application starts. Rolled-back patches are not among them:
 
 ```
 restart: the node's VM is stopped and started again (its checkout on disk is still v1)
-  stopped os pid 40066
+  feed: a connection open across the stop got "bye" and was closed by the node
+  stopped os pid 58509
   store: 2 signed patch(es) on disk, re-verified at boot
+
 the node: mix run --no-halt (log: WORK/node.log)
-  hook: deployed patch 1796259310: pulse v2 (while booting)
-  hook: deployed patch 1796259315: pulse v3 (while booting)
-  hotcode.status: history ["1796259315", "1796259310"]
-node restarted (os pid 43253, 1505 ms); it should answer as v3 without any deploy
+  feed: terminate/2 on :shutdown: said bye to 1 connection(s) and closed them
+  hook: deployed patch 1796341963: pulse v2 (while booting)
+  hook: deployed patch 1796341969: pulse v3 (while booting)
+  hotcode.status --json (exit 0): history ["1796341969","1796341963"]
+node restarted (os pid 62547, 1568 ms); it should answer as v3 without any deploy
 ```
 
 The second checker run starts on the restarted node and sees `v3/f3` from its first answer,
@@ -1629,7 +1898,7 @@ events, the heartbeat), and a line client for the feed. It runs 16 long-lived cl
   per answer).
 
 Any error, timeout, closed socket or channel, rejoin, reconnection, wrong answer, gap, a refused
-release answering anything (`--refused 4,5`), a client held back or a stray switch is a failure,
+release answering anything (`--refused 4,5,12`), a client held back or a stray switch is a failure,
 printed when it happens. `--out FILE` records every failure, every second and the summary as
 JSON lines (this is how `demo.exs` and `tui.exs` read it). `--stop FILE`, `--duration S`,
 SIGTERM, `q` and Ctrl-C all stop it the same way: clients finish what is in flight, then the
@@ -1640,18 +1909,33 @@ report.
 * Everything above runs against one node, on one machine, with the real mix tasks over HTTP.
   **Clustered rollouts are not shown** (a rollout across nodes with a health gate and the undo
   of the nodes already done): `test/cluster_test.exs` runs them on real `:peer` nodes.
-* The refused releases v4 and v5 change only the ticker, whose process the node suspends
-  while it migrates it, so no client can see their code. A refused release that changed a
-  module other processes call (say, `Pulse.version/0`) is loaded for the moment the node takes
-  to try the migration and put the old code back, because the loader loads new code before it
-  migrates state, as OTP does; processes it does not suspend can run it in that moment. In
-  three attempts of a scratch v4 that also changed `Pulse.version/0`, the checker saw no reply
-  from it (the window is about a millisecond here), but nothing guarantees that.
+  `--requires` is shown on one node, where "live on every node" means live on this one.
+* The refused releases v4, v5 and v12 change only modules whose processes the node suspends
+  while it migrates (the ticker; the feed and its table), so no client can see their code. A
+  refused release that changes a module other processes call (say, `Pulse.version/0`) is loaded
+  for the moment the node takes to try the migration and put the old code back, because the
+  loader loads new code before it migrates state, as OTP does; processes it does not suspend can
+  run it in that moment. In three attempts of a scratch v4 that also changed `Pulse.version/0`,
+  the checker saw no reply from it (the window is about a millisecond there). A first v12 that
+  changed it was answered as v12 by 4 replies: a table migration and its rollback check take
+  longer than one process's state.
 * Channel processes are suspended whenever their channel module changes (they report
   `{PulseWeb.RoomChannel, :join, 3}` as their initial call). A brand-new channel created in the
   instant between Hotcode listing the processes to suspend and the switch is not, so in
   principle its first request could still run half on the old code and half on the new; the
   checker would report it (`new_client_not_on_newest`). It has not been seen.
+* The feed's table has one writer, the feed process, and every release that changes the table
+  changes the feed too, so the deploy suspends it while the rows are rewritten. A table written
+  by processes the deploy does not suspend can lose writes made during the migration (see
+  `Hotcode.Table`, "Writers"); pulse does not have one.
+* Casts and calls waiting in a swapped process's mailbox are re-sent to the new process, but
+  pulse does not check that: the feed's clients talk over TCP, and what the checker verifies is
+  that no byte was lost. A cast sent by name in the moment between the old process's mailbox
+  being read and the new one registering is dropped (see the restart-free guide); a check for
+  lost casts would fail at random.
+* Clusters, convergence between nodes and the deadman rollback (`--auto-rollback-after`) need
+  several nodes: see the [clusters guide](../../docs/guides/clusters.md) and `test/`. The Credo
+  rules (`mix hotcode.check`) are not run: pulse does not depend on Credo.
 * The ticker is the only `Hotcode.Versioned` process. The channels' counter changes shape
   automatically (a struct gaining or losing a field), which covers additive changes only.
 * The feed's acceptor hands a new connection to `Pulse.Feed`; a connection accepted in the few
@@ -1680,5 +1964,5 @@ examples/pulse/
   tui.exs            the same as a terminal dashboard (Breeze); --replay, --frame
   mix.exs, mix.lock, config/, lib/, priv/, native/crates/v1/    version 1
   stats/                                                        the stats application (v1)
-  versions/v2 ... v10                                           what each version changes
+  versions/v2 ... v12                                           what each version changes
 ```

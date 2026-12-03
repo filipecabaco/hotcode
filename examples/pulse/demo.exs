@@ -12,7 +12,9 @@
 #   up v2, v3, v4 (refused), v5 (refused), v6 (dependency bump), v7 (the regression), down,
 #   maintenance on, up v8 (vetoed by a hook), maintenance off, up v8 (a supervisor child added),
 #   v9 (the child used; the TCP feed's process replaced), v10 (an application restarted in
-#   place, signed by two people), then down x4: v10 -> v9 -> v8 -> v6 -> v3
+#   place, signed by two people), v11 (the feed's ETS table rows rewritten; signed with
+#   --requires), v12 (refused: its table could not be rolled back), then down x5:
+#   v11 -> v10 -> v9 -> v8 -> v6 -> v3
 #
 # with the real mix tasks, stops the checker, RESTARTS the node (it must come back on v3 from
 # its store, with no deploy), runs the checker again while it goes down x2 to v1, and checks what
@@ -41,6 +43,9 @@ defmodule Demo do
     {:v8, ["up"], @settle_ms, "v8  supervisor child added, unused"},
     {:v9, ["up"], @settle_ms, "v9  child used; feed process swapped"},
     {:v10, ["up"], @settle_ms, "v10 app restarted in place, 2 signers"},
+    {:v11, ["up"], @settle_ms, "v11 table rows migrated; --requires"},
+    {:v12, ["up"], @settle_ms, "v12 REFUSED: the table has no way back"},
+    {:down11, ["down"], @settle_ms, "back to v10 (table rows downgraded)"},
     {:down10, ["down"], @settle_ms, "back to v9 (app restarted again)"},
     {:down9, ["down"], @settle_ms, "back to v8 (feed swapped back)"},
     {:down8, ["down"], @settle_ms, "back to v6 (child removed)"},
@@ -149,14 +154,29 @@ defmodule Demo do
 
     expected_notices =
       [{"deployed", 2}, {"deployed", 3}, {"deployed", 6}, {"deployed", 7}, {"rolled_back", 6}] ++
-        [{"deployed", 8}, {"deployed", 9}, {"deployed", 10}, {"rolled_back", 9}] ++
-        [{"rolled_back", 8}, {"rolled_back", 6}, {"rolled_back", 3}]
+        [{"deployed", 8}, {"deployed", 9}, {"deployed", 10}, {"deployed", 11}] ++
+        [{"rolled_back", 10}, {"rolled_back", 9}, {"rolled_back", 8}, {"rolled_back", 6}] ++
+        [{"rolled_back", 3}]
+
+    # what ctl.exs printed from each `mix hotcode.deploy --json`: the exit code and the last line
+    # (the last one: v11's first attempt is refused on purpose, see REQUIRES)
+    json = fn mv ->
+      ~r/--json: (exit \d+, [^\n]*)/
+      |> Regex.scan(m[mv].out, capture: :all_but_first)
+      |> List.last()
+    end
+
+    deployed = [:v2, :v3, :v6, :v7, :v8, :v9, :v11]
+    failed = [:v4, :v5, :v12]
+
+    swapped =
+      "feed: terminate/2 while swapping: #{feed["conns"]} connection(s) handed over, none closed"
 
     [
       {"the checker's own verdict is green (exit #{status_a})", status_a == 0},
       {"the long-lived clients went #{Enum.join(sa["path"], " -> ")}",
        sa["path"] ==
-         ~w(v1/f1 v2/f2 v3/f3 v6/f3 v7/f3 v6/f3 v8/f3 v9/f3 v10/f3 v9/f3 v8/f3 v6/f3 v3/f3)},
+         ~w(v1/f1 v2/f2 v3/f3 v6/f3 v7/f3 v6/f3 v8/f3 v9/f3 v10/f3 v11/f3 v10/f3 v9/f3 v8/f3 v6/f3 v3/f3)},
       {"after each of the #{length(moves_seen)} moves EVERY long-lived client got the new format " <>
          "(slowest: #{moves_seen |> Enum.map(& &1["max_ms"]) |> Enum.max(fn -> "?" end)} ms after the first)",
        moves_seen != [] and Enum.all?(moves_seen, &(&1["reached"] == 16 and &1["missing"] == []))},
@@ -191,11 +211,18 @@ defmodule Demo do
       # swap
       {"SWAP: v9 changed the feed's child spec and its rollback changed it back: the process " <>
          "behind the #{feed["conns"]} TCP connections was replaced twice (#{Enum.map_join(swaps, ", ", &"#{&1["from"]} -> #{&1["to"]}")}), " <>
-         "during those two moves, no connection reopened, #{feed["lines"]} lines answered once and in order",
+         "during those two moves, no connection reopened, #{feed["lines"]} lines answered once and in order " <>
+         "(their counts are rows of the feed's table: the keeper held it while its owner was replaced)",
        m.v9.out =~ "Pulse.Workers: changed Pulse.Feed" and
          m.down9.out =~ "Pulse.Workers: changed Pulse.Feed" and
          length(swaps) == 2 and Enum.all?(swaps, &(&1["conns"] == feed["conns"])) and
          during.(Enum.at(swaps, 0), :v9) and during.(Enum.at(swaps, 1), :down9)},
+      {"SWAPPING?: the replaced feed process ran terminate/2 in both swaps with swapping?() true " <>
+         "and closed none of its #{feed["conns"]} connections; on the real shutdown before the restart it " <>
+         "said bye: #{feed_bye(m.restart.out)}",
+       m.v9.out =~ swapped and m.down9.out =~ swapped and
+         m.restart.out =~ ~s(got "bye" and was closed by the node) and
+         m.restart.out =~ ~r/feed: terminate\/2 on :shutdown: said bye to \d+ connection/},
       # application restart + two signers
       {"TWO SIGNERS: v10 pushed with one signature was refused (insufficient_signatures), with " <>
          "two but without --restart-app it was refused (application_callback), then deployed",
@@ -209,10 +236,32 @@ defmodule Demo do
          m.down10.out =~ @stats_restored and
          sa["stats"]["after"] - sa["stats"]["before"] == sa["replies"] + sa["fresh"] and
          not Enum.any?(fa, &(&1["kind"] == "stats_went_back"))},
+      # ETS tables
+      {"TABLE: v11 rewrote the feed table's rows v1 -> v2 through migrate/2 and its rollback took " <>
+         "them back through downgrade/2, #{feed["conns"]} rows each time, while their connections kept counting",
+       m.v11.out =~ "table :pulse_feed rows v1 -> v2 (#{feed["conns"]} rows)" and
+         m.down11.out =~ "table :pulse_feed rows v2 -> v1 (#{feed["conns"]} rows)"},
+      {"TABLE: the node refused v12 and said why: #{refusal(m.v12.out)}; the rows stayed on v2",
+       m.v12.out =~ "REFUSED" and m.v12.out =~ "could not be rolled back" and
+         m.v12.out =~ "add the downgrade clause" and not (m.v12.out =~ "table :pulse_feed rows") and
+         m.down11.out =~ "rows v2 -> v1"},
+      # requires + the CLI contract
+      {"REQUIRES: v11 signed with --requires naming v7's rolled-back patch was refused before " <>
+         "anything was loaded (requires_not_applied, exit 4); naming v10's live patch it was deployed",
+       m.v11.out =~ ~r/--json: exit 4, ok false, error.kind refused/ and
+         m.v11.out =~ "refused, as intended (requires_not_applied)" and
+         m.v11.out =~ "node now on v11"},
+      {"CLI: every mix hotcode.deploy --json ended with a JSON line and the exit code CI reads: " <>
+         "#{length(deployed)} deployed (#{inspect(json.(:v2))}), the vetoed one #{inspect(json.(:vetoed))}, " <>
+         "the refused v4, v5 and v12 #{inspect(json.(:v12))}",
+       Enum.all?(deployed, &(json.(&1) == ["exit 0, ok true, status deployed"])) and
+         json.(:vetoed) == ["exit 4, ok false, error.kind refused (exit_code 4)"] and
+         Enum.all?(failed, &(json.(&1) == ["exit 5, ok false, error.kind failed (exit_code 5)"]))},
       # persistence
       {"RESTART: the node booted from its v1 checkout and re-applied its stored patches by itself: " <>
-         "#{boot_lines(m.restart.out)} (and none of the rolled-back ones)",
-       boot_lines(m.restart.out) == "re-applied pulse v2, pulse v3"},
+         "#{boot_lines(m.restart.out)} (and none of the rolled-back ones); mix hotcode.status --json lists 2",
+       boot_lines(m.restart.out) == "re-applied pulse v2, pulse v3" and
+         m.restart.out =~ ~r/hotcode.status --json \(exit 0\): history \["[^"]+","[^"]+"\]\n/},
       {"RESTART: the second checker found it on #{List.first(sb["path"])} from the first answer, " <>
          "then went #{Enum.join(sb["path"], " -> ")} with the two rollbacks; its verdict is green (exit #{status_b})",
        sb["path"] == ~w(v3/f3 v2/f2 v1/f1) and status_b == 0}
@@ -231,6 +280,13 @@ defmodule Demo do
     case Regex.run(~r/node: (.*?)(\e\[0m)?$/m, out) do
       [_, why | _] -> why
       _ -> "no reason printed"
+    end
+  end
+
+  defp feed_bye(out) do
+    case Regex.run(~r/feed: (a connection open across the stop [^\n]*)/, out) do
+      [_, line] -> line
+      _ -> "no line from ctl.exs"
     end
   end
 

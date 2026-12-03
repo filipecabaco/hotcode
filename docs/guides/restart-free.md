@@ -5,7 +5,7 @@ whose `init/1` changed, an `Application.start/2` that now starts something new: 
 *new* process, and a restart normally loses state and closes every socket the old process
 owned.
 
-This guide covers the machinery that makes those changes without dropping connections:
+This guide covers the mechanisms that make those changes without dropping connections:
 the **holder**, **swap**, **supervision reconciliation**, and **in-place application
 restart**. The test suite exercises each of them (`test/handoff_test.exs`, `test/app_swap_test.exs`),
 and `examples/pulse` shows them under load, watched from outside: v8 adds a supervisor child,
@@ -41,7 +41,7 @@ connections.
 | `{:listening_sockets, _}` | the replacement's own `init/1` must bind the port; handing it the old state would leave it holding a closed listener |
 | `{:socket_backend_sockets, _}` | sockets of the `:socket` inet backend are not ports, so they cannot be handed over and would silently close |
 
-The check is a safety net, not a proof: a state can still reference an ETS table or a monitor
+The check does not prove a handoff safe: a state can still reference an ETS table or a monitor
 owned by the old process. Handoff is therefore opt-in for ordinary use (see below).
 
 ## `Hotcode.Swap`
@@ -142,7 +142,7 @@ history): without the retry, the deploy that swapped the Ticker dropped the conn
 Children are added or restarted *after* the suspended processes resume. Code in the same
 deploy that calls a new child can therefore run before that child exists. Treat it like a
 database migration: **expand, then contract.** Ship the child in one deploy, and the code that
-uses it in the next. (`examples/pulse` does exactly this: v8 adds `Pulse.Census` to the tree,
+uses it in the next. (`examples/pulse` does this: v8 adds `Pulse.Census` to the tree,
 v9 is the first release whose ticker calls it.)
 
 Why `retain_state` is opt-in: a changed child spec usually means a changed argument, and
@@ -154,8 +154,8 @@ changed it to get.
 Some changes are applied only when an application *starts*: a new `Application.start/2`, a
 *replaced* module with `@on_load`, a *replaced* NIF. Hotcode normally **blocks** these. (A *new*
 NIF module is not one of them: see [NIFs](#nifs-ship-a-new-module-beside-the-old-one), which
-needs no restart at all.) The alternative to a node
-restart is restarting just that one application inside the VM, with its workers' state and
+needs no restart at all.) Instead of a node restart,
+Hotcode can restart that one application inside the VM, with its workers' state and
 sockets held in the holder meanwhile (`Hotcode.AppSwap`):
 
 ```
@@ -168,9 +168,9 @@ start:    Application.ensure_all_started(app, original_restart_type): the NEW st
 restore:  every worker found at the same path gets its state (migrated) and sockets back
 ```
 
-### It needs two independent yeses
+### It needs two opt-ins
 
-Restarting an application interrupts it, so both parties must agree:
+Restarting an application interrupts it, so the signers and the operator both have to allow it:
 
 ```
 mix hotcode.build ... --restart-app my_app        # the signers ask, inside the signed statement
@@ -212,8 +212,8 @@ Anything unclaimed expires after 30 seconds and its sockets are closed.
 
 ### NIFs: ship a new module beside the old one
 
-A NIF is the classic thing that cannot be hot-loaded, and **Rustler NIFs cannot be upgraded in
-place at all**: loading a library over a module that already has one returns
+A loaded NIF library cannot be replaced under running processes, and **Rustler NIFs cannot be
+upgraded in place at all**: loading a library over a module that already has one returns
 `{:error, {:upgrade, 'Upgrade not supported by this NIF library.'}}`. So do not upgrade it.
 Ship the new version as a **new module** next to the old one and change only the facade that
 callers use (`examples/pulse`, v3, with a Rust crate per version):

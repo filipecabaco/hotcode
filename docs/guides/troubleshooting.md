@@ -44,6 +44,9 @@ every analyzer finding without changing anything.
 |---|---|---|---|
 | `:otp_mismatch` | block | built with a different OTP than the node runs | build with the node's OTP |
 | `:elixir_mismatch` | warn | different Elixir minor version | build with the node's Elixir |
+| `:build_env` | warn | the patch was compiled in a Mix environment other than `prod` | build with `MIX_ENV=prod` |
+| `:removed_exports` | warn | a changed module no longer exports functions the loaded one does | make sure no job queue, message in flight or capture still names them, or they fail with `:undef` |
+| `:protocol_impl_not_shipped` | warn | an implementation of a protocol outside `allowed_prefixes` is left out of the patch (reported by `mix hotcode.build`) | ship it with a release, see [protocol implementations](security.md#protocol-implementations) |
 | `:self_upgrade` | block | the patch touches Hotcode itself | upgrade Hotcode with a normal rolling deploy |
 | `:nif` | **warn** if the module is new, **block** if it replaces a loaded one | a module contains a NIF | a new one needs nothing (this is how a [side-by-side NIF](restart-free.md#nifs-ship-a-new-module-beside-the-old-one) ships). Replacing one: in-place application restart (below), or a rolling restart |
 | `:on_load` | warn if new, block if replacing | a module has `@on_load` | same |
@@ -86,7 +89,7 @@ node's operator lists `APP` in `allow_app_restart`. See
 
 ## Fixes, in code
 
-**A process crashes right after a deploy with a `KeyError` on a field you just added.** Its
+**A process crashes right after a deploy with a `KeyError` on a field you added.** Its
 state still has the old shape: Hotcode did not find it. Processes running code under
 `allowed_prefixes` are found by their state; code *outside* it (a library's process holding
 your struct) needs `carriers`:
@@ -97,7 +100,7 @@ config :hotcode,
   carriers: [Bandit.DelegatingHandler]
 ```
 
-**The connection supervisor died during a deploy (or just under load).** Connection processes
+**The connection supervisor died during a deploy (or under load).** Connection processes
 restarted after a normal exit count against its restart intensity:
 
 ```elixir
@@ -146,7 +149,7 @@ The node already runs this build, or the only differences are outside `allowed_p
 You deployed from the directory the node runs from. The `mix compile` that preceded the
 deploy overwrote the beams on disk, so the code on disk no longer equals what is loaded and a
 rollback could not restore the old code. Run the node from one directory and deploy from
-another (the `examples/pulse` project does exactly this).
+another (the `examples/pulse` project does this).
 
 ### `base_mismatch` right after a successful deploy
 
@@ -155,8 +158,8 @@ deploy. Rebuild: the patch is only valid on top of the exact code it was built a
 
 ### A node did not pick up a deploy after restarting
 
-Check `store_dir` is set and writable, that the node's `audit.log` shows `persist_failed`, and
-that the stored patch still fits the release: a release that has moved past it discards the
+Check that `store_dir` is set and writable, whether the node's `audit.log` shows
+`persist_failed`, and whether the stored patch still fits the release: a release that has moved past it discards the
 patch at boot (the log says `no_longer_fits_this_release`).
 
 ### Connections dropped during a deploy

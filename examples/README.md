@@ -35,17 +35,32 @@ one exception is the audit trail: the node writes it, nothing reads it back.
 | hooks: `before_deploy` vetoes during a maintenance window, `after_deploy`/`after_rollback` announce every move | v8 (vetoed, then deployed), every move |
 | supervision-tree reconciliation: a child added, then used by the NEXT deploy, removed by the rollback | v8, v9 |
 | `Hotcode.Swap` through the holder: a child spec change with `retain_state`, the process owning 4 TCP connections replaced, no byte lost or repeated | v9 and its rollback |
+| `Hotcode.Swap.swapping?/0` in `terminate/2`: the replaced feed process closes nothing; a real shutdown says `bye` and closes | v9 and its rollback; `ctl.exs restart` |
+| ETS rows migrated with `Hotcode.Table`: `migrate/2` on deploy, `downgrade/2` on rollback; the table kept by the keeper while its owner is replaced | v11 and its rollback; v9 |
+| a release refused because its table could not be rolled back (no `downgrade/2` clause), rows untouched | v12 |
+| `--requires`: a release naming a rolled-back release is refused before anything loads; naming a live one, accepted | v11 |
+| the CLI contract: `--json` on every `mix hotcode.deploy`, exit 0 when deployed, 4 when refused before loading, 5 when loaded and put back; `mix hotcode.status --json` | every `up`; the veto (4); v4, v5, v12 (5); `ctl.exs restart` |
 | in-place application restart (`Hotcode.AppSwap`): `--restart-app` signed plus `allow_app_restart`; refused without the flag; its worker's state kept | v10 and its rollback |
 | persistence: the node restarted from its v1 checkout comes back on the deployed version by itself, and rolled-back patches stay gone | `ctl.exs restart` after v3 |
 | Postgres untouched: the same backends, one row per answer | the checker |
 
 Not in `pulse`, so covered only by the test suite and the guides: **clusters**, a rollout across
 several nodes with a health gate and the undo of the nodes already done (`test/cluster_test.exs`
-runs it across real `:peer` nodes). A second node would make the example much heavier than
-what it would add. Also not shown: dynamic children re-adopted after an application restart
-(`c:Hotcode.Hook.after_app_restart/1`, `test/app_swap_test.exs`), and replacing a NIF *in place*
+runs it across real `:peer` nodes); **convergence**, a node that is behind pulling the signed
+patches it lacks from a peer; and the **deadman rollback**, a release signed with
+`--auto-rollback-after` undone on every node when one has not caught up in time. All three need
+several nodes, and a second node would make the example much heavier than what it would add.
+See the [clusters guide](../docs/guides/clusters.md). pulse signs no `auto_rollback` policy: on
+one node there is no node to lag behind, so it would never act.
+
+Also not shown: dynamic children re-adopted after an application restart
+(`c:Hotcode.Hook.after_app_restart/1`, `test/app_swap_test.exs`); replacing a NIF *in place*
 inside a restarted application (Rustler libraries cannot be upgraded in place; pulse ships a new
-NIF module instead, v3).
+NIF module instead, v3); casts and calls waiting in a swapped process's mailbox being re-sent to
+the new one (the feed's clients talk over TCP, whose bytes the holder keeps; the checker sees none
+lost); and `mix hotcode.check`, the Credo rules. pulse does not depend on Credo: it would add
+Credo and its dependencies to both checkouts of every run, and the rules would flag pulse's NIF
+modules, which it ships on purpose.
 
 ## `pulse/`: the project, its versions, and a checker
 
@@ -66,6 +81,9 @@ long each long-lived client took to receive the new reply format (tens of millis
 next request), the process behind the TCP connections being replaced, every hook notice, and
 any failure the moment it happens.
 
+`ctl.exs up` runs `mix hotcode.deploy --json` and prints the exit code and the result line, as a
+CI job would read them.
+
 | v | change | what it shows |
 |---|---|---|
 | 2 | a struct in every channel process's assigns gains a field; the reply format changes | state of live Phoenix channel processes migrated with no configuration and no migration code |
@@ -77,8 +95,10 @@ any failure the moment it happens.
 | 8 | a **new supervisor child** (`Pulse.Census`); first tried during a maintenance window | **vetoed** by the `before_deploy` hook, then deployed: the child is started in the running tree, nothing uses it yet |
 | 9 | the ticker uses the census (ticks count the clients); the TCP feed's **child spec changes** | expand then contract; the feed process is **replaced through the holder**, its 4 connections and their counts kept |
 | 10 | a new `Application.start/2` in the **stats application** | pushed with one signature: refused; with two but no `--restart-app`: refused; then **restarted in place**, its counter's state kept, no channel touched |
-| down | v10 -> v9 -> v8 -> v6 -> v3 | the stats app restarted again, the feed process swapped back, the census removed, the bump undone |
-| restart | the node's VM stopped and started again | it comes back on v3 from its store with no deploy; a second checker run then goes down to v1 |
+| 11 | the feed's **ETS table** gains a byte count per row (`Hotcode.Table`, vsn 2) | the rows are rewritten by `migrate/2` while the feed process is suspended; signed with `--requires` v7 first (refused, exit 4: v7 was rolled back), then v10 |
+| 12 | the table changes again, with no `downgrade/2` for the new shape | **refused** (exit 5): the rows go back as they were, the feed keeps counting |
+| down | v11 -> v10 -> v9 -> v8 -> v6 -> v3 | the rows downgraded, the stats app restarted again, the feed process swapped back, the census removed, the bump undone |
+| restart | the node's VM stopped and started again | the feed says `bye` to a connection open across the stop; the node comes back on v3 from its store with no deploy; a second checker run then goes down to v1 |
 
 The full code of every change, the real output and how to make the checker fail are in
 [pulse/README.md](pulse/README.md).
@@ -127,6 +147,12 @@ Found by `pulse`:
     run on fresh state for a moment before their old state is restored. pulse's stats counter
     answers `:not_ready` until its state arrives (see
     [Restart-free replacement](../docs/guides/restart-free.md#between-start-and-restore)).
+12. A limit, seen while writing v12: a release refused for its table migration stays loaded
+    while the rows are rewritten and checked, and processes the deploy does not suspend can run
+    it. The first v12 also changed `Pulse.version/0`, and 4 channel replies tagged v12 reached
+    clients before the refusal (the checker went red: `refused_release_answered` and a `STRAY`
+    switch). v12 now changes only the table and the feed, which the deploy suspends. Process
+    state migrations have the same window (v4 and v5 change only the ticker for that reason).
 
 Found by earlier examples (`ten_versions`, `live_edge`, `tcp_counter`, `in_vm_upgrade`,
 `socket_handoff`; removed in favour of `pulse`, they remain in the git history):

@@ -10,7 +10,7 @@
 # Options: --port 4043  --clients 16 (long-lived)  --fresh 2 (loops of brand-new clients)
 #          --feed-port 4044  --feeds 4 (long-lived TCP feed connections, 0: none)
 #          --pg-port P (default: the one `ctl.exs start` chose)  --no-pg
-#          --expect-bad 7 (the deliberate regression)  --refused 4,5 (releases the node refuses)
+#          --expect-bad 7 (the deliberate regression)  --refused 4,5,12 (releases the node refuses)
 #          --converge-ms 2000  --stop FILE  --out FILE (JSON lines)  --quiet
 #
 # The whole time it:
@@ -1402,7 +1402,7 @@ defmodule Main do
       tty: tty() != nil,
       out: out,
       expect_bad: ints(o, :expect_bad, [7]),
-      refused: ints(o, :refused, [4, 5]),
+      refused: ints(o, :refused, [4, 5, 12]),
       converge_ms: o[:converge_ms] || 2_000,
       fresh: fresh,
       feeds: feeds

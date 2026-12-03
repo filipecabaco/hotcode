@@ -1,8 +1,8 @@
 # Security policy
 
-Hotcode loads code into running production nodes, so its security matters more than most
-libraries'. The design is documented in the [security guide](docs/guides/security.md); this
-page is about reporting problems and what to expect.
+Hotcode loads code into running production nodes. The design is documented in the
+[security guide](docs/guides/security.md); this page covers reporting problems and what to
+expect.
 
 ## Reporting a vulnerability
 
@@ -18,7 +18,7 @@ acknowledge within a few days and will credit reporters who want credit.
 
 ## Scope
 
-In scope, and what we most want to hear about:
+In scope, in order of interest:
 
 * any way to make a node load or run code **without** `threshold` trusted signatures;
 * bypassing the audience, expiry, replay, `base`, `force`, `restart_apps` or module-policy
@@ -34,10 +34,11 @@ beyond what the guide describes.
 
 ## What has been reviewed
 
-Three independent adversarial reviews (two by Opus) have been run, a later multi-agent Opus review covered the CI tooling, Credo rules, ETS migration and cluster convergence, plus a hand-run end-to-end
-against a real node. Their findings, and the fixes, are summarised in the
-[changelog](CHANGELOG.md). They found no way to run code without a trusted key; they did find
-real availability, consent and failure-path problems, all fixed.
+Three independent adversarial reviews (two by Opus) have been run, plus a later multi-agent Opus
+review of the CI tooling, Credo rules, ETS migration and cluster convergence, and a hand-run
+end-to-end test against a real node. Their findings and the fixes are summarised in the
+[changelog](CHANGELOG.md). They found no way to run code without a trusted key. They did find
+availability, consent and failure-path problems, all fixed.
 
 That is evidence, not a guarantee. This is experimental software, not yet run against a
 production fleet. Before using it where it matters, run your own review, use `threshold: 2`,

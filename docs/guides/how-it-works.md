@@ -1,10 +1,10 @@
 # How it works
 
 This guide explains what happens inside a deploy, why each step is there, and what the
-library does when a step fails. You do not need it to use Hotcode, but you need it to trust
-it.
+library does when a step fails. You do not need it to use Hotcode; read it to decide whether to
+trust it.
 
-## The three ideas
+## Design
 
 1. **The live node is the baseline.** There is no stored release manifest to drift. To
    build a patch, the tooling asks the running node what it has and diffs against that.
@@ -125,8 +125,8 @@ written.
 
 ## When something fails
 
-The design rule is that every failure leaves the node either exactly as it was or loudly
-broken, never quietly half-upgraded.
+Every failure leaves the node either as it was or in a state that is reported, and locked when
+the old code cannot be confirmed. It is never left half-upgraded without a report.
 
 | failure | what happens |
 |---|---|
@@ -186,8 +186,7 @@ shell) are not deploy targets.
 
 ## Pitfalls it does not solve
 
-Found by reviewing the engine against how the BEAM really behaves. Each is something to design
-around today; the [Credo rules](static-analysis.md) find the ones that show in source.
+Found by reviewing the engine against the BEAM's behaviour. Design around each of them; the [Credo rules](static-analysis.md) find the ones that show in source.
 
 * **Closures stored anywhere die at the second deploy.** Hotcode keeps the displaced version of
   a module until the next deploy (one grace version, like the VM's own two), and purges it then.
@@ -248,7 +247,7 @@ around today; the [Credo rules](static-analysis.md) find the ones that show in s
 * **Removed functions are warned about, not checked.** The analyzer lists the exports a changed
   module drops (`:removed_exports`); an MFA in a job queue or a message in flight that names one
   still fails with `undef`.
-* **ETS** is handled by [`Hotcode.Table`](state-migration.md#ets-tables-hotcode-table): create
+* **ETS** is handled by [`Hotcode.Table`](state-migration.md#ets-tables): create
   tables with it and the rows are migrated and the table survives its owner. A plain `:ets.new/2`
   table is neither, and is lost with a replaced process.
 * **A supervisor's `init/1` runs again** (in a scratch process, to compare children). Keep

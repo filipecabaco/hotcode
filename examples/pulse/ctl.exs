@@ -15,6 +15,9 @@
 # The node needs TWO signatures (threshold 2) for every deploy and every rollback. `up` and
 # `down` hold both keys (`--key alice.key --key bob.key`), except for v10, which goes the way
 # two people would: `mix hotcode.build`, `mix hotcode.sign` by each, `mix hotcode.push`.
+# Every `mix hotcode.deploy` runs with `--json`: `up` prints its exit code and what the last
+# line of its output says (the contract a CI job relies on). v11 is deployed twice with
+# `--requires`: first naming a release that is not live (refused), then v10's (accepted).
 #
 # PULSE_NODE_ERL_OPTIONS="-sname pulse -setcookie c" is passed to the node only (to attach a shell).
 #
@@ -30,13 +33,17 @@ defmodule Ctl do
   @web 4043
   @feed 4044
   @deploy 4752
-  @last 10
+  @last 12
   # releases the node is expected to refuse: `up` tries each once, later moves go around them
-  @bad [4, 5]
+  @bad [4, 5, 12]
   # a release that is deployed, seen, and rolled back: later versions are built without it
   @regression [7]
   # the release that goes through build / sign / sign / push instead of `mix hotcode.deploy`
   @two_person 10
+  # the release deployed with `--requires`: once naming a release that is not live, once v10
+  @requires 11
+  # separates its two attempts in the output
+  @attempt "-- next attempt --"
   @changes %{
     1 => "baseline: replies {n, ck}",
     2 =>
@@ -53,7 +60,11 @@ defmodule Ctl do
     9 =>
       "the Ticker uses the census; the TCP feed's child spec changes, so its process is REPLACED (sockets kept)",
     10 =>
-      "a new Application.start/2 in the stats app: restarted IN PLACE; two signers, build/sign/sign/push"
+      "a new Application.start/2 in the stats app: restarted IN PLACE; two signers, build/sign/sign/push",
+    11 =>
+      "the feed's ETS table gains a byte count: its rows are rewritten (Hotcode.Table); signed with --requires v10",
+    12 =>
+      "REFUSED on purpose: the feed's table changes again but has no downgrade clause (no way back)"
   }
   # the files a version is made of (in the project and in each versions/vN overlay)
   @managed ["mix.exs", "mix.lock", "config", "lib", "priv", "native/crates", "stats"]
@@ -216,7 +227,9 @@ defmodule Ctl do
 
     log(run, "rollback-v#{from}", out)
     if status != 0, do: fail("rollback failed (exit #{status}):\n#{out}")
-    killed = Regex.run(~r/killed: \[([^\]]*)\]/, out, capture: :all_but_first) || ["?"]
+
+    killed =
+      Regex.run(~r/"?killed"?(?::| =>) \[([^\]]*)\]/, out, capture: :all_but_first) || ["?"]
 
     IO.puts(
       "  signed rollback accepted; processes killed: #{if killed == [""], do: "none", else: hd(killed)}"
@@ -282,18 +295,29 @@ defmodule Ctl do
     t0 = System.monotonic_time(:millisecond)
 
     {out, status} =
-      if v == @two_person,
-        do: two_person(run, v),
-        else: mix(["hotcode.deploy", deploy_url()] ++ both_keys(run), dev, run)
+      cond do
+        v == @two_person -> two_person(run, v)
+        v == @requires -> with_requires(run)
+        true -> mix(["hotcode.deploy", deploy_url(), "--json"] ++ both_keys(run), dev, run)
+      end
 
     ms = System.monotonic_time(:millisecond) - t0
     log(run, "deploy-v#{v}", out)
-    if v != @two_person, do: print_deploy(out)
+
+    if v != @two_person do
+      print_deploy(last_attempt(out))
+      IO.puts("  --json: " <> cli_result(last_attempt(out), status))
+    end
 
     cond do
       status == 0 ->
         print_hooks(run, hooks)
-        write_run(%{run | "current" => v, "stack" => [v | run["stack"]]})
+        patches = Map.put(Map.get(run, "patches", %{}), "#{v}", patch_version(out))
+
+        write_run(
+          Map.merge(run, %{"current" => v, "stack" => [v | run["stack"]], "patches" => patches})
+        )
+
         IO.puts("node now on v#{v} (#{ms} ms: build the patch, sign, send, apply)")
 
         if v in @bad,
@@ -305,7 +329,8 @@ defmodule Ctl do
 
         IO.puts(
           "\e[33mREFUSED by the node, as intended\e[0m (#{ms} ms): everything was put back, it " <>
-            "still runs v#{run["current"]}. `up` now goes to v#{next_up(run)}."
+            "still runs v#{run["current"]}. " <>
+            if(n = next_up(run), do: "`up` now goes to v#{n}.", else: "`up` has nothing left.")
         )
 
       out =~ "vetoed_by_hook" ->
@@ -372,6 +397,75 @@ defmodule Ctl do
     end)
   end
 
+  # v11 is signed with `--requires`, which names releases that must be live on the node. First
+  # it names v7's patch, which was rolled back (or a release that never existed): the node
+  # refuses it before anything is loaded (exit 4). Then it names v10's patch, which is live.
+  defp with_requires(run) do
+    patches = Map.get(run, "patches", %{})
+    gone = if 7 in run["skipped"], do: patches["7"], else: nil
+    gone = gone || "never-deployed"
+    live = patches["10"] || fail("v10's patch version is not known: deploy v10 with `up` first")
+
+    deploy = fn req ->
+      ["hotcode.deploy", deploy_url(), "--json", "--requires", req] ++ both_keys(run)
+    end
+
+    IO.puts("  \e[1mrequires #{gone}\e[0m (v7's patch, rolled back: not live)")
+    {out1, st1} = mix(deploy.(gone), dev_dir(run), run)
+    IO.puts("    --json: " <> cli_result(out1, st1))
+
+    if st1 == 4 and out1 =~ "requires_not_applied" do
+      IO.puts("    \e[33mrefused, as intended (requires_not_applied)\e[0m")
+      IO.puts("  \e[1mrequires #{live}\e[0m (v10's patch, live)")
+      {out2, st2} = mix(deploy.(live), dev_dir(run), run)
+      {out1 <> "\n#{@attempt}\n" <> out2, st2}
+    else
+      {out1, if(st1 == 0, do: 1, else: st1)}
+    end
+  end
+
+  defp last_attempt(out), do: out |> String.split(@attempt) |> List.last()
+
+  # the patch version `mix hotcode.deploy` / `build` printed last ("patch 1796259310: ...")
+  defp patch_version(out) do
+    case Regex.scan(~r/^patch (\S+):/m, out) do
+      [] -> nil
+      found -> found |> List.last() |> Enum.at(1)
+    end
+  end
+
+  # what `--json` put on the last line, with the exit code: the CI contract
+  defp cli_result(out, status) do
+    case json_line(out) do
+      %{"ok" => true} = j ->
+        "exit #{status}, ok true, status #{j["status"]}"
+
+      %{"ok" => false, "error" => e} ->
+        "exit #{status}, ok false, error.kind #{e["kind"]} (exit_code #{e["exit_code"]})"
+
+      _ ->
+        "exit #{status}, no JSON line"
+    end
+  end
+
+  defp json_line(out) do
+    out
+    |> String.split("\n", trim: true)
+    |> Enum.reverse()
+    |> Enum.find_value(fn l ->
+      with "{" <> _ <- l, {:ok, %{"ok" => _} = j} <- JSON.decode(l), do: j, else: (_ -> nil)
+    end)
+  rescue
+    _ -> nil
+  end
+
+  defp find_key(%{} = m, k) do
+    Map.get(m, k) || Enum.find_value(Map.values(m), &find_key(&1, k))
+  end
+
+  defp find_key(l, k) when is_list(l), do: Enum.find_value(l, &find_key(&1, k))
+  defp find_key(_, _), do: nil
+
   defp short(arg), do: String.replace(arg, run_prefix(), "WORK/")
   defp run_prefix, do: read_run()["work"] <> "/"
 
@@ -428,11 +522,15 @@ defmodule Ctl do
     step("restart: the node's VM is stopped and started again (its checkout on disk is still v1)")
     t0 = System.monotonic_time(:millisecond)
     hooks = hook_mark(run)
+    # a feed connection open across the stop: a real shutdown, so Pulse.Feed says bye
+    probe = feed_open()
 
     if alive?(run["node_pid"]) do
       System.cmd("kill", [run["node_pid"]], stderr_to_stdout: true)
       wait_dead(run["node_pid"], 100)
     end
+
+    IO.puts("  feed: a connection open across the stop #{feed_after_stop(probe)}")
 
     for p <- [@web, @feed, @deploy], do: wait_free(p, 100)
     IO.puts("  stopped os pid #{run["node_pid"]}")
@@ -444,11 +542,15 @@ defmodule Ctl do
 
     print_hooks(run, hooks)
 
-    {out, _} =
-      mix(["hotcode.status", deploy_url(), "--key", key(run, "alice")], dev_dir(run), run)
+    {out, st} =
+      mix(
+        ["hotcode.status", deploy_url(), "--json", "--key", key(run, "alice")],
+        dev_dir(run),
+        run
+      )
 
-    with [_, history] <- Regex.run(~r/"history" => (\[[^\]]*\])/, out),
-         do: IO.puts("  hotcode.status: history #{history}")
+    history = out |> json_line() |> find_key("history")
+    IO.puts("  hotcode.status --json (exit #{st}): history #{JSON.encode!(history)}")
 
     IO.puts(
       "node restarted (os pid #{run["node_pid"]}, #{System.monotonic_time(:millisecond) - t0} ms); " <>
@@ -668,7 +770,12 @@ defmodule Ctl do
   # what `mix hotcode.deploy` said, without the compiler's chatter; a long module list is cut
   # short (the whole output is in WORK/logs)
   defp print_deploy(out) do
-    lines = String.split(out, "\n")
+    # the --json line and the raw refusal are summed up below (in full in WORK/logs)
+    lines =
+      out
+      |> String.split("\n")
+      |> Enum.reject(&String.starts_with?(&1, ["{\"", "deploy refused: ", "plan refused: "]))
+
     from = Enum.find_index(lines, &(&1 =~ ~r/^(patch |nothing to deploy)/)) || length(lines)
     upto = Enum.find_index(lines, &(&1 =~ ~r/^(deployed|\*\* \(Mix\))/)) || length(lines)
     {mods, other} = lines |> Enum.slice(from, upto - from) |> Enum.split_with(&(&1 =~ ~r/^  ~ /))
@@ -701,7 +808,9 @@ defmodule Ctl do
       |> binary_part(from, byte_size(body) - from)
       |> String.split("\n", trim: true)
       |> Enum.each(fn l ->
-        IO.puts("  hook: " <> (l |> String.split(" ", parts: 2) |> List.last()))
+        text = l |> String.split(" ", parts: 2) |> List.last()
+        # Pulse.Feed.terminate/2 writes to the same log
+        IO.puts("  " <> if(String.starts_with?(text, "feed: "), do: text, else: "hook: " <> text))
       end)
     end
   end
@@ -710,6 +819,27 @@ defmodule Ctl do
     dir = Path.join(run["work"], "logs")
     File.mkdir_p!(dir)
     File.write!(Path.join(dir, "#{System.os_time(:millisecond)}-#{name}.log"), out)
+  end
+
+  defp feed_open do
+    opts = [:binary, packet: :line, active: false]
+
+    with {:ok, s} <- :gen_tcp.connect(~c"127.0.0.1", @feed, opts, 2_000),
+         :ok <- :gen_tcp.send(s, "ctl:1\n"),
+         {:ok, "1 ctl:1 " <> _} <- :gen_tcp.recv(s, 0, 2_000) do
+      s
+    else
+      other -> {:not_open, other}
+    end
+  end
+
+  defp feed_after_stop({:not_open, why}), do: "could not be opened (#{inspect(why)})"
+
+  defp feed_after_stop(s) do
+    case {:gen_tcp.recv(s, 0, 5_000), :gen_tcp.recv(s, 0, 5_000)} do
+      {{:ok, "bye\n"}, {:error, :closed}} -> ~s(got "bye" and was closed by the node)
+      other -> "did not get a bye: #{inspect(other)}"
+    end
   end
 
   defp step(text), do: IO.puts("\n\e[1m#{text}\e[0m")

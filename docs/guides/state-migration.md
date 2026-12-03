@@ -44,7 +44,7 @@ iex> Hotcode.StructMigrator.migrate(%{acct: old}, %{Acct => defaults})
 %{acct: %{__struct__: Acct, balance: 10, currency: "EUR"}}
 ```
 
-**What it does not do:** it cannot reach into ETS (see [`Hotcode.Table`](#ets-tables-hotcode-table)),
+**What it does not do:** it cannot reach into ETS (see [`Hotcode.Table`](#ets-tables)),
 `:persistent_term` or the process dictionary, and it cannot guess the *meaning* of a changed field. If `balance` used to hold
 euros and now holds cents, that is level 2.
 
@@ -209,7 +209,7 @@ struct-migrated (its user module is unknown), with a warning.
 * **Test your migrations.** A `migrate/2` is a pure function. Test each step and the chain,
   including `downgrade`, with ordinary unit tests or property tests.
 
-## ETS tables: `Hotcode.Table`
+## ETS tables
 
 Process state is migrated; the rows of an ETS table are not. When a deploy changes what a table
 stores, the new code reads rows the old code wrote, and every read crashes or returns nonsense
@@ -258,7 +258,7 @@ rows. A table you already have is registered with `Hotcode.Table.adopt(table, My
 
 ## What is not migrated
 
-* ETS tables made with plain `:ets.new/2` (use [`Hotcode.Table`](#ets-tables-hotcode-table)),
+* ETS tables made with plain `:ets.new/2` (use [`Hotcode.Table`](#ets-tables)),
   `:persistent_term`, the process dictionary.
 * State of processes that are not `gen_server`, `gen_statem` or supervisors started through
   `proc_lib`. A plain `spawn` loop never leaves the code version it started in; it shows up as

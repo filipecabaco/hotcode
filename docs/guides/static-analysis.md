@@ -173,7 +173,6 @@ once a second deploy has replaced the module. Attach `&MyApp.Telemetry.handle/4`
 
 ## A demonstration
 
-
 The [`pulse` example](../../examples/README.md) contains a deliberate mistake: release 5 of its
 ticker forgets a `downgrade/2` step, so the node refuses it at deploy time. The rule finds it
 without a node:
@@ -192,3 +191,8 @@ show a forced NIF swap.)
 Run `mix compile && mix hotcode.check --strict` in the job that compiles the project, before
 the deploy job: the rules need no node and no key, and a failure costs seconds, where the
 analyzer's refusal costs a pipeline run. See [Deploying from CI](ci.md).
+
+The rules read the code; they cannot see what a deploy does to a running process. For that, run
+the deploy itself in a test: `assert_survives_redeploy/3` turns `HC0003` (a closure kept in
+state) and `HC0006` (a local receive loop) into a failing test, see
+[Testing your hot deploys](testing.md).

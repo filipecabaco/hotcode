@@ -43,7 +43,7 @@ rollback does not take it: undoing an incident never waits for a roll.
 
 What a roll does not do: it is not a transaction. A node that dies between preflight and its
 turn fails the roll at `:deploy`, and the nodes before it are rolled back. A node that is
-partitioned away is simply not a target; see below. A node that is connected but slow (its
+partitioned away is not a target; see below. A node that is connected but slow (its
 loader busy, or the whole VM stalled) stays a target: the roll fails at `:plan` on it after
 `node_timeout`, and the gate counts it as "not applied". Two coordinators that cannot see each
 other (a partition) do not share the lock either; `expected_nodes` and the preflight are what
@@ -75,7 +75,7 @@ Known limits of `requires` and `Hotcode.Cluster.applied?/2`:
 Suppose release 2 changes a message from `{:ping, n}` to `{:ping, %{n: n, v: 2}}`. During the
 roll, a node on release 1 receives it, and release 1's code has no clause for it. It crashes.
 
-The tempting fix is "make the receiver translate". That works in one direction only. Release 2
+Making the receiver translate works in one direction only. Release 2
 can learn to read the old format, because release 2's code is new. Release 1 can never learn to
 read the new one, because release 1's code is already running and cannot be changed. So whichever
 direction runs from a new node to an old node breaks, and an old node stays around for as long
@@ -92,7 +92,7 @@ The only order that works is **expand, then contract**, in three releases:
 It is the same shape as the supervisor child you add in one deploy and use in the next, and the
 Postgres migration you expand before the code that needs it.
 
-## The three pieces the library gives you
+## What the library provides
 
 ### 1. `requires`: the order, signed
 
@@ -223,7 +223,7 @@ A node configured for two signatures refuses a one-signature envelope that its p
 
 **The TTL is a hard limit.** An envelope expires (`mix hotcode.sign --ttl-minutes`, 15 by
 default). A node that lags for longer than that cannot catch up from it: the deploy is refused as
-`:expired`. That is the signers' deadline doing its job, not a bug. Every copy carries the same
+`:expired`. This is the signers' deadline, by design. Every copy carries the same
 expiry, so it is reported at once and not retried. Such a node needs a new signed envelope (or a
 new image), as it would without this mode.
 
@@ -393,7 +393,7 @@ whatever `Demo.Wire` is live at that millisecond:
 * R2 refused cluster-wide before any node changes while one node lacks R1;
 * R2 applied early on one node holds the old format back until the laggards catch up, then
   switches by itself;
-* **the same change in one release**: the old nodes' inboxes crash. The scheme is not decoration;
+* the same change in one release: the old nodes' inboxes crash;
 * rolling R2 back under traffic: no message lost;
 * a partitioned node: the documented blind spot, and `expected_nodes` closing it.
 

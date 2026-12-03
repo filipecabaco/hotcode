@@ -1,9 +1,8 @@
 # Security
 
-Hot loading hands whoever can trigger it **arbitrary code execution** on production. That
-is not a flaw of this library; it is what hot loading is. So security is not a feature added
-to Hotcode, it is the shape of it: the node is default-deny, holds no secret, and every
-decision about running code is made by signatures from people, not by network position.
+Hot loading gives whoever can trigger it **arbitrary code execution** on production. Hotcode
+is built around that: the node is default-deny and holds no secret, and every decision about
+running code is made by signatures from people, never by network position.
 
 The question this guide answers is: *who can make a node load code, and what stops everyone
 else?*
@@ -127,10 +126,10 @@ Nothing allocates atoms or decodes untrusted terms before step 4, archives are i
 capped steps before anything else, and every field of a signed statement is type-checked
 once, so a malformed envelope cannot crash the verifier.
 
-### The module policy is blast-radius control, not isolation
+### The module policy limits the blast radius
 
-Code you are allowed to deploy can still do anything your application can. What the policy
-prevents is a stolen key being used to replace `:crypto`, `:ssl`, `:code`, or Hotcode's own
+The policy does not isolate anything: code you are allowed to deploy can still do anything your
+application can. What it prevents is a stolen key being used to replace `:crypto`, `:ssl`, `:code`, or Hotcode's own
 checks. Keep `allowed_prefixes` as narrow as your deploys need.
 
 ### Protocol implementations
@@ -191,7 +190,7 @@ standard-library protocol needs a release.
 
 ## Rollback is a deploy
 
-Undoing code is as powerful as installing it (an attacker would happily roll back a security
+Undoing code carries the same risk as installing it (an attacker could roll back a security
 fix), so a rollback is a signed statement that names the version it undoes and needs the same
 threshold, audience, expiry and replay protection as a deploy.
 
@@ -242,8 +241,8 @@ must never make two halves undo each other.
 
 ## Signing is informed consent
 
-The weak point of any multi-party signing scheme is the second signer who signs without
-looking. Hotcode defends it in two places:
+A multi-party signing scheme fails when the second signer signs without looking. Hotcode
+guards against that in two places:
 
 * `mix hotcode.sign` prints what the signature authorizes (type, audience, version, issue and
   expiry time, whether it overrides safety checks, applications that may be restarted, breaking
@@ -284,8 +283,8 @@ private CA with `--cacert ca.pem` or `HOTCODE_CACERT`, or `cacertfile:` in `Hotc
   (`config :hotcode, locked: true` starts locked). It is held in memory.
 * **Failure lockout.** Five rejected *envelopes* in a minute lock deploys for five minutes.
   Rejections that reach this point already carry a valid request signature (or came over
-  distribution), so only key or cookie holders can trigger it; anonymous traffic never counts, so strangers cannot lock operators
-  out. A signed rollback still works during a lockout.
+  distribution), so only key or cookie holders can trigger it. Anonymous traffic never counts,
+  so strangers cannot lock operators out. A signed rollback still works during a lockout.
 * **Self-lock.** If an undo cannot be completed or a crash cannot be recovered from, the
   node locks itself until an operator has inspected it.
 

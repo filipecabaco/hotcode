@@ -94,11 +94,11 @@ config :hotcode,
 | `trusted_keys` | the public keys that may sign. **Required.** |
 | `audience` | the environment's name; every signed patch must carry it, so a patch signed for staging is useless against production. **Required.** |
 | `allowed_prefixes` | which modules a patch may touch. `"MyApp"` matches `MyApp` and `MyApp.*`. OTP, the Elixir standard library and Hotcode are always refused. **Required.** |
-| `store_dir` | where applied patches, the replay counter and the audit log live. Without it a restart loses patches. **Strongly recommended.** |
+| `store_dir` | where applied patches, the replay counter and the audit log live. Without it a restart loses patches. Recommended. |
 | `server` | the HTTP endpoint. Plain HTTP is refused off loopback, so use `tls:` for anything reachable. |
 
-Until the three required keys are set, **every deploy is refused**. That is deliberate:
-there is no state in which a freshly installed node accepts code from anyone.
+Until the three required keys are set, every deploy is refused, so a freshly installed node
+accepts code from no one.
 
 The full list is in the [Operations guide](operations.md#configuration-reference).
 
@@ -109,7 +109,7 @@ you ship today. Make sure the release you build is the one your later deploys co
 against.
 
 If you use `mix release`, nothing special is needed: releases load every module at boot,
-which is exactly what the node reports when it is asked what it runs.
+which is what the node reports when it is asked what it runs.
 
 ## 5. Deploy a change
 
@@ -134,7 +134,7 @@ patch 8f2c1d0: 2 changed, 0 new, 0 removed (8185 bytes)
 deployed: ...  "migrated" => 1, "ms" => 8, "ok" => true
 ```
 
-What just happened:
+What the deploy did:
 
 1. the task compiled your project and asked the node what it runs;
 2. it built the smallest patch (only beams whose code differs) and signed it;
@@ -158,7 +158,7 @@ signature is not enough, so split the flow so each person reviews and signs for 
 ```
 alice$ mix hotcode.build https://host:4747 --key alice.key --out patch.hcp
 alice$ mix hotcode.sign  patch.hcp --key alice.key
-        # hand patch.hcp to bob however you like: it is just a file
+        # hand patch.hcp to bob however you like: it is a file
 bob$   mix hotcode.sign  patch.hcp --key bob.key      # shows what he is signing, asks first
 bob$   mix hotcode.push  patch.hcp https://host:4747 --key bob.key
 ```
@@ -195,5 +195,7 @@ by the transport.
 * [How it works](how-it-works.md): what happens inside a deploy, and what happens when
   something goes wrong in the middle of one.
 * [State migration](state-migration.md): structs, `Hotcode.Versioned`, `code_change/3`.
+* [Testing your hot deploys](testing.md): deploy the next version under your processes in a
+  test, before a node sees it.
 * [Security](security.md): the threat model and a deployment checklist.
 * [Operations](operations.md): configuration, audit log, kill switch, clusters.

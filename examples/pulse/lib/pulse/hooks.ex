@@ -5,7 +5,8 @@ defmodule Pulse.Hooks do
     * `before_deploy/1` VETOES every deploy while the maintenance flag file exists
       (`elixir ctl.exs maintenance on`): nothing is loaded, nothing changes.
     * `after_deploy/1` and `after_rollback/1` write a line to the hook log (what changed in
-      the supervision tree, which application was restarted in place) and announce the move
+      the supervision tree, which application was restarted in place, which table's rows
+      changed version) and announce the move
       to every client in `room:lobby` (a `"notice"` event the checker counts).
 
   They run inside the deploy, on the node, so they are quick and never raise.
@@ -72,7 +73,28 @@ defmodule Pulse.Hooks do
         "#{app} restarted in place, state restored: #{restored}, lost: #{length(lost)}"
       end
 
-    tree ++ apps
+    tree ++ apps ++ tables()
+  end
+
+  # Hotcode.Table versions that moved since the last deploy or rollback (the report does not
+  # list tables, so the hook compares what the keeper says now with what it said last time)
+  defp tables do
+    now = Map.new(Hotcode.Table.versions(), fn {name, t} -> {name, {t.vsn, t.size}} end)
+    before = :persistent_term.get({__MODULE__, :tables}, %{})
+    if now != before, do: :persistent_term.put({__MODULE__, :tables}, now)
+
+    for {name, {vsn, size}} <- now,
+        {old, _} <- [Map.get(before, name)],
+        old != vsn,
+        do: "table #{inspect(name)} rows v#{old} -> v#{vsn} (#{size} rows)"
+  end
+
+  @doc "Appends a line to the hook log (also used by Pulse.Feed.terminate/2)."
+  def log(text) do
+    if log = Application.get_env(:pulse, :hook_log),
+      do: File.write(log, "#{System.os_time(:millisecond)} #{text}\n", [:append])
+
+    :ok
   end
 
   defp name(pid) do

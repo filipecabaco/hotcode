@@ -93,7 +93,7 @@ your pipeline holds that power. Ways to keep it bounded:
 * **`threshold: 2` with a human as the second signer.** CI builds and signs; a person signs
   second. A stolen CI key alone cannot deploy. It does not make a compromised *build* harmless:
   the second signer is approving what `describe` shows (module names, versions, the patch's
-  sha256), not reading beams. To really check, rebuild the patch independently and compare its
+  sha256), not reading beams. To check the build, rebuild the patch independently and compare its
   `patch sha256` with what CI built. This is the setup the example in
   [Two signers](#two-signers-ci-builds-a-person-approves) uses.
 
