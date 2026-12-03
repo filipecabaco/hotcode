@@ -72,39 +72,16 @@ defmodule Hotcode.Fixtures do
   ]
 
   @doc "Directory holding the compiled beams of an example (built once, in a separate VM)."
-  def dir(key) do
-    case :persistent_term.get({__MODULE__, key}, nil) do
-      nil ->
-        {src, _} = Map.fetch!(@sources, key)
+  def dir(key), do: release(key).dir
 
-        out =
-          Path.join(System.tmp_dir!(), "hotcode_fx_#{key}_#{System.unique_integer([:positive])}")
-
-        File.mkdir_p!(out)
-
-        pa =
-          :code.get_path()
-          |> Enum.map(&to_string/1)
-          |> Enum.filter(&String.contains?(&1, "_build"))
-          |> Enum.flat_map(&["-pa", &1])
-
-        files = Path.wildcard(Path.join(src, "**/*.ex"))
-        {output, 0} = System.cmd("elixirc", pa ++ ["-o", out | files], stderr_to_stdout: true)
-        _ = output
-        :persistent_term.put({__MODULE__, key}, out)
-        out
-
-      out ->
-        out
-    end
+  @doc "The example compiled (once, by an external elixirc): a `Hotcode.Test.Release`."
+  def release(key) do
+    {src, version} = Map.fetch!(@sources, key)
+    Hotcode.Test.build(src, version: version)
   end
 
   @doc "Packed bundle (binary) for an example."
-  def bundle(key) do
-    {_, version} = Map.fetch!(@sources, key)
-    {:ok, bin} = Bundle.build_from_beams(dir(key), version)
-    bin
-  end
+  def bundle(key), do: release(key).binary
 
   @doc "All bundles as a map, built once."
   def bundles do

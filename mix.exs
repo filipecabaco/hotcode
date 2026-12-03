@@ -12,7 +12,11 @@ defmodule Hotcode.MixProject do
       elixir: "~> 1.17",
       test_coverage: [
         # test scaffolding is not the library
-        ignore_modules: [~r/^Demo\./, ~r/^Hotcode\.(Demo|Fixtures|TestCluster|WirePinger|E2E)/],
+        ignore_modules: [
+          ~r/^Demo\./,
+          ~r/^TestSupport\./,
+          ~r/^Hotcode\.(Demo|Fixtures|TestCluster|WirePinger|E2E)/
+        ],
         export: "default",
         summary: [threshold: 80]
       ],
@@ -45,6 +49,9 @@ defmodule Hotcode.MixProject do
       # work without them.
       {:plug, "~> 1.20", optional: true},
       {:bandit, "~> 1.12", optional: true},
+      # Only for the property form of `Hotcode.Test.assert_roundtrip/3`: list it in your own
+      # test deps to use it (the rest of `Hotcode.Test` works without it)
+      {:stream_data, "~> 1.1", optional: true},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false}
     ]
   end
@@ -84,6 +91,7 @@ defmodule Hotcode.MixProject do
         "docs/guides/clusters.md": [title: "Clusters and mixed versions", filename: "clusters"],
         "docs/guides/ci.md": [title: "Deploying from CI", filename: "ci"],
         "docs/guides/static-analysis.md": [title: "Credo rules", filename: "static-analysis"],
+        "docs/guides/testing.md": [title: "Testing your hot deploys", filename: "testing"],
         "docs/guides/operations.md": [filename: "operations"],
         "docs/guides/troubleshooting.md": [filename: "troubleshooting"],
         "examples/README.md": [title: "Examples", filename: "examples"],
@@ -147,6 +155,12 @@ defmodule Hotcode.MixProject do
           Hotcode.Swap,
           Hotcode.Supervision,
           Hotcode.AppSwap
+        ],
+        "Testing your hot deploys": [
+          Hotcode.Test,
+          Hotcode.Test.Release,
+          Hotcode.Test.Load,
+          Hotcode.Test.Cluster
         ],
         "Extension points": [Hotcode.Hook],
         Transport: [Hotcode.Server, Hotcode.Client]

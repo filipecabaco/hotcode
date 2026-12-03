@@ -155,8 +155,35 @@ defmodule Hotcode.Loader do
   @spec status() :: map()
   def status, do: GenServer.call(__MODULE__, :status)
 
-  @doc false
+  @doc """
+  Forgets everything this loader knows: the stack of deploys (so nothing can be rolled back
+  any more), the modules it tracks, and the replay window of signed statements. The code that
+  is loaded stays loaded.
+
+  **For tests only.** Each test that deploys starts from a loader that has deployed nothing;
+  `use Hotcode.Test` calls it before and after every test. On a node that serves deploys it
+  would reopen the replay window of the statements it has already applied.
+  """
+  @spec reset() :: :ok
   def reset, do: GenServer.call(__MODULE__, :reset)
+
+  @doc """
+  The processes still running the OLD code of `module` (the version a deploy displaced), without
+  purging anything.
+
+  A process in this list after a deploy is one the next deploy of `module` has to kill or refuse:
+  a plain process that loops through a local call, or one inside a long call of the old code.
+  `Hotcode.Loader` refuses (`{:error, {:lingering_old_code, %{module => pids}}}`) rather than
+  kill it, and names the processes found here.
+  """
+  @spec pids_on_old_code(module()) :: [pid()]
+  def pids_on_old_code(module),
+    do:
+      for(
+        pid <- Process.list(),
+        :erlang.check_process_code(pid, module, allow_gc: false) == true,
+        do: pid
+      )
 
   # -- server ---------------------------------------------------------------
 
@@ -1213,14 +1240,6 @@ defmodule Hotcode.Loader do
         into: %{},
         do: {mod, pids}
   end
-
-  defp pids_on_old_code(mod),
-    do:
-      for(
-        pid <- Process.list(),
-        :erlang.check_process_code(pid, mod, allow_gc: false) == true,
-        do: pid
-      )
 
   # Processes whose state must follow the code: callback module changed, or a
   # configured "carrier" (code outside allowed_prefixes, e.g. Bandit.DelegatingHandler)
