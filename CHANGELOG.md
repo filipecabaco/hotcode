@@ -11,6 +11,76 @@ and not yet run against a production fleet.
 
 ### Added
 
+- **Deadman rollback: `convergence: [mode: :auto]` and a signed `auto_rollback` policy.**
+  `mix hotcode.build` / `mix hotcode.deploy --auto-rollback-after 120s [--auto-rollback-attempts N]`
+  puts `"auto_rollback": {"after_ms": ..., "attempts": ...}` inside the signed statement (shape
+  checked by `Hotcode.Trust`, `:bad_statement` otherwise; shown to co-signers as an
+  `AUTO-ROLLBACK:` line). In `:auto` mode, when a reachable node could not follow such a release
+  (its pulls failed) by the signed deadline, one coordinator (the lowest node name on the head,
+  under the roll lock, with a strict majority of the cluster visible, no unreachable node on the
+  head, nothing requiring it) undoes that release, and only it, on every node that has it, through
+  the new `Hotcode.Loader.auto_rollback/2`, which checks the stack entry carries the policy.
+  Audit `:cluster_auto_rollback` / `:cluster_auto_rollback_failed`, telemetry
+  `[:hotcode, :cluster, :auto_rollback]`, `report().converge.state == :rolled_back`. Never twice,
+  never a cascade, a failure is not retried. No policy in the statement (the default, byte for
+  byte as before) or any other mode: nothing is ever undone automatically. Stack entries now
+  keep `requires`, the policy and when they were applied (`Hotcode.Loader.status/0`: `head`,
+  `required`).
+- **Converging forward: `convergence: [mode: :converge]`.** A reachable node that is behind
+  (its release is in the history of the one release ahead of all others) pulls the signed
+  envelopes it lacks from a random peer's `store_dir` and deploys them through its own loader,
+  with its own verification (threshold, audience, expiry, replay, base, `requires`, policy). Not
+  during a roll, not while locked or locked out, never across a fork (reported as
+  `[:hotcode, :cluster, :cannot_converge]`) and never from an unreachable node. Bounded by
+  `attempts: 3` and `backoff_ms: 5_000`, then `[:hotcode, :cluster, :converge_failed]` with the
+  reason; an envelope past its TTL is refused as `:expired`, by design. Only nodes with a
+  `store_dir` can be sources. New: `Hotcode.Store.stored/0`, `Hotcode.Store.envelope/1`,
+  `Hotcode.Cluster.Members.lineage/0`, and `converge:` in `Members.report/0`. `:report` stays
+  the default and changes nothing.
+- **A cluster-wide version table and a convergence report.** Every node keeps a table of every
+  node and its release (`Hotcode.Cluster.members/0`), updated by announcements, node monitoring
+  and a 10 s probe. A cluster left on two releases after a roll is reported (log, audit,
+  telemetry `[:hotcode, :cluster, :diverged]`); nothing is undone, a roll in progress and an
+  unreachable node are not judged. Report mode first; automatic action is a later step.
+- **ETS migration: `Hotcode.Table`.** Versioned ETS tables (`use Hotcode.Table, vsn: N`): a
+  deploy that changes what a table stores rewrites its rows through `migrate/2` steps, a rollback
+  runs the newer module's `downgrade/2` first, and a release with a hole in the chain or no way
+  back is refused with the table untouched. Tables have a keeper as heir, so they survive their
+  owner being replaced and are taken over by the new one.
+- **Pitfalls found by review, fixed:** the old version of a module is kept until the next deploy
+  (a closure now survives one deploy); `Swap` re-sends the casts and messages waiting in the old
+  process's mailbox; a process that is too busy to answer is migrated like any struct holder
+  instead of skipped; `before_deploy` is not asked while stored patches are re-applied at boot;
+  new analyzer findings `:removed_exports` and `:build_env`; five more Credo rules.
+- **Igniter installer.** `mix igniter.install hotcode` (or `mix hotcode.install`) adds the node's
+  `config :hotcode` for `:prod` to `config/runtime.exs`, Credo and the Hotcode plugin, and
+  `jason` on Elixir 1.17; it trusts no key. Igniter is an optional dependency.
+- **Credo rules** for code that will be hot-deployed (`Hotcode.Credo.checks/0`): `@on_load`,
+  `:erlang.load_nif/2`, a closure kept in state, ETS or a message (it fails with `:badfun` two
+  deploys later), and a `Hotcode.Versioned` module with a missing `migrate/2` or `downgrade/2`
+  step. Installable and callable from your project: `mix hotcode.check` runs them with no
+  configuration, `mix hotcode.credo.install` adds `Hotcode.Credo.Plugin` to your `.credo.exs`.
+  Guide: [Credo rules](docs/guides/static-analysis.md).
+- **Elixir 1.17 and OTP 26 are supported**; the test matrix runs every pair from Elixir 1.17 /
+  OTP 26 to Elixir 1.20 / OTP 29 (`.github/workflows/ci.yml`, locally `scripts/matrix.exs`).
+  Hotcode reads JSON through the built-in `JSON` from Elixir 1.18, and through the optional
+  `jason` on 1.17, which your application then lists as a dependency.
+- **Deploying from CI.** A toolchain image (`docker/Dockerfile`, one tag per OTP and Elixir pair)
+  with a stand-alone `hotcode` command that signs, pushes, inspects and rolls back without your
+  project (`describe`, `sign`, `push`, `rollback`, `status`, `gen-key`); building a patch stays
+  `mix hotcode.build`, in your project. Every command takes `--json` (one object on stdout) and
+  exits with a code that says what happened: 2 usage, 3 unreachable, 4 refused (nothing
+  changed), 5 a roll that failed. `--key env:NAME` reads a private key from a CI secret.
+  `mix hotcode.describe` prints what an envelope authorizes. New guide
+  [Deploying from CI](docs/guides/ci.md); workflows to test the repository and publish the image.
+
+- **Clusters.** `Hotcode.Rollout` runs a dry run on every node before touching any, so a patch
+  one node would refuse never runs on the others. `--requires VERSION` (signed in the statement)
+  makes a release wait for an earlier one to be live on every node. `Hotcode.Cluster.applied?/1`
+  gates code that writes a new message format, with `expected_nodes` for partitions. The guide
+  [Clusters and mixed versions](docs/guides/clusters.md) explains the readers-then-writers order.
+  Tested on real multi-node clusters and on two real `mix run` nodes.
+
 - **Deploying.** `mix hotcode.build`, `sign`, `push`, `deploy`, `rollback` and `status`:
   build the smallest patch against what a live node runs, sign it, and apply it atomically
   with processes suspended around the switch, state migrated and everything undone on
@@ -30,7 +100,7 @@ and not yet run against a production fleet.
   `@on_load` and NIF changes, behind a signed request and an operator opt-in.
 - **Persistence.** Patches survive restarts: stored as signed envelopes, re-verified and
   replayed at boot, with a revoked set for rolled-back patches.
-- **Clusters.** Node-by-node rollout with a health gate and automatic undo.
+- **Rolling deploys.** Node-by-node rollout with a health gate and automatic undo.
 - **Extension points.** `Hotcode.Hook` callbacks, telemetry events, `health_check`.
 - **Dependency bumps.** Semver classification of every application version change
   (`Hotcode.Semver`): patch and minor bumps are reported; a major bump, a `0.x` minor bump, a
@@ -43,10 +113,50 @@ and not yet run against a production fleet.
 - **Struct migration reaches every process that holds the struct**, not only those of changed
   modules: processes running code under `allowed_prefixes` are found by inspecting their state
   (this is what makes LiveViews and dependency-struct holders work without configuration).
-- Examples (`examples/`), guides (`docs/guides/`), and a test suite of 169 tests, including real
+- Examples (`examples/`), guides (`docs/guides/`), and a test suite of over 470 tests, including real
   `:peer` nodes, TLS, live sockets, fault injection and 7 end-to-end tests that drive real OS
-  processes and the real mix tasks. `examples/live_edge` runs Phoenix LiveView, Ecto/Postgres and
-  Rust NIFs under 24 live connections and an external observer.
+  processes and the real mix tasks. `examples/pulse` runs Phoenix Channels, Ecto/Postgres,
+  Rust NIFs, a raw TCP feed and a second OTP application under 16 live channels, 4 TCP
+  connections and an external checker, through ten versions: struct migration, a new NIF, two
+  refused releases, a dependency bump, a regression, a hook veto, supervision-tree changes, a
+  process swapped through the holder, an in-place application restart signed by two people,
+  rollbacks, and a node restart that comes back on the deployed version.
+
+### Fixed (found by the cluster and distribution end-to-end tests)
+
+- A deploy by node name from another machine started the CLI node under the TARGET's address, so
+  it only ever worked against a node on the same host. It now uses the address the OS routes to
+  the target (`HOTCODE_CLI_HOST` to override).
+- `mix hotcode.sign` without `--yes` crashed instead of asking.
+- `mix hotcode.deploy NODE@HOST` crashed: the build and the push each started Erlang
+  distribution, and the second start failed.
+- `mix hotcode.rollback NODE@HOST` crashed looking up the running version: distribution answers
+  with the node name as an atom where HTTP answers with a string.
+
+### Fixed (found by the `pulse` example)
+
+
+- `Hotcode.Hook`: hooks were silently skipped under interactive code loading (`mix run`, dev):
+  a hook module that nothing had called yet was not loaded, `function_exported?/3` answered
+  false, and the `before_deploy` veto and every notification were ignored. Hook modules are now
+  loaded before they are called.
+- Processes running a changed module's code without it being their callback module (a
+  Phoenix channel reports `{MyChannel, :join, 3}` and runs inside `Phoenix.Channel.Server`) were
+  not suspended across the switch, so a request handled at that moment could run half on the
+  old code and half on the new (`examples/pulse` saw one reply tagged v3 in the v2 format). They
+  are now suspended too, when they answer `:sys`.
+- `Hotcode.Versioned`: a rollback between two releases with the same `vsn` (only the code
+  changed) failed with `:unsupported_transition`, and the loader killed the process. It is now
+  a no-op for the state.
+- Rollback of a supervisor whose child spec changed: the supervisor re-read its `init/1` while
+  the new code was still loaded, so it kept the new spec and the child was not put back.
+  Supervisors now re-read their children after the old code is loaded again (also on the undo
+  of a failed deploy).
+- `Hotcode.Store`: a patch re-applied at boot carried no sequence number, so rolling it back
+  after that boot did not revoke it, and a copy of its file put back in the store came back at
+  the next boot (rolled-back patches are meant never to return).
+- The analyzer said a changed supervisor's "running children are not started or stopped",
+  which is wrong with the default `supervision: :auto`; it now says they are reconciled.
 
 ### Fixed (found by the `ten_versions` observer example)
 
@@ -72,5 +182,5 @@ regression test that fails without the fix. See [SECURITY.md](SECURITY.md).
 
 ### Known limits
 
-See the [README](README.md#limits). In particular: leave `allow_app_restart` empty until
+See the [README](https://github.com/filipecabaco/hotcode#limits). In particular: leave `allow_app_restart` empty until
 in-place restarts have been tried against your real application tree.

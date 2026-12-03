@@ -5,26 +5,32 @@ state migrated, rollback built in, and **no standing way in for anyone who does 
 signing key**.
 
 ```
-$ mix hotcode.deploy https://prod.example.com:4747 --key alice.key
-patch 8f2c1d0: 2 changed, 0 new, 0 removed (8185 bytes)
-  ~ Elixir.TcpCounter.Session
-  ~ Elixir.TcpCounter.Session.State
-1 process(es) will be suspended and migrated
-deployed: "migrated" => 1, "ms" => 8, "ok" => true
+$ elixir ctl.exs up
+up: v1 -> v2  the Counter struct in every channel gains a field (migrated in place)
+  patch 1796254271: 3 changed, 0 new, 0 removed (7946 bytes)
+    ~ Elixir.Pulse
+    ~ Elixir.Pulse.Counter
+    ~ Elixir.PulseWeb.RoomChannel
+  16 process(es) will be suspended and migrated
+  deployed: 16 process(es) migrated
+node now on v2 (973 ms: build the patch, sign, send, apply)
 ```
 
-That is real output from [`examples/tcp_counter`](examples/README.md): a TCP client stayed
-connected through the deploy, kept its count, and talked to new code on the same socket.
+That is real output from [`examples/pulse`](examples/pulse/README.md) (`ctl.exs up` runs the real
+`mix hotcode.deploy`): 16 open Phoenix channels stayed connected through the deploy, kept their
+counts, and started answering in the new reply format on the same websocket.
 
 > **Status: experimental.** Not published to Hex, and not yet run against a production
-> fleet. It has 169 tests (7 of them end to end, driving real OS processes and the real mix
-> tasks), runnable demos with an external observer, and three independent adversarial reviews. Read [Limits](#limits) first. Developed and tested on Elixir 1.20 /
-> OTP 29; requires Elixir 1.18+.
+> fleet. It has over 470 tests (about 40 of them end to end, driving real OS processes and the real mix
+> tasks; dozens more run real multi-node clusters), runnable demos with an external observer, and three independent adversarial reviews. Read [Limits](#limits) first. Developed on Elixir 1.20 /
+> OTP 29 and tested on eight Elixir / OTP pairs from 1.17 / 26 to 1.20 / 29 (the CI matrix, see
+> [Deploying from CI](docs/guides/ci.md)). Elixir 1.17 needs `{:jason, "~> 1.4"}` in your deps.
 
 ## What a change looks like
 
-A TCP server: one process per connection, counting the lines a client sends. This is
-[`tcp_counter`](examples/README.md#tcp_counter-the-real-thing); the output in steps 1 to 4 is real.
+A TCP server: one process per connection, counting the lines a client sends. This walkthrough is
+a minimal sketch written for this page (not a runnable project); the real, runnable version of
+the same ideas, with a checker that proves nothing broke, is [`examples/pulse`](examples/pulse/README.md).
 
 **Step 1: the app that is already running in production.** An ordinary GenServer. It knows
 nothing about Hotcode.
@@ -168,9 +174,9 @@ defmodule TcpCounter.Session do
 end
 ```
 
-Deploying it moves every live session from 2 to 3: a client at `count=3` is at `cents=300` and
-its next `inc` answers `v3 cents=400`. One requirement: the release **being upgraded** must
-already declare its version. A plain GenServer (steps 1 and 2) has none, and Hotcode refuses to
+Once the running release declares its version (the requirement below), deploying it moves every
+live session from 2 to 3: a client at `count=3` is at `cents=300` and its next `inc` answers
+`v3 cents=400`. The requirement: the release **being upgraded** must already declare its version. A plain GenServer (steps 1 and 2) has none, and Hotcode refuses to
 guess a transition from it. Put `use Hotcode.Versioned, vsn: 1` in your next ordinary release
 and every later change of meaning is a clause like the ones above.
 
@@ -215,7 +221,8 @@ complete the node locks itself instead of carrying on in a state nobody can desc
 ## Quick start
 
 ```elixir
-# mix.exs: not on Hex yet, use a path or git dependency
+# mix.exs: not on Hex yet, use a path or git dependency (`mix igniter.install hotcode` and
+# `{:hotcode, "~> 0.1"}` in the guides are for once it is)
 {:hotcode, path: "../hotcode"},
 {:plug, "~> 1.20"}, {:bandit, "~> 1.12"}      # only for the HTTP endpoint
 ```
@@ -231,7 +238,7 @@ config :hotcode,
   audience: "prod",                                              # a patch for "staging" is useless here
   allowed_prefixes: ["MyApp"],                                   # modules a patch may touch
   store_dir: "/var/lib/my_app/hotcode",                          # keep patches across restarts
-  server: [port: 4747, tls: [certfile: "...", keyfile: "..."]]
+  server: [port: 4747, ip: {0, 0, 0, 0}, tls: [certfile: "...", keyfile: "..."]]
 ```
 
 Ship one normal release, then, built with the same OTP and Elixir:
@@ -249,15 +256,20 @@ For a two-person rule set `threshold: 2`; each person then reviews and signs for
 ## See it run
 
 ```
-elixir examples/in_vm_upgrade.exs        # the whole API in one VM: signed deploy, migration, rollback
-elixir examples/socket_handoff.exs       # replace a process without dropping its TCP connection
-elixir examples/tcp_counter/demo.exs     # the real workflow, real mix tasks, a real node over HTTP
-elixir examples/ten_versions/demo.exs    # ten versions + a rollback under ONE open connection, watched by an external observer
-elixir examples/live_edge/demo.exs       # Phoenix LiveView + Ecto/Postgres + Rust NIFs: 24 live connections, a failed release,
-                                         # a dependency bump, a regression, three rollbacks (needs cargo and Postgres)
+elixir examples/pulse/demo.exs     # about 2 minutes (warm): Phoenix Channels, Ecto/Postgres, a Rust NIF, a TCP feed
+elixir examples/pulse/tui.exs      # the same, as a live terminal dashboard
 ```
 
-Details in [examples/README.md](examples/README.md).
+A node that needs two signatures for every deploy is moved through ten versions while an
+external checker holds 16 websockets and 4 raw TCP connections open and verifies every answer:
+a struct migrated in live channels, a new Rust NIF, two releases refused, a dependency bump, a
+regression caught, a deploy vetoed by a hook, a supervisor child added then used, the process
+behind the TCP connections replaced without closing them, a second OTP application restarted in
+place, rollbacks of all of it, and a node restart that comes back on the deployed version by
+itself. Every one of those is a check that can turn the verdict red. Clusters are the one
+feature it does not show (the test suite runs them on real nodes, see
+[Clusters](docs/guides/clusters.md)). It needs `cargo` and
+PostgreSQL's command-line tools. Details in [examples/README.md](examples/README.md).
 
 ## Security in one screen
 
@@ -288,11 +300,14 @@ management, a deployment checklist. Reporting: [SECURITY.md](SECURITY.md).
 
 | guide | read it to |
 |---|---|
-| [Getting started](docs/guides/getting-started.md) | install, configure, deploy, add a second signer |
+| [Getting started](docs/guides/getting-started.md) | install (`mix igniter.install hotcode`), configure, deploy, add a second signer |
 | [How it works](docs/guides/how-it-works.md) | understand each step of a deploy and what happens when one fails |
 | [Security](docs/guides/security.md) | the threat model, what is bound, key management, the checklist |
 | [State migration](docs/guides/state-migration.md) | structs, `Hotcode.Versioned`, `code_change/3`, habits that make upgrades safe |
 | [Restart-free replacement](docs/guides/restart-free.md) | the holder, swap, supervision changes, in-place application restart |
+| [Clusters](docs/guides/clusters.md) | rolling a deploy, mixed versions, changing a message format between nodes safely |
+| [Deploying from CI](docs/guides/ci.md) | a toolchain image, `--json` and exit codes, GitHub Actions, Argo, Tailscale, the key in a secret manager |
+| [Credo rules](docs/guides/static-analysis.md) | `mix hotcode.check` and a Credo plugin: ten checks that find hot-deploy mistakes (`@on_load`, NIFs, closures kept in state, missing migration steps, local receive loops, compile-time env) while you write the code |
 | [Operations](docs/guides/operations.md) | configuration reference, audit events, telemetry, hooks, clusters, runbook |
 | [Troubleshooting](docs/guides/troubleshooting.md) | every refusal and failure, what it means, what to do |
 | [Examples](examples/README.md) | runnable demos |
@@ -312,8 +327,9 @@ reporting the version it booted with (Hotcode tracks the deployed one), and a ro
 brings it onto the new `mix.lock`.
 
 **Cannot be detected, so be aware:** funs stored in state, ETS or `persistent_term` that
-point at replaced code go `badfun` after the next reload (and keep old code alive, which
-blocks the next deploy); ETS rows are not migrated; a plain `spawn` loop never leaves the code
+point at replaced code go `badfun` after the second deploy that replaces their module (Hotcode
+keeps one displaced version until the next deploy); plain ETS tables are not migrated (a
+`Hotcode.Table` is, see [state migration](docs/guides/state-migration.md)); a plain `spawn` loop never leaves the code
 it started on; messages between nodes must be compatible across two versions during a rollout.
 
 **Implementation limits:**
@@ -324,23 +340,29 @@ it started on; messages between nodes must be compatible across two versions dur
   is loaded, the deploy is blocked.
 * In-place application restart keeps statically supervised `gen_*` workers with safe state.
   Anything else (plain processes, `Agent`/`Task` children, listening sockets, `:ssl`
-  connections) is lost and reported.
+  connections) is lost and reported. A restarted worker runs on the state its own `init/1`
+  built for a moment (from the new `start/2` to the restore) before its old state is put back;
+  a call answered in that moment is answered from fresh state ([what to do about
+  it](docs/guides/restart-free.md#between-start-and-restore)).
 * If the old code cannot be put back after a failed migration, the processes not yet migrated
   are killed so their supervisors restart them clean. Rare and loud, but not graceful, and
   many kills in one supervisor can exceed its restart intensity.
-* **Demonstrated end to end** (`examples/live_edge`, real LiveView sessions, Postgres, Rust
-  NIFs and a dependency bump, watched by an external observer) but not part of `mix test`: that
-  demo, and Bandit WebSocket survival. The in-process suite and the 7 end-to-end tests cover the
+* **Demonstrated end to end** (`examples/pulse`: Phoenix Channels, Postgres, a Rust NIF, a
+  dependency bump, hooks, supervision changes, a swap, an in-place application restart and a
+  node restart, watched by an external checker) but not part of `mix test`: that demo.
+  LiveView and Bandit WebSocket handlers were demonstrated by an earlier example that is now in
+  the git history only. The in-process suite and the end-to-end and cluster tests cover the
   mechanisms; the demo covers the combination.
 * **`allow_app_restart` should stay empty until you have tried an in-place restart against
-  your real application tree.** It is the one mechanism here that interrupts running code, and
-  it has been tested with purpose-built applications, not with Bandit or Phoenix. A new NIF
-  module does not need it.
+  your real application tree.** It is the one mechanism here that interrupts running code. It
+  has been tested with purpose-built applications (`examples/pulse` restarts one inside a live
+  Phoenix node), never by restarting Bandit or Phoenix themselves. A new NIF module does not
+  need it.
 
 ## Verification
 
-`mix test` runs 163 tests plus doctests (`--exclude e2e` skips the 7 end-to-end ones, about 30
-seconds each module to set up), including connections surviving a deploy with no lost
+`mix test` runs over 470 tests plus doctests (`--exclude e2e` skips the roughly 40 end-to-end
+ones, a few minutes of setup), including connections surviving a deploy with no lost
 or duplicated bytes, migration chains, failed migrations, supervision changes, a live TCP
 connection surviving an application restart, two applications where the second fails to start,
 signed rollouts across real `:peer` nodes, HTTP and TLS, and a security suite covering forged,
@@ -349,7 +371,7 @@ The end-to-end tests start a real node with `mix run`, deploy a bumped dependenc
 real `mix hotcode.*` tasks over HTTP while a TCP client stays connected, and cover strangers'
 keys, a two-signer threshold and a patch surviving a node restart.
 
-Three independent adversarial reviews (two by Opus) found real problems, including blind
+Three independent adversarial reviews (two by Opus), and later a multi-agent Opus review of the CI, Credo, ETS and cluster additions, found real problems, including blind
 co-signing, memory exhaustion by anonymous clients, a rolled-back patch returning from the
 store, and bugs *introduced by the fixes themselves*. All were fixed, and each fix has a
 regression test that was checked to fail without it. None of the reviews found a way to run

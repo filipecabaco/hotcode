@@ -10,13 +10,15 @@ defmodule Hotcode.Analyzer do
   |---|---|---|
   | `:otp_mismatch` | block | beams from another OTP release may not load |
   | `:elixir_mismatch` | warn | stdlib/consolidated protocol layout may differ |
+  | `:build_env` | warn | the patch was compiled in a Mix environment other than `prod`: a release runs `prod` code, with its `compile_env` and config |
+  | `:removed_exports` | warn | a changed module no longer exports functions the loaded one does: an MFA in a job queue, a message in flight or a capture elsewhere that names them fails with `:undef` |
   | `:self_upgrade` | block | the loader cannot replace itself while running |
   | `:nif` | block, warn if the module is new | replacing a NIF library is unsafe (processes die on purge); a NEW module replaces nothing |
   | `:on_load` | block, warn if the module is new | `@on_load` runs on every load; same distinction |
   | `:application_callback` | block | `Application.start/2` does not run again, so the change would not apply |
   | `:dependency_bump` | info, warn (pre-release) | an application changes version by semver patch/minor, see `Hotcode.Semver` |
   | `:major_bump` | block, warn if the signers accepted it | a major bump, a downgrade or a non-semver version of an application: breaking by contract |
-  | `:supervisor` | warn | child specs are updated for restarts, running children are not started/stopped |
+  | `:supervisor` | warn | its running children are reconciled after the deploy (`Hotcode.Supervision`), or only reported with `supervision: :report` |
   """
 
   @doc """
@@ -26,6 +28,7 @@ defmodule Hotcode.Analyzer do
   @spec run(Hotcode.Bundle.t(), [module()], [module()], keyword()) :: [map()]
   def run(bundle, changed, removed, opts \\ []) do
     version_findings(bundle) ++
+      build_env_findings(bundle) ++
       bump_findings(bundle, opts) ++
       load_findings(bundle, changed) ++
       Enum.flat_map(changed, &module_findings(&1, bundle.modules[&1].binary)) ++
@@ -93,6 +96,19 @@ defmodule Hotcode.Analyzer do
     otp ++ elixir
   end
 
+  defp build_env_findings(%{mix_env: env}) when env in [nil, "prod"], do: []
+
+  defp build_env_findings(%{mix_env: env}) do
+    [
+      finding(
+        :warn,
+        nil,
+        :build_env,
+        "compiled with MIX_ENV=#{env}: build patches with MIX_ENV=prod, the environment of the release"
+      )
+    ]
+  end
+
   defp otp_mismatch(bundle) do
     finding(
       :block,
@@ -149,6 +165,35 @@ defmodule Hotcode.Analyzer do
 
   defp minor(version), do: version |> String.split(".") |> Enum.take(2) |> Enum.join(".")
 
+  # exported functions the loaded version has and the patch does not
+  defp removed_exports(mod, binary) do
+    with true <- :erlang.module_loaded(mod),
+         {:ok, {_, [exports: new]}} <- :beam_lib.chunks(binary, [:exports]) do
+      old = mod.module_info(:exports)
+      gone = (old -- new) -- [module_info: 0, module_info: 1]
+
+      if gone == [] do
+        nil
+      else
+        names =
+          gone |> Enum.sort() |> Enum.take(6) |> Enum.map_join(", ", fn {f, a} -> "#{f}/#{a}" end)
+
+        more = if length(gone) > 6, do: " and #{length(gone) - 6} more", else: ""
+
+        finding(
+          :warn,
+          mod,
+          :removed_exports,
+          "#{inspect(mod)} no longer exports #{names}#{more}: anything that still names them (a queued job, a message in flight, a capture) fails with :undef"
+        )
+      end
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
   defp module_findings(mod, binary) do
     {:ok, {_, chunks}} = :beam_lib.chunks(binary, [:attributes, :imports])
     attrs = chunks[:attributes]
@@ -156,6 +201,7 @@ defmodule Hotcode.Analyzer do
     behaviours = List.wrap(attrs[:behaviour]) ++ List.wrap(attrs[:behavior])
 
     [
+      removed_exports(mod, binary),
       if String.starts_with?(Atom.to_string(mod), "Elixir.Hotcode.") do
         finding(:block, mod, :self_upgrade, "#{inspect(mod)} belongs to Hotcode itself")
       end,
@@ -175,7 +221,12 @@ defmodule Hotcode.Analyzer do
           :warn,
           mod,
           :supervisor,
-          "#{inspect(mod)} is a Supervisor: child specs update for future restarts, running children are not started or stopped"
+          "#{inspect(mod)} is a Supervisor: " <>
+            if(Application.get_env(:hotcode, :supervision, :auto) == :report,
+              do: "changes to its children are only reported (supervision: :report)",
+              else:
+                "its running children are reconciled after the deploy (added: started, removed: stopped, changed spec: replaced)"
+            )
         )
       end
     ]

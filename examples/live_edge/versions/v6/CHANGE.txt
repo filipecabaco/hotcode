@@ -1,1 +1,0 @@
-a DEPENDENCY BUMP: phoenix_live_view 1.2.12 -> 1.2.15 and jason 1.4.3 -> 1.4.4, under open LiveViews

@@ -1,77 +1,57 @@
 defmodule Mix.Tasks.Hotcode.Sign do
   @shortdoc "Adds your signature to a patch envelope"
   @moduledoc """
-      mix hotcode.sign patch.hcp --key alice.key
+      mix hotcode.sign patch.hcp --key alice.key [--yes] [--json]
 
   Signs the envelope in place. Each person runs this with their own key; a node
-  with `threshold: 2` needs two different signers.
+  with `threshold: 2` needs two different signers. `--key` takes a file, or `env:NAME` to
+  read the key from an environment variable (a CI secret).
 
   A signature says "run exactly this code on production", so the task prints what
   it authorizes (audience, version, expiry, `force`, applications that may restart,
   every module it replaces or removes) and asks before signing; `--yes` skips the
   question for automation. It refuses an envelope whose statement does not match the
-  code inside it.
+  code inside it (exit 4).
   """
   use Mix.Task
 
   @impl true
   def run(argv) do
-    {opts, [file]} = OptionParser.parse!(argv, strict: [key: [:string, :keep], yes: :boolean])
-    keys = Hotcode.CLI.keys(opts)
-    if keys == [], do: Mix.raise("--key is required")
+    {opts, [file]} = Hotcode.CLI.parse(argv, [key: [:string, :keep], yes: :boolean], 1)
 
-    envelope = File.read!(file)
+    keys = Hotcode.CLI.keys(opts)
+    if keys == [], do: Hotcode.CLI.fail(:usage, "--key is required")
+
+    envelope =
+      case File.read(file) do
+        {:ok, bin} -> bin
+        {:error, r} -> Hotcode.CLI.fail(:usage, "cannot read #{file}: #{:file.format_error(r)}")
+      end
 
     # a signature is consent to run this code on production: show what it is first
-    case Hotcode.Envelope.describe(envelope) do
-      {:ok, info} -> show(info)
-      {:error, _} -> Mix.raise("#{file} is not a readable envelope")
-    end
+    info =
+      case Hotcode.Envelope.describe(envelope) do
+        {:ok, info} -> info
+        {:error, _} -> Hotcode.CLI.fail(:usage, "#{file} is not a readable envelope")
+      end
 
-    unless opts[:yes] or Mix.shell().yes?("Sign this?") do
-      Mix.raise("not signed")
+    Hotcode.CLI.show_info(info)
+
+    unless opts[:yes] == true or Hotcode.CLI.confirm?("Sign this?") do
+      Hotcode.CLI.fail(:refused, "not signed (pass --yes to sign without being asked)")
     end
 
     signed =
       try do
         Enum.reduce(keys, envelope, &Hotcode.Envelope.sign(&2, &1))
       rescue
-        e in ArgumentError -> Mix.raise("refusing to sign: #{Exception.message(e)}")
+        e in ArgumentError ->
+          Hotcode.CLI.fail(:refused, "refusing to sign: #{Exception.message(e)}")
       end
 
     File.write!(file, signed)
     {:ok, %{signatures: sigs}} = Hotcode.Envelope.unpack(signed)
-    Mix.shell().info("#{file}: #{length(sigs)} signature(s)")
-  end
-
-  defp show(info) do
-    sh = Mix.shell()
-    sh.info("")
-    sh.info("  type:        #{info.type}")
-    sh.info("  audience:    #{info.audience}")
-    sh.info("  version:     #{info.version}")
-    sh.info("  issued:      #{info.issued_at}")
-    sh.info("  expires:     #{info.expires_at}")
-    if info.force, do: sh.info("  FORCE:       overrides the analyzer's safety blocks")
-
-    if info.restart_apps != [],
-      do: sh.info("  RESTARTS:    #{Enum.join(info.restart_apps, ", ")} (in place)")
-
-    if info.accept_major != [],
-      do:
-        sh.info(
-          "  ACCEPTS:     breaking version changes of #{Enum.join(info.accept_major, ", ")}"
-        )
-
-    for {app, vsn} <- Map.get(info, :versions, []),
-        do: sh.info("  app version: #{app} #{vsn}")
-
-    if not info.patch_matches_statement and info.type == "deploy",
-      do: sh.info("  WARNING:     the patch does not match the statement")
-
-    for m <- Map.get(info, :replaces, []), do: sh.info("  replaces:    #{m}")
-    for m <- Map.get(info, :removes, []), do: sh.info("  removes:     #{m}")
-    sh.info("  signatures:  #{info.signatures} so far")
-    sh.info("")
+    Hotcode.CLI.say("#{file}: #{length(sigs)} signature(s)")
+    Hotcode.CLI.ok(%{file: file, signatures: length(sigs), envelope: info})
   end
 end

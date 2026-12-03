@@ -29,6 +29,11 @@ defmodule Hotcode.Trust do
   Step 6 is blast-radius control, not isolation: code you are allowed to deploy can
   still do anything your application can. What it prevents is a stolen signing key
   being used to replace `:crypto`, `:ssl`, `:code` or Hotcode's own checks.
+
+  The rule is by module name with no exception for protocols: `String.Chars.MyApp.Money`
+  (`defimpl String.Chars, for: MyApp.Money`) is outside `"MyApp"`, and the consolidated
+  `String.Chars` it needs is a standard-library module, so neither is allowed. The
+  security guide explains why ("Protocol implementations").
   """
 
   @core_apps ~w(kernel stdlib elixir compiler crypto erts sasl public_key ssl inets asn1 logger mix iex)a
@@ -141,7 +146,8 @@ defmodule Hotcode.Trust do
 
   @doc """
   Verifies an envelope. Options: `:last_seq` (reject `seq` at or below it),
-  `:mode` (`:deploy` default; `:plan` skips the replay check; `:stored` re-checks a
+  `:mode` (`:deploy` default; `:preflight` checks everything a deploy checks, and changes
+  nothing; `:plan` skips the replay check and needs one signature, not the threshold; `:stored` re-checks a
   patch read back from disk: signatures, hash and policy, but not time or replay).
   """
   def verify(envelope_binary, opts \\ []) do
@@ -165,10 +171,35 @@ defmodule Hotcode.Trust do
          signers: signers,
          force: st["force"] == true,
          restart_apps: st["restart_apps"] || [],
-         accept_major: st["accept_major"] || []
+         accept_major: st["accept_major"] || [],
+         requires: st["requires"] || [],
+         auto_rollback: auto_rollback(st["auto_rollback"])
        }}
     end
   end
+
+  # bounds a signed deadman policy must be within (`Hotcode.Cluster.Members`, "Deadman rollback")
+  @auto_rollback_min_ms 1_000
+  @auto_rollback_max_ms 86_400_000
+  @auto_rollback_max_attempts 100
+
+  @doc """
+  The signed deadman policy of a statement, normalized: `nil` (none: never undone automatically)
+  or `%{after_ms: ms, attempts: n | nil}`. The shape is checked by `verify/2` (`:bad_statement`
+  otherwise): `after_ms` an integer from 1 s to 24 h, `attempts` absent or 1..100, nothing else.
+  """
+  def auto_rollback(nil), do: nil
+
+  def auto_rollback(%{"after_ms" => ms} = policy),
+    do: %{after_ms: ms, attempts: policy["attempts"]}
+
+  @doc false
+  def auto_rollback_bounds,
+    do: %{
+      min_ms: @auto_rollback_min_ms,
+      max_ms: @auto_rollback_max_ms,
+      max_attempts: @auto_rollback_max_attempts
+    }
 
   @doc """
   Verifies a signed rollback (see `Hotcode.Envelope.build_rollback/1`). Same
@@ -237,7 +268,7 @@ defmodule Hotcode.Trust do
   # Types are validated here, once, so nothing downstream can crash on a field that
   # is signed but has the wrong shape.
   defp parse_statement(bytes, type) do
-    with {:ok, %{"v" => 1, "type" => ^type} = st} <- JSON.decode(bytes),
+    with {:ok, %{"v" => 1, "type" => ^type} = st} <- Hotcode.JSON.decode(bytes),
          true <- is_binary(st["audience"]),
          true <-
            is_integer(st["seq"]) and is_integer(st["issued_at"]) and is_integer(st["expires_at"]),
@@ -256,8 +287,23 @@ defmodule Hotcode.Trust do
   defp type_fields_ok?("deploy", st) do
     is_binary(st["version"]) and is_binary(st["bundle_sha256"]) and
       (is_nil(st["force"]) or is_boolean(st["force"])) and base_ok?(st["base"]) and
-      restart_ok?(st["restart_apps"]) and restart_ok?(st["accept_major"])
+      restart_ok?(st["restart_apps"]) and restart_ok?(st["accept_major"]) and
+      restart_ok?(st["requires"]) and auto_rollback_ok?(st["auto_rollback"])
   end
+
+  # absent: today's statement, byte for byte. Present: exactly these keys, sane integers.
+  defp auto_rollback_ok?(nil), do: true
+
+  defp auto_rollback_ok?(%{"after_ms" => ms} = policy) do
+    attempts = policy["attempts"]
+
+    Enum.all?(Map.keys(policy), &(&1 in ["after_ms", "attempts"])) and is_integer(ms) and
+      ms >= @auto_rollback_min_ms and ms <= @auto_rollback_max_ms and
+      (is_nil(attempts) or
+         (is_integer(attempts) and attempts >= 1 and attempts <= @auto_rollback_max_attempts))
+  end
+
+  defp auto_rollback_ok?(_), do: false
 
   defp restart_ok?(nil), do: true
   defp restart_ok?(apps) when is_list(apps), do: Enum.all?(apps, &is_binary/1)
@@ -284,7 +330,7 @@ defmodule Hotcode.Trust do
       not is_integer(st["issued_at"]) or st["issued_at"] > now + 60_000 ->
         {:error, :issued_in_the_future}
 
-      mode == :deploy and not (is_integer(st["seq"]) and st["seq"] > last_seq) ->
+      mode in [:deploy, :preflight] and not (is_integer(st["seq"]) and st["seq"] > last_seq) ->
         {:error, {:replayed_or_stale, last_seq}}
 
       true ->

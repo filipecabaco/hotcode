@@ -86,8 +86,11 @@ hard purge kill it.
 ### 5. Suspend
 
 The processes whose behaviour module changed (found through `gen_server`, `gen_statem` and
-supervisor initial calls) are suspended with `:sys.suspend/2`. Messages queue in their
-mailboxes; sockets they own stay open. Nothing is lost.
+supervisor initial calls) are suspended with `:sys.suspend/2`, and so are the processes whose
+initial call is in a changed module under `allowed_prefixes` (a Phoenix channel reports
+`{MyChannel, :join, 3}` while it runs inside `Phoenix.Channel.Server`): a request one of them is
+handling at the switch would otherwise run half on the old code and half on the new. Messages
+queue in their mailboxes; sockets they own stay open. Nothing is lost.
 
 ### 6. Load, atomically
 
@@ -140,9 +143,10 @@ A locked node refuses every deploy until an operator has looked and called
 ## Rollback
 
 A rollback is a signed statement that names the version it undoes. The node downgrades state
-first (while the new code is still loaded), then reloads the old binaries, then reconciles
-supervisors. It first checks that the old code *can* be put back, so it never downgrades
-state it cannot then match with code.
+first (while the new code is still loaded), then reloads the old binaries, lets each changed
+supervisor re-read its child specs from the old code, and reconciles its children. It first
+checks that the old code *can* be put back, so it never downgrades state it cannot then match
+with code.
 
 ## After a restart
 
@@ -161,7 +165,8 @@ The store directory is treated as untrusted input; see [Security](security.md).
 
 ## Clusters
 
-`Hotcode.Rollout` deploys node by node. After each node it waits (`settle`), runs the health
+`Hotcode.Rollout` first asks every node for a dry run (`Loader.preflight_binary/1`) and stops
+if any would refuse. Then it deploys node by node. After each node it waits (`settle`), runs the health
 check, and only then moves on. A failure undoes the nodes already done. Each node verifies the
 signed patch itself, so a compromised coordinator cannot make a node accept anything the
 signers did not sign. Tooling nodes that merely joined the cluster (your `mix` task, a remote
@@ -178,3 +183,74 @@ shell) are not deploy targets.
 | `Hotcode.StructMigrator`, `Versioned` | state migration |
 | `Hotcode.Holder`, `Handoff`, `Swap`, `Supervision`, `AppSwap` | replacing processes without losing state or sockets |
 | `Hotcode.Rollout`, `Health`, `Store`, `Server`, `Client` | cluster, boot replay, transport |
+
+## Pitfalls it does not solve
+
+Found by reviewing the engine against how the BEAM really behaves. Each is something to design
+around today; the [Credo rules](static-analysis.md) find the ones that show in source.
+
+* **Closures stored anywhere die at the second deploy.** Hotcode keeps the displaced version of
+  a module until the next deploy (one grace version, like the VM's own two), and purges it then.
+  An `fn` or a local capture (`&helper/1`) in state, ETS, `:persistent_term`, a message or a timer
+  works for one more deploy and raises `:badfun` after the next one that replaces its module. A
+  process holding one does not keep old code alive, so nothing reports it. Store
+  `&Mod.fun/arity` or `{mod, fun}`.
+* **`:telemetry` handlers attached with a closure are detached,** at the first event after the
+  second deploy of their module (telemetry logs it). Attach with `&Mod.handle/4`.
+* **A worker that traps exits must check `Hotcode.Swap.swapping?/0` in `terminate/2`.**
+  `Swap.child` stops the old process with the supervisor's ordinary `:shutdown`, so its
+  `terminate/2` runs, after its sockets were handed over. Any process can close a port, owner
+  or not, so a `terminate/2` that closes its socket closes the replacement's connection. Skip
+  what was handed over when the process is being swapped, keep the rest of the cleanup:
+
+  ```elixir
+  def terminate(_reason, state) do
+    unless Hotcode.Swap.swapping?(), do: :gen_tcp.close(state.socket)
+    flush_metrics(state)
+  end
+  ```
+
+  A `terminate/2` that ignores it is caught: the swap returns
+  `{:error, {:closed_in_terminate, ports}}` and logs it, but the client connection is gone.
+  (`AppSwap` kills its workers instead, so their `terminate/2` does not run at all.)
+* **`Swap` does not buffer what is sent by name during the gap.** Messages already waiting in
+  the old mailbox are re-sent to the new process. From the moment that mailbox is read until
+  the new process registers the name, a cast by name is dropped, a `send/2` to the name raises
+  and a call exits (`:shutdown` or `:noproc`); right after registering, the new process can
+  answer once with the fresh state of its `init/1`. A proxy holding the name cannot close this:
+  the child's start registers the name itself. Callers should retry
+  ([see restart-free](restart-free.md#when-others-call-the-process-you-swap)).
+* **A busy process is migrated, or the deploy fails.** A struct holder that does not answer
+  `:sys.get_state` in 300 ms is treated as a holder (suspended, which waits for it), never
+  skipped. Suspension is sequential: every affected process stays suspended until the last is
+  migrated, so a caller using the default 5 s call timeout may give up meanwhile, and two
+  processes that call each other can make the deploy fail with `suspend_failed`. Deploy at a
+  quiet moment, and keep `carriers` narrow.
+* **Hosted behaviours are not migrated unless their host is listed.** A process whose behaviour
+  is hosted by a library (GenStage, Broadway, `gen_event`) is reported under the library's
+  module, not yours: by default its `code_change/3` is not run and its state is not migrated.
+  List the host in `config :hotcode, hosts: [GenStage, :gen_event, ...]` and the deploy reads
+  your module out of the host's state, then suspends and migrates the process through the
+  host's `code_change/3` (see [State migration](state-migration.md#behaviours-hosted-by-a-library)).
+  Broadway has no built-in entry, and its stages run no `code_change/3` of yours.
+* **A protocol implementation outside `allowed_prefixes` is not shipped.** `String.Chars.MyApp.Money`
+  does not start with `MyApp`, and it would only dispatch once the consolidated `String.Chars`
+  (a standard-library module no patch may replace) is replaced as well. So a patch that adds it
+  carries on without it: the build prints `warning: String.Chars.MyApp.Money (defimpl
+  String.Chars, for: MyApp.Money) is NOT shipped ...` and the summary carries a
+  `:protocol_impl_not_shipped` finding, and `to_string/1` raises `Protocol.UndefinedError` on the
+  new type. Deploy new implementations of standard-library protocols with a release. Protocols
+  under your prefix (and their consolidated module) ship like any other module. Why there is no
+  exception: [security guide](security.md#protocol-implementations).
+* **Compile-time values are the build's.** `@url Application.get_env(...)` and `compile_env` are
+  read when the patch is compiled. The analyzer warns about a build outside `MIX_ENV=prod`
+  (`:build_env`); it cannot know what a module captured.
+* **Removed functions are warned about, not checked.** The analyzer lists the exports a changed
+  module drops (`:removed_exports`); an MFA in a job queue or a message in flight that names one
+  still fails with `undef`.
+* **ETS** is handled by [`Hotcode.Table`](state-migration.md#ets-tables-hotcode-table): create
+  tables with it and the rows are migrated and the table survives its owner. A plain `:ets.new/2`
+  table is neither, and is lost with a replaced process.
+* **A supervisor's `init/1` runs again** (in a scratch process, to compare children). Keep
+  `init/1` free of side effects such as `:ets.new`, `:persistent_term.put` or
+  `:telemetry.attach`.

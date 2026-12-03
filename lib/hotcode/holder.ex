@@ -37,6 +37,9 @@ defmodule Hotcode.Holder do
   @doc "The stored state, without releasing the sockets."
   def state(key), do: GenServer.call(__MODULE__, {:state, key})
 
+  @doc "The sockets held under `key` (ports), without releasing them. `[]` for an unknown key."
+  def sockets(key), do: GenServer.call(__MODULE__, {:sockets, key})
+
   @doc "Gives the sockets to `pid`, replays buffered messages, restores their `active` mode, forgets the entry."
   def attach(key, pid), do: GenServer.call(__MODULE__, {:attach, key, pid})
 
@@ -65,6 +68,13 @@ defmodule Hotcode.Holder do
     case st.entries do
       %{^key => %{state: state}} -> {:reply, {:ok, state}, st}
       _ -> {:reply, :error, st}
+    end
+  end
+
+  def handle_call({:sockets, key}, _, st) do
+    case st.entries do
+      %{^key => %{sockets: sockets}} -> {:reply, Enum.map(sockets, &elem(&1, 0)), st}
+      _ -> {:reply, [], st}
     end
   end
 

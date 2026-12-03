@@ -1,0 +1,41 @@
+defmodule Pulse.Ticker do
+  @moduledoc """
+  Broadcasts a numbered tick to every client in `room:lobby`, ten times a second. Each tick
+  also carries what the stats application reports (`PulseStats.info/0`).
+  """
+  use Hotcode.Versioned, vsn: 2
+
+  def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+
+  @impl true
+  def init(nil) do
+    schedule()
+    {:ok, %{seq: 0, since: DateTime.utc_now()}}
+  end
+
+  # v7: the uptime of v4/v5, done right: both directions
+  @impl true
+  def migrate(1, s),
+    do:
+      s
+      |> Map.delete(:started)
+      |> Map.put(:since, DateTime.from_unix!(s.started, :millisecond))
+
+  @impl true
+  def downgrade(2, s),
+    do: s |> Map.delete(:since) |> Map.put(:started, DateTime.to_unix(s.since, :millisecond))
+
+  # THE REGRESSION: "seq counts 50 ms steps now" but it still ticks every 100 ms, so every
+  # client misses every other number
+  @impl true
+  def handle_info(:tick, s) do
+    seq = s.seq + 2
+    up = DateTime.diff(DateTime.utc_now(), s.since)
+    tick = %{seq: seq, v: Pulse.version(), up: up, stats: PulseStats.info()}
+    PulseWeb.Endpoint.broadcast("room:lobby", "tick", tick)
+    schedule()
+    {:noreply, %{s | seq: seq}}
+  end
+
+  defp schedule, do: Process.send_after(self(), :tick, 100)
+end

@@ -7,7 +7,11 @@ defmodule Hotcode.Audit do
       so you can alert on `:rejected` / `:lockout`
     * an append-only JSON-lines file, `audit.log` in `:store_dir`, when configured
 
-  Events: `:deployed`, `:rolled_back`, `:rejected`, `:failed`, `:lockout`, `:locked`.
+  Events: `:deployed`, `:rolled_back`, `:rejected`, `:failed`, `:lockout`, `:locked`, and from
+  `Hotcode.Cluster.Members`: `:cluster_diverged`, `:cluster_converged`, `:cluster_node_down`,
+  and in converge mode `:cluster_converge_attempt`, `:cluster_converge_failed`,
+  `:cluster_cannot_converge`, and in auto mode `:cluster_auto_rollback`,
+  `:cluster_auto_rollback_failed`.
   """
 
   require Logger
@@ -34,7 +38,7 @@ defmodule Hotcode.Audit do
   defp write(meta) do
     with dir when is_binary(dir) <- Hotcode.Store.dir() do
       File.mkdir_p!(dir)
-      line = meta |> Map.new(fn {k, v} -> {k, printable(v)} end) |> JSON.encode!()
+      line = meta |> Map.new(fn {k, v} -> {k, printable(v)} end) |> Hotcode.JSON.encode!()
       File.write(Path.join(dir, "audit.log"), line <> "\n", [:append])
     end
 

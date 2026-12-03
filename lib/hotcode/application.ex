@@ -5,8 +5,18 @@ defmodule Hotcode.Application do
 
   @impl true
   def start(_type, _args) do
+    Hotcode.Cluster.init_cache()
+
     {:ok, sup} =
-      Supervisor.start_link([Hotcode.Guard, Hotcode.Holder, Hotcode.Loader] ++ server_children(),
+      Supervisor.start_link(
+        [
+          Hotcode.Guard,
+          Hotcode.Holder,
+          Hotcode.Table.Keeper,
+          Hotcode.Loader,
+          Hotcode.Cluster.Refresher,
+          Hotcode.Cluster.Members
+        ] ++ server_children(),
         strategy: :one_for_one,
         name: Hotcode.Supervisor
       )

@@ -8,6 +8,10 @@ defmodule Hotcode.Fixtures do
     v2: {"test/fixtures/session/v2", "2"},
     v2_bad: {"test/fixtures/session/v2_bad", "2-bad"},
     v3: {"test/fixtures/session/v3", "3"},
+    v2_nodown: {"test/fixtures/session/v2_nodown", "2-nodown"},
+    v3_nodown: {"test/fixtures/session/v3_nodown", "3-nodown"},
+    v2_nomigrate: {"test/fixtures/session/v2_nomigrate", "2-nomigrate"},
+    v2_inner: {"test/fixtures/session/v2_inner", "2-inner"},
     stuck1: {"test/fixtures/stuck/v1", "s1"},
     stuck2: {"test/fixtures/stuck/v2", "s2"},
     plain1: {"test/fixtures/plain/v1", "p1"},
@@ -29,7 +33,20 @@ defmodule Hotcode.Fixtures do
     two_bad: {"test/fixtures/two/bad", "twobad"},
     sup1: {"test/fixtures/sup/v1", "sup1"},
     sup2: {"test/fixtures/sup/v2", "sup2"},
-    sup3: {"test/fixtures/sup/v3", "sup3"}
+    sup3: {"test/fixtures/sup/v3", "sup3"},
+    wire1: {"test/fixtures/wire/v1", "w1"},
+    wire2: {"test/fixtures/wire/v2", "w2"},
+    wire3: {"test/fixtures/wire/v3", "w3"},
+    wire_onestep: {"test/fixtures/wire/onestep", "wx"},
+    tab1: {"test/fixtures/tab/v1", "tab1"},
+    tab2: {"test/fixtures/tab/v2", "tab2"},
+    tab2_nodown: {"test/fixtures/tab/v2_nodown", "tab2-nodown"},
+    tab2_bad: {"test/fixtures/tab/v2_bad", "tab2-bad"},
+    tab2_failproc: {"test/fixtures/tab/v2_failproc", "tab2-failproc"},
+    hosted1: {"test/fixtures/hosted/v1", "h1"},
+    hosted2: {"test/fixtures/hosted/v2", "h2"},
+    hosted2_bad: {"test/fixtures/hosted/v2_bad", "h2-bad"},
+    hosted2_nodown: {"test/fixtures/hosted/v2_nodown", "h2-nodown"}
   }
 
   @modules [
@@ -45,7 +62,13 @@ defmodule Hotcode.Fixtures do
     Demo.Fresh,
     Demo.BadLoad,
     Demo.Boom,
-    Demo.AppTwo
+    Demo.AppTwo,
+    Demo.Inbox,
+    Demo.Wire,
+    Demo.Tab,
+    Demo.Hosted.Consumer,
+    Demo.Hosted.Item,
+    Demo.Hosted.Handler
   ]
 
   @doc "Directory holding the compiled beams of an example (built once, in a separate VM)."
@@ -157,7 +180,8 @@ defmodule Hotcode.Fixtures do
   @doc """
   A signed envelope for an example bundle. `:base` maps module names to the md5 the
   node is expected to run now. Options: `:signers` (default `[:alice]`), `:audience`,
-  `:now`, `:ttl_ms`, `:force`.
+  `:now`, `:ttl_ms`, `:force`, `:requires`, `:auto_rollback` (`[after_ms:, attempts:]`, the
+  signed deadman policy).
   """
   def signed(key, base, opts \\ []) do
     envelope =
@@ -167,7 +191,9 @@ defmodule Hotcode.Fixtures do
         now: Keyword.get(opts, :now, System.os_time(:millisecond)),
         ttl_ms: Keyword.get(opts, :ttl_ms, 900_000),
         force: Keyword.get(opts, :force, false),
-        restart_apps: Keyword.get(opts, :restart_apps, [])
+        restart_apps: Keyword.get(opts, :restart_apps, []),
+        requires: Keyword.get(opts, :requires, []),
+        auto_rollback: Keyword.get(opts, :auto_rollback)
       )
 
     Enum.reduce(
@@ -204,6 +230,79 @@ defmodule Hotcode.Fixtures do
     {:ok, l} = Hotcode.Demo.Listener.start(handler: Demo.Session)
     :persistent_term.put({__MODULE__, :listener}, l)
     {:ok, l}
+  end
+
+  @doc "Health-check stand-ins: what a configured `health_check` can return or do."
+  def health(result), do: result
+  def health_raises, do: raise("the database is on fire")
+
+  @doc "A health check that takes `ms` before answering `result` (a roll that stays busy)."
+  def health_after(ms, result) do
+    Process.sleep(ms)
+    result
+  end
+
+  @doc """
+  A health check that, while the roll waits on it, has a second patch land on `other_node` by
+  another path (a direct deploy), then fails: the interleaving of two operators, made exact.
+  """
+  def deploy_elsewhere_then_fail(other_node, envelope) do
+    {:ok, _} = :erpc.call(other_node, Hotcode.Loader, :deploy_binary, [envelope])
+    {:error, :unhealthy}
+  end
+
+  @doc """
+  Runs ON a node: `n` processes ask `Hotcode.Cluster.applied?(version)` at once. Returns
+  `{answers, ms}`, the answers and how long the slowest caller waited.
+  """
+  def concurrent_applied(version, n) do
+    t0 = System.monotonic_time(:millisecond)
+
+    answers =
+      1..n
+      |> Enum.map(fn _ -> Task.async(fn -> Hotcode.Cluster.applied?(version) end) end)
+      |> Task.await_many(30_000)
+
+    {answers, System.monotonic_time(:millisecond) - t0}
+  end
+
+  @doc """
+  Runs ON a node: a process that takes the roll lock (`{Hotcode.Rollout, pid}`, what a roll holds)
+  on `nodes` and keeps it until `release_roll_lock/1`. Returns its pid once the lock is held.
+  """
+  def hold_roll_lock(nodes) do
+    me = self()
+
+    pid =
+      spawn(fn ->
+        true = :global.set_lock({Hotcode.Rollout, self()}, nodes)
+        send(me, {:held, self()})
+
+        receive do
+          :release -> :global.del_lock({Hotcode.Rollout, self()}, nodes)
+        end
+      end)
+
+    receive do
+      {:held, ^pid} -> pid
+    after
+      10_000 -> raise "the roll lock was not taken"
+    end
+  end
+
+  def release_roll_lock(pid) do
+    send(pid, :release)
+    :ok
+  end
+
+  @doc "Runs ON a peer node: the `wire` release: v1 loaded and its inbox process running."
+  def bootstrap_wire(bundle_binary) do
+    Application.put_env(:hotcode, :unsafe_allow_unsigned, true)
+    {:ok, bundle} = Hotcode.Bundle.unpack(bundle_binary)
+    {:ok, _} = Hotcode.Loader.deploy(bundle, store: false)
+    Application.put_env(:hotcode, :unsafe_allow_unsigned, false)
+    # not linked to anything: if a deploy crashes it, it stays dead and the test can see that
+    GenServer.start(Demo.Inbox, nil, name: Demo.Inbox)
   end
 
   def listener_port, do: Hotcode.Demo.Listener.port(:persistent_term.get({__MODULE__, :listener}))

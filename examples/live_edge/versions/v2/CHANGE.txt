@@ -1,1 +1,0 @@
-the shared Counter struct gains `history`: migrated in TCP sessions AND inside the LiveView processes

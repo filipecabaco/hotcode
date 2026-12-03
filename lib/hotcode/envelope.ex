@@ -19,6 +19,8 @@ defmodule Hotcode.Envelope do
   | `seq` (= `issued_at`, strictly increasing per node) | replay and downgrade to an older signed patch |
   | `base` (md5 of every module it replaces) | applying a patch built for a different release |
   | `force` | overriding analyzer blocks without the signers saying so |
+  | `requires` | applying a release before the one it depends on (see `Hotcode.Cluster`) |
+  | `auto_rollback` (optional) | an automatic cluster-wide undo the signers did not authorize (see "Deadman rollback" in `Hotcode.Cluster.Members`) |
 
   Signers only need their private key. Nodes hold public keys only, so a
   compromised node cannot mint deploys for the others.
@@ -29,7 +31,10 @@ defmodule Hotcode.Envelope do
 
   @doc """
   Builds an unsigned envelope. Options: `:audience` (required), `:base`
-  (`%{module_name => md5 | nil}`), `:ttl_ms`, `:force`, `:now`.
+  (`%{module_name => md5 | nil}`), `:ttl_ms`, `:force`, `:requires` (bundle versions that must
+  already be live on EVERY node, see `Hotcode.Cluster`), `:auto_rollback`
+  (`[after_ms: ms, attempts: n]`, the signed deadman policy; absent: no `"auto_rollback"` field at
+  all), `:now`.
   """
   def build(bundle_binary, opts) do
     {:ok, bundle} = Hotcode.Bundle.unpack(bundle_binary)
@@ -47,10 +52,30 @@ defmodule Hotcode.Envelope do
       "base" => Keyword.get(opts, :base, %{}),
       "force" => Keyword.get(opts, :force, false),
       "restart_apps" => opts |> Keyword.get(:restart_apps, []) |> Enum.map(&to_string/1),
-      "accept_major" => opts |> Keyword.get(:accept_major, []) |> Enum.map(&to_string/1)
+      "accept_major" => opts |> Keyword.get(:accept_major, []) |> Enum.map(&to_string/1),
+      "requires" => opts |> Keyword.get(:requires, []) |> Enum.map(&to_string/1)
     }
 
-    pack(bundle_binary, JSON.encode!(statement), [])
+    # only when asked for: a statement without a policy stays exactly what it was before
+    statement =
+      case auto_rollback_field(Keyword.get(opts, :auto_rollback)) do
+        nil -> statement
+        policy -> Map.put(statement, "auto_rollback", policy)
+      end
+
+    pack(bundle_binary, Hotcode.JSON.encode!(statement), [])
+  end
+
+  defp auto_rollback_field(nil), do: nil
+
+  defp auto_rollback_field(policy) when is_list(policy) or is_map(policy) do
+    policy = Map.new(policy)
+    ms = Map.get(policy, :after_ms) || raise ArgumentError, "auto_rollback needs :after_ms"
+
+    case Map.get(policy, :attempts) do
+      nil -> %{"after_ms" => ms}
+      n -> %{"after_ms" => ms, "attempts" => n}
+    end
   end
 
   @doc """
@@ -76,7 +101,7 @@ defmodule Hotcode.Envelope do
 
   defp signable!(bundle, statement_bytes) do
     st =
-      case JSON.decode(statement_bytes) do
+      case Hotcode.JSON.decode(statement_bytes) do
         {:ok, %{} = st} -> st
         _ -> raise ArgumentError, "the statement is not valid JSON"
       end
@@ -113,7 +138,7 @@ defmodule Hotcode.Envelope do
   """
   def describe(envelope) do
     with {:ok, %{bundle: bundle, statement: statement, signatures: sigs}} <- unpack(envelope),
-         {:ok, st} <- JSON.decode(statement) do
+         {:ok, st} <- Hotcode.JSON.decode(statement) do
       mods =
         with true <- is_binary(bundle), {:ok, b} <- Hotcode.Bundle.unpack(bundle) do
           %{
@@ -142,6 +167,9 @@ defmodule Hotcode.Envelope do
            force: st["force"] == true,
            restart_apps: st["restart_apps"] || [],
            accept_major: st["accept_major"] || [],
+           requires: st["requires"] || [],
+           auto_rollback: describe_auto_rollback(st["auto_rollback"]),
+           bundle_sha256: st["bundle_sha256"],
            signatures: length(sigs),
            patch_matches_statement:
              is_binary(bundle) and Hotcode.Hash.file(bundle) == st["bundle_sha256"]
@@ -153,11 +181,19 @@ defmodule Hotcode.Envelope do
     end
   end
 
+  # shown as it is signed, whatever its shape: the node judges the shape, the signer reads it
+  defp describe_auto_rollback(nil), do: nil
+
+  defp describe_auto_rollback(%{} = p),
+    do: %{after_ms: p["after_ms"], attempts: p["attempts"]}
+
+  defp describe_auto_rollback(other), do: %{after_ms: other, attempts: nil}
+
   @doc false
   def unpack(binary) do
     with {:ok, files} <- Hotcode.Archive.extract(binary),
          %{"statement.json" => statement, "signatures.json" => sigs} <- files,
-         {:ok, sigs} when is_list(sigs) <- JSON.decode(sigs) do
+         {:ok, sigs} when is_list(sigs) <- Hotcode.JSON.decode(sigs) do
       {:ok, %{bundle: files["bundle.tgz"], statement: statement, signatures: sigs}}
     else
       {:error, reason} -> {:error, {:bad_envelope, reason}}
@@ -184,7 +220,7 @@ defmodule Hotcode.Envelope do
       "expires_at" => now + Keyword.get(opts, :ttl_ms, @default_ttl_ms)
     }
 
-    pack(nil, JSON.encode!(statement), [])
+    pack(nil, Hotcode.JSON.encode!(statement), [])
   end
 
   @doc false
@@ -195,7 +231,7 @@ defmodule Hotcode.Envelope do
 
     files =
       if(bundle, do: [{~c"bundle.tgz", bundle}], else: []) ++
-        [{~c"statement.json", statement}, {~c"signatures.json", JSON.encode!(sigs)}]
+        [{~c"statement.json", statement}, {~c"signatures.json", Hotcode.JSON.encode!(sigs)}]
 
     try do
       :ok = :erl_tar.create(String.to_charlist(tmp), files, [:compressed])

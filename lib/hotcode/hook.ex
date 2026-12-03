@@ -54,6 +54,9 @@ defmodule Hotcode.Hook do
   def notify(event, arg), do: Enum.each(hooks(), &call_safely(&1, event, arg))
 
   defp call(mod, fun, arg) do
+    # under interactive code loading (`mix run`, dev) a module is loaded on first use, and
+    # function_exported?/3 answers false for a module that is not loaded yet
+    Code.ensure_loaded(mod)
     if function_exported?(mod, fun, 1), do: apply(mod, fun, [arg]), else: :ok
   rescue
     e -> {:error, Exception.message(e)}

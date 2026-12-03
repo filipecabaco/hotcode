@@ -51,6 +51,8 @@ defmodule Hotcode.Versioned do
 
   @doc false
   def code_change(_mod, vsn, vsn, state, _extra), do: {:ok, state}
+  # a rollback to a release with the same state version (only the code changed)
+  def code_change(_mod, vsn, {:down, vsn}, state, _extra), do: {:ok, state}
 
   def code_change(mod, new, old, state, _extra)
       when is_integer(old) and old < new do
@@ -72,12 +74,68 @@ defmodule Hotcode.Versioned do
         try do
           {:cont, {:ok, apply(mod, fun, [step, acc])}}
         rescue
-          FunctionClauseError -> {:halt, {:error, {:no_step, fun, step}}}
-          e -> {:halt, {:error, {:step_failed, fun, step, Exception.message(e)}}}
+          e ->
+            if no_clause?(e, __STACKTRACE__, mod, fun, step),
+              do: {:halt, {:error, {:no_step, fun, step}}},
+              else: {:halt, {:error, {:step_failed, fun, step, Exception.message(e)}}}
         end
       else
         {:halt, {:error, {:no_step, fun, step}}}
       end
     end)
   end
+
+  # "No clause of mod.fun/2 matched THIS step" only when the call that failed is the very one
+  # made above. A FunctionClauseError raised further down, inside a clause that did match
+  # (a helper, `Map.fetch!`, a nested `migrate` call with another step), is a broken step.
+  defp no_clause?(
+         %FunctionClauseError{module: mod, function: fun, arity: 2},
+         stack,
+         mod,
+         fun,
+         step
+       ),
+       do: match?([{^mod, ^fun, [^step, _], _} | _], stack)
+
+  defp no_clause?(_, _, _, _, _), do: false
+
+  @doc """
+  Proves, without touching the process, that a state migrated from `old` to `new` can be
+  brought back: runs the `migrate/2` chain and then the `downgrade/2` chain on `state` (a
+  copy: nothing is written back). `Hotcode.Loader` calls it for every process before it
+  migrates the real state, so a release that could not be rolled back is refused up front.
+
+  Returns `:ok`, or `{:error, reason}` when the downgrade chain is missing a clause or raises.
+  A failing `migrate/2` is not reported here: the real migration reports it.
+  """
+  def check_downgrade(mod, new, old, state)
+      when is_integer(old) and is_integer(new) and old < new do
+    with {:ok, migrated} <- code_change(mod, new, old, state, []) do
+      case code_change(mod, new, {:down, old}, migrated, []) do
+        {:ok, _} -> :ok
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      _ -> :ok
+    end
+  end
+
+  def check_downgrade(_mod, _new, _old, _state), do: :ok
+
+  @doc "A sentence for an operator: what is wrong with a module's migrate/downgrade chain."
+  def describe(mod, {:no_step, :downgrade, step}),
+    do:
+      "#{inspect(mod)} has no downgrade(#{step}, _) clause: add one so this deploy can be rolled back"
+
+  def describe(mod, {:no_step, :migrate, step}),
+    do: "#{inspect(mod)} has no migrate(#{step}, _) clause matching the live state"
+
+  def describe(mod, {:step_failed, fun, step, message}),
+    do: "#{inspect(mod)}.#{fun}(#{step}, state) raised: #{message}"
+
+  def describe(mod, {:unsupported_transition, old, new}),
+    do:
+      "#{inspect(mod)} cannot go from vsn #{inspect(old)} to #{new}: the running code was not a `use Hotcode.Versioned` release"
+
+  def describe(mod, other), do: "#{inspect(mod)}: #{inspect(other)}"
 end

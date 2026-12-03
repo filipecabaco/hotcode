@@ -2,19 +2,28 @@ defmodule Hotcode.MixProject do
   use Mix.Project
 
   @version "0.1.0"
+  @source_url "https://github.com/filipecabaco/hotcode"
   @description "Hot code upgrades for any Elixir application: no restart, open sockets kept, state migrated, and no standing way in for anyone without a signing key."
 
   def project do
     [
       app: :hotcode,
       version: @version,
-      elixir: "~> 1.18",
+      elixir: "~> 1.17",
+      test_coverage: [
+        # test scaffolding is not the library
+        ignore_modules: [~r/^Demo\./, ~r/^Hotcode\.(Demo|Fixtures|TestCluster|WirePinger|E2E)/],
+        export: "default",
+        summary: [threshold: 80]
+      ],
       description: @description,
       start_permanent: Mix.env() == :prod,
       elixirc_paths: if(Mix.env() == :test, do: ["lib", "test/support"], else: ["lib"]),
       deps: deps(),
       docs: docs(),
       package: package(),
+      escript: escript(),
+      source_url: @source_url,
       name: "Hotcode"
     ]
   end
@@ -26,6 +35,12 @@ defmodule Hotcode.MixProject do
   defp deps do
     [
       {:telemetry, "~> 1.3"},
+      # Elixir 1.17 has no `JSON` module (1.18+ does): there, list this in your own deps too
+      {:jason, "~> 1.4", optional: true},
+      # The `Hotcode.Credo.Check.*` rules exist only where Credo does: list it in your own dev deps
+      {:credo, "~> 1.7", optional: true, runtime: false},
+      # `mix igniter.install hotcode` (the installer task exists only where Igniter does)
+      {:igniter, "~> 0.6", optional: true},
       # Only needed for the HTTP upload endpoint. Node-to-node (distribution) deploys
       # work without them.
       {:plug, "~> 1.20", optional: true},
@@ -34,11 +49,19 @@ defmodule Hotcode.MixProject do
     ]
   end
 
+  # The stand-alone `hotcode` command of the CI image (sign, push, status, rollback, describe).
+  # `app: nil`: it is a client, it must not start a node's worth of Hotcode processes.
+  defp escript do
+    [main_module: Hotcode.CLI.Main, name: "hotcode", app: nil, path: "_build/escript/hotcode"]
+  end
+
   defp package do
     [
       licenses: ["MIT"],
-      # add a `links:` entry (source repository) once the project has a public home
-      links: %{},
+      links: %{
+        "GitHub" => @source_url,
+        "Changelog" => @source_url <> "/blob/main/CHANGELOG.md"
+      },
       files:
         ~w(lib docs/guides examples/README.md mix.exs README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md LICENSE)
     ]
@@ -47,7 +70,7 @@ defmodule Hotcode.MixProject do
   defp docs do
     [
       main: "readme",
-      source_ref: "v#{@version}",
+      source_ref: "main",
       extras: [
         "README.md": [title: "Overview", filename: "readme"],
         "docs/guides/getting-started.md": [filename: "getting-started"],
@@ -58,6 +81,9 @@ defmodule Hotcode.MixProject do
           title: "Restart-free replacement",
           filename: "restart-free"
         ],
+        "docs/guides/clusters.md": [title: "Clusters and mixed versions", filename: "clusters"],
+        "docs/guides/ci.md": [title: "Deploying from CI", filename: "ci"],
+        "docs/guides/static-analysis.md": [title: "Credo rules", filename: "static-analysis"],
         "docs/guides/operations.md": [filename: "operations"],
         "docs/guides/troubleshooting.md": [filename: "troubleshooting"],
         "examples/README.md": [title: "Examples", filename: "examples"],
@@ -83,7 +109,15 @@ defmodule Hotcode.MixProject do
           Hotcode.Guard,
           Hotcode.Audit
         ],
-        Deploying: [Hotcode.Loader, Hotcode.Rollout, Hotcode.Store, Hotcode.Health],
+        Deploying: [
+          Hotcode.Loader,
+          Hotcode.Rollout,
+          Hotcode.Cluster,
+          Hotcode.Cluster.Members,
+          Hotcode.Store,
+          Hotcode.Health
+        ],
+        "Entry points": [Hotcode, Hotcode.Semver],
         "Building patches": [
           Hotcode.Patch,
           Hotcode.Manifest,
@@ -92,7 +126,21 @@ defmodule Hotcode.MixProject do
           Hotcode.Archive,
           Hotcode.Analyzer
         ],
-        "State migration": [Hotcode.StructMigrator, Hotcode.Versioned],
+        "State migration": [Hotcode.StructMigrator, Hotcode.Versioned, Hotcode.Table],
+        "Static analysis (Credo)": [
+          Hotcode.Credo,
+          Hotcode.Credo.Plugin,
+          Hotcode.Credo.Check.OnLoad,
+          Hotcode.Credo.Check.NoNif,
+          Hotcode.Credo.Check.ClosureInState,
+          Hotcode.Credo.Check.VersionedChain,
+          Hotcode.Credo.Check.CompileTimeEnv,
+          Hotcode.Credo.Check.HostedBehaviour,
+          Hotcode.Credo.Check.LocalReceiveLoop,
+          Hotcode.Credo.Check.ProtocolImplOutsidePrefix,
+          Hotcode.Credo.Check.SupervisorInitSideEffects,
+          Hotcode.Credo.Check.TelemetryLocalHandler
+        ],
         "Restart-free replacement": [
           Hotcode.Holder,
           Hotcode.Handoff,

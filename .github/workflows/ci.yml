@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: OTP ${{ matrix.otp }} / Elixir ${{ matrix.elixir }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { elixir: "1.17", otp: "26" }
+          - { elixir: "1.17", otp: "27" }
+          - { elixir: "1.18", otp: "26" }
+          - { elixir: "1.18", otp: "27" }
+          - { elixir: "1.19", otp: "27" }
+          - { elixir: "1.19", otp: "28" }
+          - { elixir: "1.20", otp: "28" }
+          - { elixir: "1.20", otp: "29" }
+    # oldest and newest supported Elixir, and the OTP releases each supports (Elixir 1.17 needs
+    # the optional :jason, mix deps.get fetches it); the cluster tests start peer nodes
+    container: elixir:${{ matrix.elixir }}-otp-${{ matrix.otp }}
+    steps:
+      - uses: actions/checkout@v7
+      # the e2e tests find leftover nodes with lsof
+      - run: apt-get update && apt-get install -y --no-install-recommends lsof
+      - run: mix local.hex --force && mix local.rebar --force
+      - run: mix deps.get
+      - run: mix format --check-formatted
+      # the Hotcode rules, the way a user runs them (.credo.exs installs the plugin: compile first)
+      - run: mix compile && mix hotcode.check --strict
+      - run: mix test
+        env:
+          HOTCODE_REQUIRE_CLUSTER: "1"
+
+  image:
+    name: the CI image builds and runs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          load: true
+          tags: hotcode-ci:test
+      - run: docker run --rm hotcode-ci:test --version

@@ -8,9 +8,9 @@ page is about reporting problems and what to expect.
 
 **Do not open a public issue for a security problem.**
 
-> **Maintainers: add a private reporting channel here before publishing** (a security
-> contact address, or GitHub's private vulnerability reporting). This line is a placeholder
-> on purpose; no contact has been invented.
+Use GitHub's private vulnerability reporting:
+<https://github.com/filipecabaco/hotcode/security/advisories/new>. Only the maintainers see
+the report.
 
 Please include what you found, how to reproduce it (a failing test is ideal: `test/support/fixtures.ex`
 has helpers for building signed envelopes), and what you believe the impact is. We aim to
@@ -34,14 +34,14 @@ beyond what the guide describes.
 
 ## What has been reviewed
 
-Three independent adversarial reviews (two by Opus) have been run, plus a hand-run end-to-end
+Three independent adversarial reviews (two by Opus) have been run, a later multi-agent Opus review covered the CI tooling, Credo rules, ETS migration and cluster convergence, plus a hand-run end-to-end
 against a real node. Their findings, and the fixes, are summarised in the
 [changelog](CHANGELOG.md). They found no way to run code without a trusted key; they did find
 real availability, consent and failure-path problems, all fixed.
 
 That is evidence, not a guarantee. This is experimental software, not yet run against a
 production fleet. Before using it where it matters, run your own review, use `threshold: 2`,
-keep `allow_app_restart` empty, and read the [limits](README.md#limits).
+keep `allow_app_restart` empty, and read the [limits](https://github.com/filipecabaco/hotcode#limits).
 
 ## Supported versions
 

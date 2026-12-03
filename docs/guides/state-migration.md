@@ -16,22 +16,22 @@ Use the lowest level that is enough.
 ## Level 1: structs migrate by themselves
 
 If your GenServer keeps its state in structs, adding or removing a field needs no code at
-all. A real example (`examples/tcp_counter`):
+all. A real example (`examples/pulse`, where every Phoenix channel keeps one in its assigns):
 
 ```elixir
 # v1
-defmodule TcpCounter.Session.State do
-  defstruct socket: nil, count: 0
+defmodule Pulse.Counter do
+  defstruct n: 0
 end
 
 # v2: one new field
-defmodule TcpCounter.Session.State do
-  defstruct socket: nil, count: 0, history: []
+defmodule Pulse.Counter do
+  defstruct n: 0, last: nil
 end
 ```
 
-Deploying v2 rebuilds every live `%State{}` in every affected process with the new field
-set. Fields that still exist keep their values, new fields get the struct's defaults,
+Deploying v2 rebuilds every live `%Pulse.Counter{}` in every affected process with the new
+field set. Fields that still exist keep their values, new fields get the struct's defaults,
 removed fields are dropped. It walks the whole state (nested maps, lists, tuples, structs
 inside structs), and the same function runs *backwards* on rollback.
 
@@ -44,8 +44,8 @@ iex> Hotcode.StructMigrator.migrate(%{acct: old}, %{Acct => defaults})
 %{acct: %{__struct__: Acct, balance: 10, currency: "EUR"}}
 ```
 
-**What it does not do:** it cannot reach into ETS, `:persistent_term` or the process
-dictionary, and it cannot guess the *meaning* of a changed field. If `balance` used to hold
+**What it does not do:** it cannot reach into ETS (see [`Hotcode.Table`](#ets-tables-hotcode-table)),
+`:persistent_term` or the process dictionary, and it cannot guess the *meaning* of a changed field. If `balance` used to hold
 euros and now holds cents, that is level 2.
 
 **Which processes:**
@@ -54,11 +54,16 @@ euros and now holds cents, that is level 2.
 * when a struct changes shape, **any process running code under `allowed_prefixes` that holds
   it in its state**, even though its own module did not change. A LiveView is the typical case:
   it runs `Phoenix.LiveView.Channel` but reports `{MyAppWeb.PageLive, :mount, 3}`, holds your
-  structs in its assigns, and is found by inspecting its state. Nothing is suspended unless the
+  structs in its assigns, and is found by inspecting its state. A Phoenix channel is the same:
+  it runs `Phoenix.Channel.Server` but reports `{MyAppWeb.RoomChannel, :join, 3}` (checked on a
+  running node by `examples/pulse`). Nothing is suspended unless the
   state really holds the struct, so processes that call each other are not frozen together;
 * processes of modules you list in `config :hotcode, carriers: [...]`: for code **outside**
   `allowed_prefixes` that holds your structs, for example Bandit.DelegatingHandler holding a
-  WebSocket handler's state.
+  WebSocket handler's state;
+* processes of a library that hosts your behaviour (GenStage, `gen_event`, a wrapper), when you
+  list the library in `config :hotcode, hosts: [...]`: see
+  [Behaviours hosted by a library](#behaviours-hosted-by-a-library).
 
 ## Level 2: `Hotcode.Versioned`
 
@@ -79,17 +84,33 @@ end
 ```
 
 `code_change/3` is generated. Deploying v1 → v3 runs `migrate(1)` then `migrate(2)`.
-Rolling back v3 → v1 runs `downgrade(3)` then `downgrade(2)`. The runnable version is
-`elixir examples/in_vm_upgrade.exs`.
+Rolling back v3 → v1 runs `downgrade(3)` then `downgrade(2)`. A release that changes the
+module's code but not its `vsn` needs no step in either direction: the state is left as it is
+(`examples/pulse` v9 changes its ticker that way, and rolls it back).
 
 Rules the macro enforces:
 
-* **A missing step is an error.** If `migrate(2, _)` does not exist and a process is at v2,
+* **A missing step is an error.** If no `migrate(2, _)` clause matches and a process is at v2,
   the deploy aborts and everything is undone, instead of running new code on a state it does
-  not understand.
-* **A step that raises is an error**, reported as `{:step_failed, :migrate, 2, message}`.
+  not understand. It is reported as `{:no_step, :migrate, 2}`.
+* **A step that raises is an error**, reported as `{:step_failed, :migrate, 2, message}`. That
+  includes a `FunctionClauseError` raised *inside* a clause that matched (a helper that did not
+  match, say): only a call to `migrate/2` itself with no clause for the step is `:no_step`.
+* **A release that could not be rolled back is refused.** Before it migrates a process, the
+  loader runs the `migrate/2` chain and then the `downgrade/2` chain on a copy of the process's
+  state (with its structs already in the new shape, exactly what a rollback would see). If a
+  downgrade step is missing or raises, the deploy is refused before anything is committed,
+  with `{:cannot_roll_back, {:no_step, :downgrade, 3}}` and a message such as
+  *"MyApp.Cart has no downgrade(3, _) clause: add one so this deploy can be rolled back"*.
+  Without this check you would find out at rollback time, when the process would have to be
+  killed. This means **`migrate/2` and `downgrade/2` must be pure functions of the state**: the
+  loader calls them once more on a copy, outside the process, and throws the result away.
 * **Only forward jumps and explicit downgrades.** Deploying an older version over a newer one
   by plain deploy is refused; use rollback.
+
+Every migration failure carries a `message` next to its `reason`, naming the module, the
+function and the step, and `mix hotcode.deploy` prints it in full. `examples/pulse` shows two
+refusals: v4 (`migrate/2` raises on the live state) and v5 (no `downgrade(2, _)` clause).
 
 ### Why `downgrade` lives in the *newer* module
 
@@ -115,6 +136,63 @@ module's MD5). On rollback it is `{:down, vsn}` where `vsn` is the version being
 Struct migration has already run by the time `code_change/3` is called, so it sees structs in
 the new shape.
 
+## Behaviours hosted by a library
+
+A `use GenStage` module does not run in its own `gen_server`: GenStage does, and keeps your
+module in its state. The VM reports the process as `{GenStage, :init, 1}` (a `gen_event` manager
+as `{:gen_event, :init_it, 6}`, a wrapper `Wrap` as `{Wrap, :init, 1}`), so a deploy that
+changes your module does not find it by default: its `code_change/3` is not run and its structs
+keep their old shape. Tell Hotcode where to look:
+
+```elixir
+config :hotcode,
+  hosts: [
+    GenStage,                         # built in: %GenStage{mod: your_module, state: your_state}
+    :gen_event,                       # built in: one user module per installed handler
+    {MyLib.Wrap, :mod, :state},       # a gen_server host keeping %{mod: ..., state: ...}
+    {MyLib.Other, {MyApp.Hosts, :read}} # read/1 gets the host's state, returns
+  ]                                   # user_module, {user_module, user_state} or nil
+```
+
+For each process of a listed host, the deploy reads its state (`:sys.get_state`) and, when the
+user module is one the patch changes, suspends the process, migrates the structs in its whole
+state and calls `:sys.change_code/4`. That runs the **host's** `code_change/3`, which must pass
+it on to yours: GenStage's does, a wrapper you write must too. A consumer written for it:
+
+```elixir
+defmodule MyApp.Consumer do
+  use GenStage
+  @behaviour Hotcode.Versioned
+  @vsn 2
+
+  def init(:ok), do: {:consumer, %{seen: 0, last: nil}}
+  def handle_events(events, _from, s), do: {:noreply, [], %{s | seen: s.seen + length(events)}}
+
+  def migrate(1, s), do: Map.put(s, :last, nil)
+  def downgrade(2, s), do: Map.delete(s, :last)
+
+  # GenStage.code_change/3 calls this with your state, not GenStage's
+  def code_change(old, s, extra), do: Hotcode.Versioned.code_change(__MODULE__, 2, old, s, extra)
+end
+```
+
+Rollback works as for any process: the newer module's `code_change({:down, vsn}, ...)` runs
+before the old code is loaded. The rollback pre-flight of `Hotcode.Versioned` (refusing a
+release without `downgrade/2`) needs the user state, so it runs for `GenStage`, `:gen_event`,
+`{Host, mod_key, state_key}` and a function returning `{module, state}`, and is skipped for
+`{Host, mod_key}` and a function returning only the module.
+
+Not covered: **Broadway** is not built in. Its stages are GenStage processes whose GenStage
+callback is Broadway's own (`Broadway.Topology.ProcessorStage`, ...), which defines no
+`code_change/3`; your module sits in that stage's state. A `{GenStage, {M, F}}` entry (it
+replaces the built-in `GenStage` one: one entry per host, the last wins) whose function returns
+`state.mod` or, for a Broadway stage, `state.state.module`, gets such processes suspended and
+their structs migrated, but no
+`code_change/3` of yours runs (a Broadway module keeps no state of its own besides `context`).
+`Supervisor.start_link(children, opts)` reports `{:supervisor, Supervisor.Default, 1}`: there is
+no module of yours to migrate. A host process busy for more than 5 seconds is only
+struct-migrated (its user module is unknown), with a warning.
+
 ## Habits that make upgrades safe
 
 * **Expand, then contract.** Release N adds the new field and reads both shapes; release N+1
@@ -123,15 +201,65 @@ the new shape.
 * **Keep messages compatible across two versions.** Hotcode migrates *state*; it cannot
   rewrite messages already in flight or arriving from nodes still on the old version.
 * **Do not store anonymous functions in state, ETS or timers.** A fun is bound to the module
-  version that created it and goes stale after the next reload. Store `{module, function,
-  args}` or an exported capture (`&Mod.fun/1`). Hotcode reports funs that keep old code alive
-  as *lingering*.
+  version that created it and goes stale after the second deploy that replaces that module (Hotcode keeps one displaced
+  version until the next deploy). Store `{module, function, args}` or an exported capture
+  (`&Mod.fun/1`). Hotcode does not see them: *lingering* code means a process still **running**
+  the old version (a loop that never made a remote call), not a fun that points at it. The
+  [Credo rules](static-analysis.md) find the common cases in your source.
 * **Test your migrations.** A `migrate/2` is a pure function. Test each step and the chain,
   including `downgrade`, with ordinary unit tests or property tests.
 
+## ETS tables: `Hotcode.Table`
+
+Process state is migrated; the rows of an ETS table are not. When a deploy changes what a table
+stores, the new code reads rows the old code wrote, and every read crashes or returns nonsense
+until something rewrites them. `Hotcode.Table` does for rows what `Hotcode.Versioned` does for
+state: one step per version, a downgrade for rollback, and a deploy that cannot be undone is
+refused.
+
+```elixir
+defmodule MyApp.Sessions do
+  use Hotcode.Table, vsn: 3, name: :sessions   # a public, named :set by default
+
+  def migrate(1, {id, user}), do: {id, user, %{}}
+  def migrate(2, {id, user, meta}), do: {id, user, Map.put(meta, :seen, 0)}
+
+  def downgrade(3, {id, user, meta}), do: {id, user, Map.delete(meta, :seen)}
+  def downgrade(2, {id, user, _meta}), do: {id, user}
+end
+
+# in the process that owns the table, instead of :ets.new/2
+{:ok, :sessions} = MyApp.Sessions.create()
+```
+
+A step returns the new row, `:delete`, or a list of rows (a key may change, a row may become
+several). Deploying a release whose `vsn` is higher than the one the rows are in runs the chain
+over every row *before* processes are migrated; a rollback runs the **newer** module's
+`downgrade/2` steps before the old code is loaded. If any step is missing or raises, or the
+chain cannot be walked back (checked on a sample of the rewritten rows), the deploy is refused
+and the table is exactly as it was: the rows go through a copy, and the copy is the undo.
+
+Three things to know:
+
+* **The table is `:public`**, because the loader rewrites it from its own process. A `:protected`
+  or `:private` table is refused when the module is compiled.
+* **Writers.** The rows are replaced from a copy. A row written by a process the deploy does not
+  suspend, while it runs, can be lost. Write the table from one process the deploy suspends, or
+  give rows their version and define `row_vsn/1`: rows already at the target are left alone, and
+  a deploy can run with the writers still going.
+* **Size.** The copy is every row in memory, twice. For a table of many gigabytes keep a version
+  in each row and upgrade rows when they are read.
+
+**A table also outlives its owner.** `create/0` makes the keeper (a process of Hotcode's) the
+table's heir. When the process that owns it is replaced (`Hotcode.Swap`, `Hotcode.AppSwap`) or
+dies, the table is not deleted: the next `create/0`, in the new owner, takes it over with its
+rows. A table you already have is registered with `Hotcode.Table.adopt(table, MyApp.Sessions,
+1)`, saying which version its rows are in. `Hotcode.Table.versions/0` lists them.
+
 ## What is not migrated
 
-* ETS tables, `:persistent_term`, the process dictionary.
+* ETS tables made with plain `:ets.new/2` (use [`Hotcode.Table`](#ets-tables-hotcode-table)),
+  `:persistent_term`, the process dictionary.
 * State of processes that are not `gen_server`, `gen_statem` or supervisors started through
   `proc_lib`. A plain `spawn` loop never leaves the code version it started in; it shows up as
   *lingering* and blocks the next deploy until it exits.

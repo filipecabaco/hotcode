@@ -29,6 +29,27 @@ defmodule HotcodeTest do
     {l, Listener.port(l)}
   end
 
+  # v1 running, two live sessions (count 1 and count 2)
+  defp two_sessions do
+    deploy!(:v1)
+    {l, port} = listener()
+    a = connect(port)
+    ask(a, "inc")
+    b = connect(port)
+    ask(b, "inc")
+    ask(b, "inc")
+    {l, {a, b}, Listener.connections(l)}
+  end
+
+  # a refused deploy leaves the same processes, on v1, with their state, and no history
+  defp assert_untouched(l, {a, b}, conns) do
+    assert Enum.sort(Listener.connections(l)) == Enum.sort(conns)
+    assert ask(a, "get") == "count=1"
+    assert ask(b, "get") == "count=2"
+    assert ask(a, "version") == "v1"
+    assert %{version: "1", history: ["1"]} = Loader.status()
+  end
+
   describe "holding connections while deploying" do
     test "same socket, same process, new code, migrated state" do
       deploy!(:v1)
@@ -128,6 +149,52 @@ defmodule HotcodeTest do
       assert ask(b, "get") == "count=2"
       # the failed deploy left no trace: still on the first deploy
       assert %{version: "1", history: ["1"]} = Loader.status()
+    end
+
+    # The node must find out at DEPLOY time that a release cannot be rolled back, not when the
+    # rollback is needed: by then the process holding the state would have to be killed.
+    test "a release with no downgrade clause at all is refused, nothing changes" do
+      {l, a, conns} = two_sessions()
+
+      assert {:error, {:migration_failed, info}} = Loader.deploy(unpack!(bundles().v2_nodown))
+      assert info.reason == {:cannot_roll_back, {:no_step, :downgrade, 2}}
+
+      assert info.message ==
+               "refused, it could not be rolled back: Demo.Session has no downgrade(2, _) clause: add one so this deploy can be rolled back"
+
+      assert info.killed == [] and info.code_restored
+      assert_untouched(l, a, conns)
+    end
+
+    test "a release missing ONE downgrade clause of its chain is refused (v1 -> v3)" do
+      {l, a, conns} = two_sessions()
+
+      assert {:error, {:migration_failed, info}} = Loader.deploy(unpack!(bundles().v3_nodown))
+      assert info.reason == {:cannot_roll_back, {:no_step, :downgrade, 3}}
+      assert info.message =~ "Demo.Session has no downgrade(3, _) clause"
+      assert info.killed == [] and info.code_restored
+      assert_untouched(l, a, conns)
+    end
+
+    test "a release with no migrate clause for the running version is refused" do
+      {l, a, conns} = two_sessions()
+
+      assert {:error, {:migration_failed, info}} = Loader.deploy(unpack!(bundles().v2_nomigrate))
+      assert info.reason == {:no_step, :migrate, 1}
+      assert info.message == "Demo.Session has no migrate(1, _) clause matching the live state"
+      assert info.killed == [] and info.code_restored
+      assert_untouched(l, a, conns)
+    end
+
+    test "a FunctionClauseError raised INSIDE a migrate clause is a failed step, not a missing one" do
+      {l, a, conns} = two_sessions()
+
+      assert {:error, {:migration_failed, info}} = Loader.deploy(unpack!(bundles().v2_inner))
+      assert {:step_failed, :migrate, 1, message} = info.reason
+      assert message =~ "no function clause matching in Demo.Session.history/1"
+      assert info.message =~ "Demo.Session.migrate(1, state) raised"
+      assert info.killed == [] and info.code_restored
+      assert_untouched(l, a, conns)
     end
 
     test "deploying the same bundle twice is a no-op" do

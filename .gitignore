@@ -3,6 +3,10 @@
 /deps/
 /doc/
 /cover/
+# scratch space of the tests (a temporary project for the Credo rules)
+/tmp/
+/examples/*/deps/
+/examples/*/_build/
 *.ez
 erl_crash.dump
 *.beam

@@ -86,6 +86,9 @@ defmodule Hotcode.StoreTest do
     Store.reapply()
     assert [3] = vsn()
     assert patches(dir) == []
+
+    # kept as evidence, renamed so nothing replays it
+    assert [_] = Path.wildcard(Path.join(dir, "**/*.rejected-*"))
   end
 
   test "rollback also forgets the persisted patch", %{dir: dir} do

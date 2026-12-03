@@ -11,6 +11,11 @@ defmodule Hotcode.Client do
   raw Erlang terms.
   """
 
+  # A roll may run as long as the node's `node_timeout` (up to 10 minutes) per node: the request
+  # for a deploy or a rollback must outlast it, or a roll that is still going is reported as lost.
+  @call_ms 120_000
+  @roll_ms 900_000
+
   defstruct [:transport, :target, :key, :cacertfile]
 
   def new(target, opts \\ [])
@@ -27,39 +32,64 @@ defmodule Hotcode.Client do
   def new(node, _opts) when is_atom(node), do: %__MODULE__{transport: :node, target: node}
 
   def manifest(%{transport: :http} = c), do: http(c, :get, "/manifest")
-  def manifest(%{transport: :node} = c), do: {:ok, rpc(c, Hotcode.Manifest, :local, [])}
+  def manifest(%{transport: :node} = c), do: rpc(c, Hotcode.Manifest, :local, [])
 
   def status(%{transport: :http} = c), do: http(c, :get, "/status")
-  def status(%{transport: :node} = c), do: {:ok, rpc(c, Hotcode.Rollout, :status_cluster, [])}
+  def status(%{transport: :node} = c), do: rpc(c, Hotcode.Rollout, :status_cluster, [])
 
   def plan(%{transport: :http} = c, envelope), do: http(c, :post, "/plan", envelope)
 
   def plan(%{transport: :node} = c, envelope),
-    do: rpc(c, Hotcode.Loader, :plan_binary, [envelope])
+    do: c |> rpc(Hotcode.Loader, :plan_binary, [envelope]) |> unwrap()
 
   def deploy(client, envelope, opts \\ [])
 
   def deploy(%{transport: :http} = c, envelope, opts),
-    do: http(c, :post, "/deploy" <> query(opts), envelope)
+    do: http(c, :post, "/deploy" <> query(opts), envelope, @roll_ms)
 
   def deploy(%{transport: :node} = c, envelope, opts),
-    do: rpc(c, Hotcode.Rollout, :deploy_cluster, [envelope, Keyword.take(opts, [:scope])])
+    do:
+      c
+      |> rpc(Hotcode.Rollout, :deploy_cluster, [envelope, Keyword.take(opts, [:scope])], @roll_ms)
+      |> unwrap()
 
   @doc "`envelope` is a signed rollback (`Hotcode.Envelope.build_rollback/1` + `sign/2`)."
   def rollback(client, envelope, opts \\ [])
 
   def rollback(%{transport: :http} = c, envelope, opts),
-    do: http(c, :post, "/rollback" <> query(opts), envelope)
+    do: http(c, :post, "/rollback" <> query(opts), envelope, @roll_ms)
 
   def rollback(%{transport: :node} = c, envelope, opts),
     do:
-      {:ok, rpc(c, Hotcode.Rollout, :rollback_cluster, [envelope, Keyword.take(opts, [:scope])])}
+      rpc(
+        c,
+        Hotcode.Rollout,
+        :rollback_cluster,
+        [envelope, Keyword.take(opts, [:scope])],
+        @roll_ms
+      )
 
   defp query(opts), do: if(opts[:scope] == :local, do: "?scope=local", else: "")
 
-  defp rpc(%{target: node}, mod, fun, args), do: :erpc.call(node, mod, fun, args, 120_000)
+  # The remote answers `{:ok, _} | {:error, _}` for plan and deploy: those pass through. A
+  # transport failure (no connection, the node went down, no Hotcode there) is
+  # `{:error, {:request_failed, _}}`, as over HTTP, so the CLI can tell it from a refusal.
+  defp unwrap({:ok, remote}), do: remote
+  defp unwrap({:error, _} = error), do: error
 
-  defp http(c, method, path, body \\ "") do
+  defp rpc(c, mod, fun, args, timeout \\ @call_ms)
+
+  defp rpc(%{target: node}, mod, fun, args, timeout) do
+    {:ok, :erpc.call(node, mod, fun, args, timeout)}
+  catch
+    :error, {:erpc, reason} ->
+      {:error, {:request_failed, reason}}
+
+    :error, {:exception, reason, _stack} ->
+      {:error, {:request_failed, {:remote_exception, reason}}}
+  end
+
+  defp http(c, method, path, body \\ "", timeout \\ @call_ms) do
     {:ok, _} = Application.ensure_all_started(:inets)
     {:ok, _} = Application.ensure_all_started(:ssl)
     # each request is signed over a fresh challenge issued by this very node
@@ -74,7 +104,7 @@ defmodule Hotcode.Client do
         {~c"x-hotcode-body-sha256", String.to_charlist(sha)}
       ]
 
-      send_signed(c, method, path, body, headers)
+      send_signed(c, method, path, body, headers, timeout)
     end
   end
 
@@ -85,13 +115,13 @@ defmodule Hotcode.Client do
            http_opts(c),
            []
          ) do
-      {:ok, {{_, 200, _}, _, resp}} -> {:ok, JSON.decode!(to_string(resp))}
+      {:ok, {{_, 200, _}, _, resp}} -> {:ok, Hotcode.JSON.decode!(to_string(resp))}
       {:ok, {{_, status, _}, _, _}} -> {:error, {status, :no_challenge}}
       {:error, reason} -> {:error, {:request_failed, reason}}
     end
   end
 
-  defp send_signed(c, method, path, body, headers) do
+  defp send_signed(c, method, path, body, headers, timeout) do
     url = String.to_charlist(c.target <> path)
 
     request =
@@ -99,27 +129,34 @@ defmodule Hotcode.Client do
         do: {url, headers},
         else: {url, headers, ~c"application/octet-stream", body}
 
-    case :httpc.request(method, request, http_opts(c), []) do
-      {:ok, {{_, status, _}, _, resp}} when status < 300 -> {:ok, JSON.decode!(to_string(resp))}
-      {:ok, {{_, status, _}, _, resp}} -> {:error, {status, decode(resp)}}
-      {:error, reason} -> {:error, {:request_failed, reason}}
+    case :httpc.request(method, request, http_opts(c, timeout), []) do
+      {:ok, {{_, status, _}, _, resp}} when status < 300 ->
+        {:ok, Hotcode.JSON.decode!(to_string(resp))}
+
+      {:ok, {{_, status, _}, _, resp}} ->
+        {:error, {status, decode(resp)}}
+
+      {:error, reason} ->
+        {:error, {:request_failed, reason}}
     end
   end
 
   # certificates are always verified for https targets
-  defp http_opts(%{target: "https" <> _} = c) do
+  defp http_opts(c, timeout \\ @call_ms)
+
+  defp http_opts(%{target: "https" <> _} = c, timeout) do
     trust =
       if c.cacertfile,
         do: [cacertfile: String.to_charlist(c.cacertfile)],
         else: [cacerts: :public_key.cacerts_get()]
 
-    [timeout: 120_000, ssl: [verify: :verify_peer, depth: 3] ++ trust]
+    [timeout: timeout, ssl: [verify: :verify_peer, depth: 3] ++ trust]
   end
 
-  defp http_opts(_), do: [timeout: 120_000]
+  defp http_opts(_, timeout), do: [timeout: timeout]
 
   defp decode(resp) do
-    case JSON.decode(to_string(resp)) do
+    case Hotcode.JSON.decode(to_string(resp)) do
       {:ok, decoded} -> decoded
       _ -> to_string(resp)
     end

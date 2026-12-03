@@ -1,1 +1,0 @@
-a BAD release: a migration that fails on some live sessions. It must be undone automatically

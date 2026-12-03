@@ -127,11 +127,15 @@ if Code.ensure_loaded?(Plug.Router) do
     defp json(conn, status, data) do
       conn
       |> Plug.Conn.put_resp_content_type("application/json")
-      |> Plug.Conn.send_resp(status, JSON.encode!(jsonable(data)))
+      |> Plug.Conn.send_resp(status, Hotcode.JSON.encode!(jsonable(data)))
     end
 
     defp jsonable(%{} = m) when not is_struct(m),
       do: Map.new(m, fn {k, v} -> {key(k), jsonable(v)} end)
+
+    # a node's answer: the CLI and operators tell a refusal from a success by these shapes
+    defp jsonable({:ok, value}), do: %{ok: true, result: jsonable(value)}
+    defp jsonable({:error, reason}), do: %{ok: false, error: jsonable(reason)}
 
     defp jsonable(l) when is_list(l), do: Enum.map(l, &jsonable/1)
     defp jsonable(v) when is_binary(v) or is_number(v) or is_boolean(v) or is_nil(v), do: v

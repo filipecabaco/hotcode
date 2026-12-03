@@ -1,0 +1,465 @@
+defmodule Hotcode.Table do
+  @moduledoc """
+  ETS tables whose rows have a version, so a hot deploy can change what is stored in them, and
+  that outlive the process that owns them.
+
+  A table holds data in some shape. When a deploy changes that shape (a field added to the
+  tuples, a key that is now a tuple), the new code reads rows the old code wrote and every read
+  breaks, or crashes, until something rewrites them. Hotcode migrates *process* state with
+  `Hotcode.Versioned`; this is the same idea for tables, one step per version:
+
+      defmodule MyApp.Sessions do
+        use Hotcode.Table,
+          vsn: 3,
+          name: :sessions,
+          options: [:set, :public, :named_table]
+
+        # upgrade a row from version N to N+1
+        def migrate(1, {id, user}), do: {id, user, %{}}
+        def migrate(2, {id, user, meta}), do: {id, user, Map.put(meta, :seen, 0)}
+
+        # downgrade from N to N-1 (needed to roll back)
+        def downgrade(3, {id, user, meta}), do: {id, user, Map.delete(meta, :seen)}
+        def downgrade(2, {id, user, _meta}), do: {id, user}
+      end
+
+      # in the process that owns the table, instead of :ets.new/2
+      {:ok, tid} = MyApp.Sessions.create()
+
+  A step returns the new row, `:delete` to drop the row, or a list of rows. Deploying vsn 1 to 3
+  runs `migrate(1, _)` then `migrate(2, _)` on every row; a rollback runs `downgrade(3, _)` then
+  `downgrade(2, _)` *before* the old code is loaded, by the new module, like
+  `Hotcode.Versioned`. A missing clause, or a step that raises, aborts the deploy with the table
+  untouched.
+
+  ## What a deploy does to a table
+
+  After the new code is loaded and before processes are migrated, every registered table whose
+  module is in the patch is migrated, in this order:
+
+  1. the rows are copied (this is the undo), then
+  2. each row goes through the chain, and a copy of the result goes back through the downgrade
+     chain for a sample of rows, proving the deploy could be rolled back (a deploy that could not
+     is refused up front), then
+  3. the old rows are replaced by the new ones.
+
+  If anything fails, the rows are put back and the code is restored: the table is as it was.
+
+  ## What you have to know
+
+  * **The table is `:public`.** The deploy rewrites rows from the loader's process, which a
+    `:protected` or `:private` table would refuse (`use Hotcode.Table` raises for them). Keep one
+    writer by convention.
+  * **Writers.** The migration works from a copy and replaces rows afterwards. A row written by
+    a process that is *not* suspended in the meantime is overwritten or lost. Write the table from
+    one process that the deploy suspends (it runs the changed module), or make rows carry their
+    version and define `row_vsn/1`: then a row already at the target version is left alone, and
+    a deploy can be run with the writers still going.
+  * **Size.** The copy is a list of every row in memory, twice over. Fine for thousands or
+    millions of small rows; for tables of many gigabytes, keep rows versioned and migrate them
+    lazily on read instead.
+  * **Keys.** A step may change the key. For `set` and `ordered_set` tables the old key is
+    deleted and the new row inserted; for `bag` and `duplicate_bag` the old object is deleted.
+
+  ## Tables that outlive their owner
+
+  `create/0` makes the table with the table keeper as its heir. When the owner dies, or is
+  replaced by `Hotcode.Swap`, the table is not lost: the keeper holds it, and the next
+  `create/0` in the new owner hands it over, rows intact.
+
+  ## Tables you already have
+
+  `Hotcode.Table.adopt/3` registers a table that exists, saying which version its rows are in.
+  Do it once, from the release that introduces the module, and give it its first
+  `migrate/2` clause in the next one.
+  """
+
+  alias Hotcode.Table.Keeper
+
+  @callback migrate(from :: pos_integer(), row :: tuple()) :: tuple() | :delete | [tuple()]
+  @callback downgrade(from :: pos_integer(), row :: tuple()) :: tuple() | :delete | [tuple()]
+  @callback row_vsn(row :: tuple()) :: pos_integer()
+  @optional_callbacks migrate: 2, downgrade: 2, row_vsn: 1
+
+  # rows run through the downgrade chain before a migration, to prove it can be rolled back
+  @sample 200
+
+  defmacro __using__(opts) do
+    vsn = Keyword.fetch!(opts, :vsn)
+    name = Keyword.fetch!(opts, :name)
+    options = Keyword.get(opts, :options, [:set, :public, :named_table])
+
+    # the loader rewrites rows from its own process: a private or protected table would refuse it
+    if Enum.any?(options, &(&1 in [:private, :protected])),
+      do: raise(ArgumentError, "a Hotcode.Table must be :public: the deploy rewrites its rows")
+
+    unless is_integer(vsn) and vsn > 0,
+      do: raise(ArgumentError, "use Hotcode.Table needs a positive integer :vsn")
+
+    unless is_atom(name), do: raise(ArgumentError, "use Hotcode.Table needs an atom :name")
+
+    quote do
+      @behaviour Hotcode.Table
+      @vsn unquote(vsn)
+
+      @doc false
+      def __hotcode_table__,
+        do: %{name: unquote(name), vsn: unquote(vsn), options: unquote(options)}
+
+      @doc "The table (created or taken over from the keeper) owned by the calling process."
+      def create, do: Hotcode.Table.ensure(__MODULE__)
+    end
+  end
+
+  # -- registry -----------------------------------------------------------------------------
+
+  @doc """
+  Creates the table of `module` for the calling process, or takes over the one the keeper holds
+  (its previous owner is gone), or returns the one that already exists. `{:ok, table}`.
+  """
+  @spec ensure(module()) :: {:ok, :ets.tid() | atom()} | {:error, term()}
+  def ensure(module) do
+    %{name: name, vsn: vsn, options: options} = module.__hotcode_table__()
+
+    case Keeper.lookup(name) do
+      {^name, _mod, _recorded_vsn, tid} ->
+        if table_alive?(tid) do
+          case :ets.info(tid, :owner) do
+            owner when owner == self() -> {:ok, handle(name, tid)}
+            _ -> claim_or_share(name, tid)
+          end
+        else
+          create(name, module, vsn, options)
+        end
+
+      nil ->
+        create(name, module, vsn, options)
+    end
+  end
+
+  defp claim_or_share(name, tid) do
+    case Keeper.claim(name, self()) do
+      :ok -> {:ok, handle(name, tid)}
+      # someone else owns it: it is theirs to use, the caller gets the same table
+      {:error, :not_orphaned} -> {:ok, handle(name, tid)}
+    end
+  end
+
+  defp create(name, module, vsn, options) do
+    heir = {:heir, Keeper.pid(), {:hotcode_table, name}}
+    tid = :ets.new(name, [heir | Enum.reject(options, &match?({:heir, _, _}, &1))])
+    Keeper.register(name, module, vsn, tid)
+    {:ok, handle(name, tid)}
+  rescue
+    e in ArgumentError -> {:error, Exception.message(e)}
+  end
+
+  # a named table is used by its name
+  defp handle(name, tid), do: if(:ets.info(tid, :named_table), do: name, else: tid)
+
+  @doc """
+  Registers an existing table of `name` as the table of `module`, whose rows are in version
+  `vsn` (the module's own `vsn` is where the next deploy takes them).
+  """
+  @spec adopt(:ets.tid() | atom(), module(), pos_integer()) :: :ok | {:error, term()}
+  def adopt(table, module, vsn) when is_integer(vsn) do
+    %{name: name} = module.__hotcode_table__()
+
+    if table_alive?(table) do
+      Keeper.register(name, module, vsn, table)
+      :ok
+    else
+      {:error, :no_such_table}
+    end
+  end
+
+  @doc "Every registered table: `%{name => %{module:, vsn:, size:, owner:}}`."
+  def versions do
+    for {name, mod, vsn, tid} <- Keeper.all(), table_alive?(tid), into: %{} do
+      {name, %{module: mod, vsn: vsn, size: :ets.info(tid, :size), owner: :ets.info(tid, :owner)}}
+    end
+  end
+
+  @doc "Forgets a table and deletes it (one the keeper holds because its owner is gone)."
+  def drop(name) do
+    with {^name, _, _, tid} <- Keeper.lookup(name) do
+      if table_alive?(tid), do: :ets.delete(tid)
+      Keeper.unregister(name)
+    end
+
+    :ok
+  end
+
+  defp table_alive?(tid), do: :ets.info(tid, :id) != :undefined
+
+  # -- migration (called by the loader) -----------------------------------------------------
+
+  @doc false
+  # Migrates every registered table whose module is in `changed` to the version the freshly
+  # loaded module declares. `{:ok, done}`, or `{:error, name, reason, done}` with the tables
+  # already migrated (the caller reverts them with `revert/1`).
+  def migrate_changed(changed) do
+    entries = for {name, mod, vsn, tid} <- Keeper.all(), mod in changed, do: {name, mod, vsn, tid}
+
+    Enum.reduce_while(entries, {:ok, []}, fn {name, mod, recorded, tid}, {:ok, done} ->
+      cond do
+        not table_alive?(tid) ->
+          {:cont, {:ok, done}}
+
+        not function_exported?(mod, :__hotcode_table__, 0) ->
+          # the new code no longer declares the table: leave it as it is
+          {:cont, {:ok, done}}
+
+        true ->
+          to = mod.__hotcode_table__().vsn
+
+          if to == recorded do
+            {:cont, {:ok, done}}
+          else
+            case migrate_table(name, mod, tid, recorded, to) do
+              {:ok, snapshot} ->
+                {:cont,
+                 {:ok,
+                  [
+                    %{name: name, mod: mod, tid: tid, from: recorded, to: to, snapshot: snapshot}
+                    | done
+                  ]}}
+
+              {:error, reason} ->
+                {:halt, {:error, name, reason, done}}
+            end
+          end
+      end
+    end)
+  end
+
+  @doc false
+  # Puts every table of `done` back exactly as it was before its migration.
+  def revert(done) do
+    for %{name: name, mod: mod, tid: tid, from: from, snapshot: snapshot} <- done do
+      replace_all(tid, snapshot)
+      Keeper.register(name, mod, from, tid)
+    end
+
+    :ok
+  end
+
+  @doc "A sentence for an operator: what is wrong with a table's migration."
+  def describe_failure(name, {:no_step, fun, step, row}),
+    do:
+      "table #{inspect(name)}: no #{fun}(#{step}, _) clause matches the row #{inspect(row, limit: 8)}"
+
+  def describe_failure(name, {:cannot_roll_back, reason}),
+    do:
+      "table #{inspect(name)} could not be rolled back after this migration (#{describe_failure(name, reason)}): add the downgrade clause"
+
+  def describe_failure(name, {:step_failed, fun, step, message}),
+    do: "table #{inspect(name)}: #{fun}(#{step}, row) raised: #{message}"
+
+  def describe_failure(name, other), do: "table #{inspect(name)}: #{inspect(other)}"
+
+  @doc false
+  # The description kept with a committed deploy: what a rollback must undo.
+  def describe(done) do
+    for %{name: n, mod: m, tid: t, from: f, to: to} <- done,
+        do: %{name: n, mod: m, tid: t, from: f, to: to}
+  end
+
+  @doc false
+  # Rollback: runs the NEW module's downgrade chain over every table the deploy migrated.
+  # Nothing changes for a table whose downgrade fails; `{:error, name, reason}` names it.
+  def downgrade(tables) do
+    Enum.reduce_while(tables, {:ok, []}, fn %{name: name, mod: mod, tid: tid, from: from, to: to} =
+                                              t,
+                                            {:ok, done} ->
+      if table_alive?(tid) do
+        case run_chain(tid, mod, :downgrade, Enum.to_list(to..(from + 1)//-1), from, to) do
+          {:ok, _snapshot} ->
+            Keeper.register(name, mod, from, tid)
+            {:cont, {:ok, [t | done]}}
+
+          {:error, reason} ->
+            # all or nothing: the tables already downgraded go back up
+            _ = upgrade(done)
+            {:halt, {:error, name, reason}}
+        end
+      else
+        {:cont, {:ok, done}}
+      end
+    end)
+    |> case do
+      {:ok, _} -> :ok
+      error -> error
+    end
+  end
+
+  @doc false
+  # Re-applies a migration
+  # (a rollback that could not put the old code back)
+  def upgrade(tables) do
+    Enum.reduce_while(tables, :ok, fn %{name: name, mod: mod, tid: tid, from: from, to: to},
+                                      :ok ->
+      if table_alive?(tid) do
+        case run_chain(tid, mod, :migrate, Enum.to_list(from..(to - 1)//1), to, from) do
+          {:ok, _snapshot} ->
+            Keeper.register(name, mod, to, tid)
+            {:cont, :ok}
+
+          {:error, reason} ->
+            {:halt, {:error, name, reason}}
+        end
+      else
+        {:cont, :ok}
+      end
+    end)
+  end
+
+  defp migrate_table(name, mod, tid, from, to) do
+    cond do
+      to < from ->
+        {:error, {:vsn_went_backwards, from, to}}
+
+      true ->
+        steps = Enum.to_list(from..(to - 1)//1)
+
+        with {:ok, snapshot} <-
+               run_chain(tid, mod, :migrate, steps, to, from, check_rollback?: true) do
+          Keeper.register(name, mod, to, tid)
+          {:ok, snapshot}
+        end
+    end
+  end
+
+  # Rewrites the table through `steps`. `target` is the version the rows end at, `start` the
+  # one they began at (for `row_vsn/1`). Returns `{:ok, snapshot}` (the rows as they were), or
+  # `{:error, reason}` with the table untouched.
+  defp run_chain(tid, mod, fun, steps, target, start, opts \\ []) do
+    snapshot = :ets.tab2list(tid)
+
+    with {:ok, rewritten} <- rewrite_rows(snapshot, mod, fun, steps, start),
+         :ok <-
+           if(opts[:check_rollback?],
+             do: check_rollback(mod, rewritten, steps, target),
+             else: :ok
+           ) do
+      apply_rewrite(tid, rewritten)
+      {:ok, snapshot}
+    end
+  end
+
+  # [{old_row, [new_rows]}]
+  defp rewrite_rows(rows, mod, fun, steps, start) do
+    Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, acc} ->
+      case step_row(mod, fun, steps, row, start) do
+        {:ok, news} -> {:cont, {:ok, [{row, news} | acc]}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
+  end
+
+  defp step_row(mod, fun, steps, row, start) do
+    steps = steps_for(mod, steps, row, start)
+
+    Enum.reduce_while(steps, {:ok, [row]}, fn step, {:ok, rows} ->
+      case step_rows(mod, fun, step, rows) do
+        {:ok, next} -> {:cont, {:ok, next}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  # A module with `row_vsn/1` says which version a row is in: rows already past the first
+  # step are left to the steps they still need.
+  defp steps_for(mod, steps, row, _start) do
+    if function_exported?(mod, :row_vsn, 1) do
+      v = mod.row_vsn(row)
+      Enum.drop_while(steps, fn s -> if fun_up?(steps), do: s < v, else: s > v end)
+    else
+      steps
+    end
+  end
+
+  defp fun_up?([a, b | _]), do: a < b
+  defp fun_up?(_), do: true
+
+  defp step_rows(mod, fun, step, rows) do
+    Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, acc} ->
+      case call_step(mod, fun, step, row) do
+        {:ok, :delete} -> {:cont, {:ok, acc}}
+        {:ok, list} when is_list(list) -> {:cont, {:ok, acc ++ list}}
+        {:ok, new} -> {:cont, {:ok, acc ++ [new]}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp call_step(mod, fun, step, row) do
+    if function_exported?(mod, fun, 2) do
+      try do
+        {:ok, apply(mod, fun, [step, row])}
+      rescue
+        e in FunctionClauseError ->
+          if match?(%{module: ^mod, function: ^fun, arity: 2}, e),
+            do: {:error, {:no_step, fun, step, row}},
+            else: {:error, {:step_failed, fun, step, Exception.message(e)}}
+
+        e ->
+          {:error, {:step_failed, fun, step, Exception.message(e)}}
+      end
+    else
+      {:error, {:no_step, fun, step, row}}
+    end
+  end
+
+  # The deploy must be reversible: a sample of the rewritten rows goes back down the chain.
+  defp check_rollback(mod, rewritten, steps, target) do
+    down = steps |> Enum.reverse() |> Enum.map(&(&1 + 1))
+
+    rewritten
+    |> Enum.flat_map(fn {_old, news} -> news end)
+    |> Enum.take(@sample)
+    |> Enum.reduce_while(:ok, fn row, :ok ->
+      _ = target
+
+      case step_rows_chain(mod, :downgrade, down, row) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {:cannot_roll_back, reason}}}
+      end
+    end)
+  end
+
+  defp step_rows_chain(mod, fun, steps, row) do
+    Enum.reduce_while(steps, {:ok, [row]}, fn step, {:ok, rows} ->
+      case step_rows(mod, fun, step, rows) do
+        {:ok, next} -> {:cont, {:ok, next}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  # delete what was there and insert what replaces it
+  defp apply_rewrite(tid, rewritten) do
+    type = :ets.info(tid, :type)
+    keypos = :ets.info(tid, :keypos)
+
+    for {old, news} <- rewritten, old != news or news == [] do
+      if type in [:bag, :duplicate_bag],
+        do: :ets.delete_object(tid, old),
+        else: :ets.delete(tid, elem(old, keypos - 1))
+
+      if news != [], do: :ets.insert(tid, news)
+    end
+
+    :ok
+  end
+
+  defp replace_all(tid, rows) do
+    :ets.delete_all_objects(tid)
+    :ets.insert(tid, rows)
+    :ok
+  end
+end

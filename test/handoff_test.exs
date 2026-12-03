@@ -181,6 +181,29 @@ defmodule Hotcode.HandoffTest do
       assert Box.get(new) == 5
     end
 
+    # Found while extending examples/pulse (v9 changes the TCP feed's child spec): the supervisor's
+    # code_change re-reads init/1, and on rollback it ran while the NEW code was still
+    # loaded, so the supervisor kept the new spec and the child was never put back.
+    test "rollback of a changed child spec puts the old spec back and replaces the child again" do
+      Application.put_env(:hotcode, :retain_state, [:a])
+      on_exit(fn -> Application.delete_env(:hotcode, :retain_state) end)
+
+      deploy!(:sup1)
+      {:ok, sup} = apply(Demo.Sup, :start_link, [nil])
+      [{:a, a, _, _}] = Supervisor.which_children(sup)
+      Box.put(a, 5)
+
+      deploy!(:sup3)
+      assert {:ok, %{start: {_, _, [99]}}} = :supervisor.get_childspec(sup, :a)
+      [{:a, swapped, _, _}] = Supervisor.which_children(sup)
+
+      assert {:ok, %{supervision: %{^sup => %{changed: [:a], errors: []}}}} = Loader.rollback()
+      assert {:ok, %{start: {_, _, [1]}}} = :supervisor.get_childspec(sup, :a)
+      [{:a, back, _, _}] = Supervisor.which_children(sup)
+      assert back != swapped
+      assert Box.get(back) == 5
+    end
+
     test "supervision: :report only reports" do
       Application.put_env(:hotcode, :supervision, :report)
       on_exit(fn -> Application.delete_env(:hotcode, :supervision) end)

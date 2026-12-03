@@ -47,6 +47,8 @@ A deploy is a signed *statement* plus the patch it describes. The statement bind
 | `force` | overriding the analyzer's safety blocks without the signers saying so |
 | `restart_apps` | restarting an application in place without the signers saying so |
 | `accept_major` | a semver-major bump, a downgrade or a non-semver version of an application (usually a dependency) without the signers saying so |
+| `requires` | applying a release before the one it depends on |
+| `auto_rollback` (optional) | an automatic cluster-wide undo of this release that its signers did not authorize ([below](#the-deadman-rollback-and-a-stolen-key)) |
 
 The signed bytes are the statement exactly as written, prefixed with `hotcode-v1-deploy\n`.
 HTTP requests use a different prefix (`hotcode-v1-req\n`), so a signature can never be reused
@@ -75,6 +77,11 @@ mix hotcode.sign patch.hcp --key alice.key       # prints what it authorizes, as
 mix hotcode.sign patch.hcp --key bob.key         # bob sees the same list, refuses a mismatch
 mix hotcode.push patch.hcp https://prod:4747 --key alice.key
 ```
+
+`examples/pulse` runs with `threshold: 2` (alice and bob). Its v10 goes exactly this way, and
+shows the push with one signature refused (`insufficient_signatures`), then a push with both
+signatures refused because nobody signed for the application restart it needs, then the
+patch built again with `--restart-app` and accepted.
 
 What bob sees before signing (and what a forged envelope cannot hide):
 
@@ -126,11 +133,112 @@ Code you are allowed to deploy can still do anything your application can. What 
 prevents is a stolen key being used to replace `:crypto`, `:ssl`, `:code`, or Hotcode's own
 checks. Keep `allowed_prefixes` as narrow as your deploys need.
 
+### Protocol implementations
+
+With `allowed_prefixes: ["MyApp"]`, `defimpl String.Chars, for: MyApp.Money` cannot be hot
+deployed. Two things stand in the way, and only the first is about names:
+
+1. The implementation compiles to `String.Chars.MyApp.Money`, which does not start with `MyApp`.
+2. Protocols are consolidated (every release does it). The consolidated `String.Chars`
+   dispatches on a list of types fixed when it was built. Loading `String.Chars.MyApp.Money`
+   alone changes nothing: `String.Chars.impl_for(%MyApp.Money{})` stays `nil` and
+   `to_string/1` raises `Protocol.UndefinedError`. It starts working only when `String.Chars`
+   itself is replaced by a re-consolidated build, and `String.Chars` is part of Elixir.
+
+So the build leaves both out and says so (`warning: ... is NOT shipped`, finding
+`:protocol_impl_not_shipped`), and a signed patch that carries either is refused
+(`{:policy_denied, [String.Chars, String.Chars.MyApp.Money]}`). Ship such implementations
+with a release. A protocol under your own prefix, and its consolidated module, ship like any
+other module, and so do implementations of a dependency's protocol when that dependency's
+prefix is allowed (`"Jason"` covers `Jason.Encoder` and `Jason.Encoder.MyApp.Money`).
+
+**Why there is no exception.** An exception would let a signed patch replace a
+standard-library module. That is only acceptable if what gets loaded is *provably* "the
+protocol the node runs now, plus implementations for allowed types, and nothing else". The
+invariant to keep: for every value whose type is outside `allowed_prefixes`, dispatch
+through the new protocol is identical to the old one. Holding it needs:
+
+* checking each added implementation from its beam (`__impl__: [protocol: P, for: T]`, module
+  name exactly `P.T`, `T` under `allowed_prefixes` and not a core type such as `Integer`,
+  `List` or `Any`). This part is easy, and the implementation's code then only runs for
+  values of allowed types.
+* proving that the shipped `String.Chars` differs from the running one only in its list of
+  implementations. The node cannot take the patch's word for it: a crafted beam can claim
+  any `__protocol__(:impls)`. The only sound check is for the node to rebuild the protocol
+  itself, `Protocol.consolidate(String.Chars, running_impls ++ added)` (it sorts the list, so
+  the result is deterministic), and load that or require the shipped beam to be identical.
+  `Protocol.consolidate/2` needs the protocol's debug info, and **`mix release` strips it by
+  default** (`strip_beams: true`): on such a node the rebuild is impossible. The fallback,
+  recompiling the patch's own copy of the protocol and checking that with the old list it
+  compiles to what runs, is not sound: that copy comes from the signer, and the BEAM compiler
+  optimizes across the functions of a module, so "compiles to the running code with the old
+  list" does not bound what it compiles to with the new one.
+* replacing a module every process in the VM calls (`String.Chars` behind every
+  interpolation, `Inspect` behind every log line and crash report, `Enumerable` behind
+  `Enum`). The next deploy or rollback purges the old version, which kills any process still
+  running it, kernel and Hotcode processes included, and Hotcode's own rollback and audit
+  paths go through `String.Chars`.
+
+**What it would widen.** With the exception, a stolen signing key (with `threshold: 1`, or
+enough stolen keys) could, beyond what it can do today, replace a standard-library module
+(with a node-built copy, at best) and run its code in *any* process that formats, inspects or
+enumerates a value of an allowed type: the logger, crash reports, other applications'
+processes, Hotcode's own error handling. Today its code runs where `MyApp` is called. That is
+a wider blast radius than the policy promises, it would only work on releases built with
+`strip_beams: false` (or `keep: ["Dbgi"]`), and a mistake in the rebuild breaks the whole VM
+rather than one application. Hotcode therefore keeps the rule: an implementation of a
+standard-library protocol needs a release.
+
 ## Rollback is a deploy
 
 Undoing code is as powerful as installing it (an attacker would happily roll back a security
 fix), so a rollback is a signed statement that names the version it undoes and needs the same
 threshold, audience, expiry and replay protection as a deploy.
+
+## The deadman rollback and a stolen key
+
+A release built with `--auto-rollback-after` carries `"auto_rollback"` inside its signed
+statement, and a cluster in `convergence: [mode: :auto]` undoes that release by itself if a
+reachable node cannot follow it in time ([Deadman rollback](clusters.md#deadman-rollback)). No
+separate signature authorizes that undo: the signatures on the deploy do. That is deliberate. The
+policy cannot be added, removed or changed without breaking the signatures, so the people who
+authorize a release also authorize, in the same act and on the same screen (`AUTO-ROLLBACK:` in
+`mix hotcode.sign`), how it may be taken back.
+
+**An attacker with ONE valid signer key, on nodes with `threshold: 2`:**
+
+* **cannot** add a policy to a release: a statement with the field is a different statement, and
+  needs two signatures like any deploy. Grafting the field onto an envelope someone else signed
+  breaks those signatures;
+* **cannot** strip or lengthen the policy of a release that has one, for the same reason;
+* **cannot** trigger an undo: the deadman is driven by the nodes' own view of the cluster, not
+  by any message an attacker can sign; and `Hotcode.Loader.auto_rollback/2` undoes only the entry
+  on top of the stack that already carries a policy, and only on a node whose own configuration
+  says `mode: :auto`;
+* **can** do exactly what one key could do before: sign half of a statement, which is useless
+  alone.
+
+**What the signers of a deploy can now do that they could not before:** with the threshold of
+signatures they could already deploy any code, and (with the same threshold) sign a rollback of
+it. With `auto_rollback` they can also pre-authorize ONE conditional undo of THAT release, carried
+out later without anyone signing again, on the nodes that run it, only while it is on top, only in
+`mode: :auto`, and only when the cluster has split around it. A release that degrades the
+cluster on purpose and then disappears is no worse than what they can already do by deploying
+and signing a rollback. What is new is timing: the undo happens when the conditions hold, not
+when a person decides. Operators who do not want that keep the default mode (`:report`) or
+`:converge`: the field is then inert, and the node refuses the undo (`:auto_rollback_disabled`).
+
+**Inside the cluster** the coordinator calls the other nodes over distribution, so the Erlang
+cookie is the trust boundary, as for a roll. A cookie holder can already `:erpc` anything; the
+deadman adds nothing they could not do, and each node still checks its own stack and policy
+before undoing anything.
+
+**Partitions: do nothing, and alert.** An automatic undo needs a strict majority of every node
+the table knows to be reachable (`expected_nodes` counts), every lagging node reachable and
+answering that it gave up, no unreachable node last seen on the release, and the roll lock on
+every node involved. Two halves of a partition each see half or less, or see the other half as
+down: neither acts, and both report. This is the same rule as converging forward: a partition
+must never make two halves undo each other.
 
 ## Signing is informed consent
 
@@ -139,8 +247,8 @@ looking. Hotcode defends it in two places:
 
 * `mix hotcode.sign` prints what the signature authorizes (type, audience, version, issue and
   expiry time, whether it overrides safety checks, applications that may be restarted, breaking
-  version changes accepted, the version of every application whose modules change, every
-  module replaced or removed) and asks first.
+  version changes accepted, releases it requires, an automatic rollback policy, the version of
+  every application whose modules change, every module replaced or removed) and asks first.
 * `Hotcode.Envelope.sign/2` **refuses** to sign unless the statement really describes the
   code in the envelope. Otherwise a malicious first signer could hand the second an envelope
   whose statement is for different code than the one inspected, then swap the evil patch
@@ -167,8 +275,8 @@ Consequences: without a trusted key nothing is ever buffered; a captured request
 replayed and cannot be aimed at another node (its secret differs); no clocks are involved;
 and every failure produces an identical `401`.
 
-Plain HTTP is refused off loopback. The client always verifies TLS certificates (pin a
-private CA with `cacertfile:`).
+Plain HTTP is refused off loopback. The client always verifies TLS certificates (trust a
+private CA with `--cacert ca.pem` or `HOTCODE_CACERT`, or `cacertfile:` in `Hotcode.Client.new/2`).
 
 ## Brakes
 
@@ -185,7 +293,7 @@ private CA with `cacertfile:`).
 
 Every attempt, accepted or refused, goes to three places: `Logger` (at `:notice`), telemetry
 (`[:hotcode, :audit]`) and an append-only JSON-lines `audit.log` in `store_dir`. Unauthenticated
-request noise goes to Logger and telemetry only, so anyone can flood the file. Alert on
+request noise goes to Logger and telemetry only, so nobody can flood the file. Alert on
 `rejected`, `lockout`, `node_locked`, `deploy_crashed`, `persist_failed` and
 `app_restore_degraded`.
 
@@ -205,6 +313,16 @@ Someone who can write to the directory therefore cannot run code or choose what 
 **can** delete patches (the node boots the release's own code) and delete the `seq` or
 `revoked` files (reopening the replay window for a still-valid envelope). Protect the
 directory: owned by the service user, mode `0700`.
+
+**Pulled envelopes are verified like any other.** With `convergence: [mode: :converge]` a node
+that is behind reads the signed envelopes it lacks from a peer's store over Erlang distribution
+and deploys them through its own `Hotcode.Loader.deploy_binary/2`: threshold, audience, expiry,
+replay counter, base, `requires` and module policy are checked by the receiving node against its
+own keys and configuration, so a peer (or someone who wrote to the peer's store) can at most
+offer bytes the node refuses, and each refusal counts toward its failure lockout. Nothing new is
+trusted: the Erlang cookie remains the trust boundary inside the cluster, as it is for rolls
+(whoever holds it can already call the loader directly). An expired envelope is refused, so
+convergence never stretches what the signers authorized past their deadline.
 
 ## Key management
 

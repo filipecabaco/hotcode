@@ -1,0 +1,191 @@
+defmodule Hotcode.Hosted do
+  @moduledoc """
+  Finds the processes whose behaviour is HOSTED by a library, so that a deploy changing the
+  user's module reaches them.
+
+  A `GenStage` consumer runs GenStage's loop: the VM reports its initial call as
+  `{GenStage, :init, 1}` and `:sys.get_status/1` reports `:gen_server`. Your module is only
+  visible inside the process STATE (`%GenStage{mod: YourStage, state: ...}`). A `gen_event`
+  manager reports `{:gen_event, :init_it, 6}` and keeps its handlers in its state.
+
+  Nothing is guessed: only the hosts listed in `config :hotcode, hosts: [...]` are looked at.
+  Entries:
+
+    * `GenStage`: built in, reads `state.mod` and `state.state` (GenStage's own
+      `code_change/3` runs your module's `code_change/3` on `state.state`)
+    * `:gen_event`: built in, one user module per installed handler (`:gen_event` runs the
+      `code_change/3` of the handler whose module changed)
+    * `{Host, mod_key}` / `{Host, mod_key, state_key}`: a `gen_server`-based host keeping
+      the user module (and its state) under those keys of a map state
+    * `{Host, {M, F}}`: `M.F(host_state)` returns the user module, `{user_module,
+      user_state}`, or `nil`
+
+  For a `gen_server`-based host the user's `code_change/3` only runs if the HOST's
+  `code_change/3` calls it (GenStage does). Without a user state (`{Host, mod_key}`, or a
+  function returning only the module), the rollback pre-flight of a `Hotcode.Versioned` user
+  module is skipped; `code_change/3` and struct migration still run.
+  """
+
+  require Logger
+
+  @gen_event_call {:gen_event, :init_it, 6}
+
+  @doc false
+  # Adds the hosted processes whose user module is in `changed` to `chosen` as
+  # `{pid, user_module, :hosted}`. A hosted process already chosen as a carrier (its host is
+  # also listed in `carriers`) is chosen as hosted instead; other chosen processes are kept.
+  def merge(chosen, changed, own?) do
+    hosts = hosts()
+
+    if hosts == %{} or changed == [] do
+      chosen
+    else
+      taken = for {pid, _, kind} <- chosen, kind != :carrier, into: MapSet.new(), do: pid
+      hosted = find(hosts, MapSet.new(changed), taken, own?)
+      hosted_pids = MapSet.new(hosted, &elem(&1, 0))
+
+      Enum.reject(chosen, fn {pid, _, kind} ->
+        kind == :carrier and MapSet.member?(hosted_pids, pid)
+      end) ++ hosted
+    end
+  end
+
+  @doc false
+  # The state of `mod` inside the hosted process `pid`, for the rollback pre-flight.
+  def user_state(pid, mod, timeout \\ 5_000) do
+    with {:ok, reader} <- reader_for(pid, hosts()),
+         {:ok, state} <- get_state(pid, timeout) do
+      case for({^mod, user_state} <- read(reader, state), do: user_state) do
+        [:unknown | _] -> :unknown
+        [user_state | _] -> {:ok, user_state}
+        [] -> :unknown
+      end
+    else
+      _ -> :unknown
+    end
+  end
+
+  @doc false
+  # %{initial_call => reader}
+  def hosts do
+    for entry <- Application.get_env(:hotcode, :hosts, []),
+        {_, _} = pair <- [normalize(entry)],
+        into: %{},
+        do: pair
+  end
+
+  defp normalize(:gen_event), do: {@gen_event_call, :gen_event}
+  defp normalize(GenStage), do: {{GenStage, :init, 1}, {:keys, :mod, :state}}
+
+  defp normalize({host, key}) when is_atom(host) and is_atom(key),
+    do: {{host, :init, 1}, {:keys, key, nil}}
+
+  defp normalize({host, mod_key, state_key})
+       when is_atom(host) and is_atom(mod_key) and is_atom(state_key),
+       do: {{host, :init, 1}, {:keys, mod_key, state_key}}
+
+  defp normalize({host, {m, f}}) when is_atom(host) and is_atom(m) and is_atom(f),
+    do: {{host, :init, 1}, {:fun, m, f}}
+
+  # an invalid entry must not crash a deploy: it is reported and ignored
+  defp normalize(other) do
+    Logger.error(
+      "hotcode: ignoring invalid entry in config :hotcode, :hosts: #{inspect(other)}. Expected " <>
+        "GenStage, :gen_event, {Host, mod_key}, {Host, mod_key, state_key} or {Host, {Mod, fun}}"
+    )
+
+    nil
+  end
+
+  defp find(hosts, changed, taken, own?) do
+    candidates =
+      for pid <- Process.list(),
+          pid != self(),
+          pid not in taken,
+          {:dictionary, dict} <- [Process.info(pid, :dictionary)],
+          not own?.(dict),
+          {:ok, reader} <- [Map.fetch(hosts, dict[:"$initial_call"])],
+          do: {pid, reader, dict[:"$initial_call"]}
+
+    candidates
+    |> Task.async_stream(
+      fn {pid, reader, call} ->
+        case get_state(pid, 5_000) do
+          {:ok, state} -> {:ok, pid, call, read(reader, state)}
+          :gone -> :gone
+          :timeout -> {:timeout, pid, call}
+        end
+      end,
+      max_concurrency: 16,
+      timeout: 6_000,
+      on_timeout: :kill_task,
+      zip_input_on_exit: true
+    )
+    |> Enum.flat_map(fn
+      {:ok, {:ok, pid, _call, users}} ->
+        for {mod, _} <- users, MapSet.member?(changed, mod), uniq: true, do: {pid, mod, :hosted}
+
+      {:ok, {:timeout, pid, call}} ->
+        busy(pid, call)
+
+      {:exit, {{pid, _reader, call}, :timeout}} ->
+        busy(pid, call)
+
+      _ ->
+        []
+    end)
+  end
+
+  # Its user module could not be read: it is suspended and struct-migrated like a carrier
+  # (suspending it waits for it, and fails the deploy if it never answers), but its
+  # code_change cannot be run since which module it hosts is unknown.
+  defp busy(pid, {host, _, _}) do
+    Logger.warning(
+      "hotcode: #{inspect(host)} process #{inspect(pid)} did not answer, its hosted module is unknown: it is only struct-migrated"
+    )
+
+    [{pid, host, :carrier}]
+  end
+
+  defp reader_for(pid, hosts) do
+    case Process.info(pid, :dictionary) do
+      {:dictionary, dict} -> Map.fetch(hosts, dict[:"$initial_call"])
+      nil -> :error
+    end
+  end
+
+  defp get_state(pid, timeout) do
+    {:ok, :sys.get_state(pid, timeout)}
+  catch
+    :exit, {:timeout, _} -> :timeout
+    :exit, _ -> :gone
+  end
+
+  # -> [{user_module, user_state | :unknown}]
+  defp read(:gen_event, handlers) when is_list(handlers),
+    do: for({mod, _id, state} <- handlers, is_atom(mod), do: {mod, state})
+
+  defp read({:keys, mod_key, state_key}, %{} = state) do
+    case Map.get(state, mod_key) do
+      mod when is_atom(mod) and mod != nil ->
+        [{mod, if(state_key, do: Map.get(state, state_key, :unknown), else: :unknown)}]
+
+      _ ->
+        []
+    end
+  end
+
+  defp read({:fun, m, f}, state) do
+    case apply(m, f, [state]) do
+      {mod, user_state} when is_atom(mod) and mod != nil -> [{mod, user_state}]
+      mod when is_atom(mod) and mod != nil -> [{mod, :unknown}]
+      _ -> []
+    end
+  rescue
+    e ->
+      Logger.warning("hotcode: #{inspect(m)}.#{f}/1 raised reading a host state: #{inspect(e)}")
+      []
+  end
+
+  defp read(_reader, _state), do: []
+end

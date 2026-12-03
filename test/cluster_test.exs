@@ -80,7 +80,7 @@ defmodule Hotcode.ClusterTest do
 
     forged = signed(:v2, %{@session => md5(:v1, Demo.Session)}, signers: [:mallory])
 
-    assert {:error, %{node: ^n1, stage: :deploy, reason: {:insufficient_signatures, _}}} =
+    assert {:error, %{node: ^n1, stage: :plan, reason: {:insufficient_signatures, _}}} =
              Rollout.roll(forged, [n1])
 
     assert ask(s1, "get") == "count=1"

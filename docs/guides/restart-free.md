@@ -7,7 +7,10 @@ owned.
 
 This guide covers the machinery that makes those changes without dropping connections:
 the **holder**, **swap**, **supervision reconciliation**, and **in-place application
-restart**. Runnable demo: `elixir examples/socket_handoff.exs`.
+restart**. The test suite exercises each of them (`test/handoff_test.exs`, `test/app_swap_test.exs`),
+and `examples/pulse` shows them under load, watched from outside: v8 adds a supervisor child,
+v9 uses it and replaces the process that owns four TCP connections through the holder, v10
+restarts a second OTP application in place.
 
 ## The holder
 
@@ -54,6 +57,30 @@ The supervisor sees an ordinary terminate and restart, so restart intensity is n
 It works for *static* children only; `DynamicSupervisor` and `:temporary` children cannot be
 recreated from outside. On `{:error, {:unsafe_state, reasons}}` **nothing was touched**.
 
+### `terminate/2` of a swapped process: check `swapping?/0`
+
+The old process is stopped with the supervisor's own `:shutdown`, so a worker that traps exits
+runs its `terminate/2`, after its sockets were handed to the holder. Any process can close a
+port, owner or not, so a `terminate/2` that closes its socket closes the connection the
+replacement is about to get. `Hotcode.Swap.swapping?/0` is `true` inside a process that is
+being swapped (and `false` on any other shutdown): skip what was handed over, keep the rest.
+
+```elixir
+def terminate(_reason, state) do
+  # the socket moved to the new process: closing it would drop the client
+  unless Hotcode.Swap.swapping?(), do: :gen_tcp.close(state.socket)
+  flush_metrics(state)
+end
+```
+
+The signal is not carried in the exit reason on purpose: a reason such as
+`{:shutdown, :hotcode_swap}` would reach the supervisor as an unexpected exit, and it would
+restart a `:permanent` child itself and count that against restart intensity.
+
+A `terminate/2` that ignores the signal is detected after the fact: `Swap.child/3` returns
+`{:error, {:closed_in_terminate, ports}}` and logs an error naming `swapping?/0`. The child is
+running again, with the fresh state of its `init/1`, but that client connection is lost.
+
 ## Supervision reconciliation
 
 A supervisor's `init/1` can change in a deploy. `:sys.change_code` refreshes its child specs
@@ -73,13 +100,27 @@ config :hotcode,
 
 Removals need the supervisor's init arguments, read from its state; if that layout is not what
 is expected, removals are skipped and reported instead of guessed. Rollback reconciles the
-tree back.
+tree back: the supervisor re-reads its child specs once the old code is loaded again, so a
+child the deploy added is removed and a changed spec is changed back (with `retain_state`,
+through the holder again).
 
 ### When others call the process you swap
 
-A swap replaces a process: for a few milliseconds the old one is gone and the new one has not
-started. If a *registered* process is swapped, anything calling it by name in that window
-gets an exit. A plain `GenServer.call/2` in a connection process would then crash that
+A swap replaces a process. Messages already waiting in the old mailbox are re-sent to the new
+one, but nothing sent by name afterwards is buffered. If a *registered* process is swapped:
+
+* from the moment the old mailbox is read until the new process registers the name (which
+  `GenServer.start_link/3` does before `init/1`; typically well under a millisecond, plus the
+  old `terminate/2`), a `GenServer.cast/2` by name is dropped silently, `send/2` to the name
+  raises `ArgumentError`, and a call exits (`:shutdown` if it reached the old process after its
+  mailbox was read, `:noproc` once the name is free);
+* between that registration and the swap suspending the new process, a call can be answered
+  with the fresh state of the new `init/1`, before the old state is installed.
+
+A buffer cannot close this soundly: the child's own start function registers the name, so a
+proxy holding it would make that start fail with `{:already_started, proxy}`, and a forwarding
+proxy breaks `GenServer.call` (the caller monitors the proxy) and per-sender message order.
+A plain `GenServer.call/2` caught in that window in a connection process would crash that
 process and drop its socket. Callers of a process that may be swapped (or whose child spec you
 may change) should tolerate the gap, typically with a short bounded retry in the client API:
 
@@ -93,16 +134,16 @@ catch
 end
 ```
 
-This was found by an outside observer in `examples/ten_versions`: without the retry, the
-deploy that swapped the Ticker dropped the connection.
+This was found by an outside observer in an earlier example (`ten_versions`, now in the git
+history): without the retry, the deploy that swapped the Ticker dropped the connection.
 
 ### Add the child first, then use it
 
 Children are added or restarted *after* the suspended processes resume. Code in the same
 deploy that calls a new child can therefore run before that child exists. Treat it like a
 database migration: **expand, then contract.** Ship the child in one deploy, and the code that
-uses it in the next. `examples/ten_versions` does exactly this (v7 adds the `Ticker`, v8 starts
-using it).
+uses it in the next. (`examples/pulse` does exactly this: v8 adds `Pulse.Census` to the tree,
+v9 is the first release whose ticker calls it.)
 
 Why `retain_state` is opt-in: a changed child spec usually means a changed argument, and
 restoring old state over what the new `init/1` built can overwrite exactly the thing you
@@ -175,16 +216,16 @@ A NIF is the classic thing that cannot be hot-loaded, and **Rustler NIFs cannot 
 place at all**: loading a library over a module that already has one returns
 `{:error, {:upgrade, 'Upgrade not supported by this NIF library.'}}`. So do not upgrade it.
 Ship the new version as a **new module** next to the old one and change only the facade that
-callers use (`examples/live_edge`, with a Rust crate per version):
+callers use (`examples/pulse`, v3, with a Rust crate per version):
 
 ```elixir
-defmodule Native do                      # the facade: the only module callers know
-  @nif Native.Nif.V1                     # v2 of the release changes this line to V2
-  def hash(bin), do: @nif.checksum(bin)
+defmodule Pulse.Native do                # the facade: the only module callers know
+  @nif Pulse.Native.V1                   # v3 of the release changes this line to V2
+  def checksum(binary) when is_binary(binary), do: @nif.checksum(binary)
 end
 ```
 
-* A patch adds `Native.Nif.V2` (its crate in `native/crates/v2`, its library embedded in the
+* A patch adds `Pulse.Native.V2` (its crate in `native/crates/v2`, its library embedded in the
   beam, see below) and changes `Native`. Hotcode loads the new NIF module **first** and the
   facade in the atomic batch, so the facade never calls a module that is not there yet. A new
   `@on_load` / NIF module is only a **warning**: nothing is replaced, so nothing can be killed.
@@ -204,7 +245,8 @@ end
 ### Replacing a NIF in place: in its own application
 
 When you cannot go side by side (a C library with an `upgrade` callback, say) the pattern is
-an application restart (an earlier version of `examples/live_edge` demonstrated it with a C NIF):
+an application restart (an earlier example, `live_edge`, now in the git history, demonstrated it
+with a C NIF):
 
 1. **Put the NIF in its own OTP application**, separate from the one that holds your sockets,
    and start it from the main application (`Application.ensure_all_started/1`). List it in your
@@ -254,9 +296,28 @@ targets, whatever `carriers` says.
 * A held socket that could not be restored is never silent: it is listed under `dropped` in
   the report and written to the audit log as `app_restore_degraded`.
 
+### Between start and restore
+
+The new `start/2` starts the workers with the state their own `init/1` builds, and each gets
+its old state (and its sockets) back right after `start/2` returns: a short moment, but not
+none. Sockets are attached only at the restore, so no socket traffic
+reaches a fresh worker. A **call** from another process can: it is answered from the fresh
+state, and the restore then overwrites whatever that call changed. Hotcode cannot close that
+window from outside (a registered process is reachable from the moment it registers, before
+its `init/1` has even run).
+
+If a worker must not serve from its fresh state, let it wait for the old one. The stats
+counter in `examples/pulse` (`stats/lib/pulse_stats/counter.ex`) does this: its application
+knows a restart from a first start (its `start/2` has run before in this VM), a counter started
+by a restart answers `:not_ready` until the restore replaces its state (with a time limit), and
+its callers retry. The checker verifies the result: the counter counts every answer exactly
+once across two in-place restarts.
+
 ### Recommendation
 
 **Leave `allow_app_restart` empty until you have exercised an in-place restart against your
 real application tree**, including its supervision shape, listeners and any dynamic children.
-It is the one mechanism in Hotcode that interrupts running code, and it has been tested with
-purpose-built applications, not with Bandit or Phoenix.
+It is the one mechanism in Hotcode that interrupts running code. It has been tested with
+purpose-built applications, and `examples/pulse` restarts one (`pulse_stats`, a counter) in place
+inside a running Phoenix node while 16 channels and 4 TCP connections of the other application
+stay up; Phoenix or Bandit themselves have never been restarted this way.

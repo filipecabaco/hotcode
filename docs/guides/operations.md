@@ -20,10 +20,15 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `retain_state` | `[]` | supervisor child ids whose state survives a spec change |
 | `supervision` | `:auto` | `:report` reports child changes instead of applying them |
 | `carriers` | `[]` | modules **outside** `allowed_prefixes` whose processes hold *your* structs and should be struct-migrated too (processes running your own code are found automatically) |
+| `hosts` | `[]` | libraries that host your behaviour, so a deploy changing your module reaches their processes: `GenStage` and `:gen_event` (built in), `{Host, mod_key}`, `{Host, mod_key, state_key}` or `{Host, {M, F}}`. See [State migration](state-migration.md#behaviours-hosted-by-a-library) |
 | `hooks` | `[]` | modules implementing `Hotcode.Hook` |
 | `health_check` | none | `{module, function, args}` returning `:ok`/`true` or `{:error, _}`, run on each upgraded node |
 | `settle` | `0` | ms to wait before the health check |
 | `node_timeout` | `600_000` | ms to wait for one node during a rollout |
+| `releases` | `[]` | releases this node's image already contains (built in, not hot-patched). They count as live for `--requires` and `Hotcode.Cluster.applied?/2`, next to the live hot patches. See [Clusters](clusters.md) |
+| `expected_nodes` | `[]` | nodes the `applied?` gate must hear from; one that does not answer closes it |
+| `cluster_cache_ms` | `1_000` | how long `Hotcode.Cluster.applied?/2` keeps an answer |
+| `convergence` | `[mode: :report, after_ms: 60_000, interval_ms: 10_000, attempts: 3, backoff_ms: 5_000]` | the cluster-wide version table and its report: `mode: :off` disables it, `:report` reports and changes nothing, `:converge` also lets a reachable node that is behind pull the signed envelopes it lacks from a peer's `store_dir` and verify and deploy them itself ([Converging forward](clusters.md#converging-forward)); `after_ms` is how long a cluster may stay on two releases after a roll before it is reported (and before a lagging node pulls), `interval_ms` how often every node probes the others, `attempts` the pulls a node makes before it gives up and alerts, `backoff_ms` the wait between them (doubling). `:auto` does all of `:converge` and also runs the deadman: a release whose SIGNED statement carries `auto_rollback` (`--auto-rollback-after`) is undone on every node that has it when a reachable node has not caught up by the signed deadline, decided by one coordinator under the roll lock with a majority of the cluster visible ([Deadman rollback](clusters.md#deadman-rollback)); every node that should take part must run `:auto`, a node in another mode refuses the undo |
 | `locked` | `false` | start with the kill switch engaged |
 | `allow_core_overrides` | `[]` | core modules a signed patch may touch (almost never) |
 | `insecure_http` | `false` | allow plain HTTP off loopback. Do not |
@@ -34,12 +39,20 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | task | purpose |
 |---|---|
 | `mix hotcode.gen_key NAME` | create an Ed25519 key pair (private key `0600`, never overwritten) |
-| `mix hotcode.build TARGET --out FILE` | diff your build against the live node and write an unsigned envelope. Options: `--restart-app APP` (repeatable), `--accept-major APP` (repeatable), `--force`, `--ttl-minutes N`, `--version V` |
+| `mix hotcode.build TARGET --out FILE` | diff your build against the live node and write an unsigned envelope. Options: `--restart-app APP` (repeatable), `--accept-major APP` (repeatable), `--requires VERSION` (repeatable), `--force`, `--ttl-minutes N`, `--version V`, `--cacert PEM`, `--json` |
 | `mix hotcode.sign FILE --key K` | show what it authorizes, ask, add a signature. `--yes` skips the question |
 | `mix hotcode.push FILE TARGET` | upload. `--dry-run` plans only; `--local` limits to the node that answers |
 | `mix hotcode.deploy TARGET --key K` | build, sign and push in one step, for single-signer setups |
 | `mix hotcode.rollback TARGET --key K` | signed rollback. For a two-person rollback use `--out FILE`, `mix hotcode.sign`, then `--file FILE` |
 | `mix hotcode.status TARGET --key K` | version, history and whether the node is accepting deploys |
+| `mix hotcode.describe FILE` | what an envelope authorizes (audience, versions, modules, patch sha256, signatures), without signing or sending |
+| `mix hotcode.check` | the Hotcode Credo rules on your code, no configuration needed ([Credo rules](static-analysis.md)) |
+| `mix hotcode.credo.install` | add the rules to your `.credo.exs` |
+| `mix hotcode.install` | with Igniter (`mix igniter.install hotcode`): the node's configuration, Credo, the rules |
+
+Every task that talks to a node takes `--json`, `--cacert PEM`, `--key FILE` or `env:NAME`, and
+exits with a code that says what happened: see [Deploying from CI](ci.md). A stand-alone `hotcode`
+command does `describe`, `sign`, `push`, `rollback`, `status` and `gen-key` without your project.
 
 `TARGET` is `https://host:4747` (needs `--key` to sign the request) or a node name with
 `--cookie`.
@@ -76,9 +89,14 @@ and emitted as telemetry only.
 | `[:hotcode, :audit]` | none | everything in the audit entry |
 
 ```elixir
-:telemetry.attach("hotcode-alerts", [:hotcode, :audit], fn _, _, %{event: e} = meta, _ ->
-  if e in [:rejected, :lockout, :node_locked], do: MyApp.Alerts.page(meta)
-end, nil)
+# an exported function, not a closure: telemetry detaches a handler whose module a deploy replaced
+:telemetry.attach("hotcode-alerts", [:hotcode, :audit], &MyApp.Alerts.handle/4, nil)
+
+defmodule MyApp.Alerts do
+  def handle(_event, _measurements, %{event: e} = meta, _config) do
+    if e in [:rejected, :lockout, :node_locked], do: page(meta)
+  end
+end
 ```
 
 ## Hooks
@@ -107,6 +125,13 @@ config :hotcode, hooks: [MyApp.HotHooks]
 too (the safe reading). `after_deploy/1`, `after_rollback/1` and `after_app_restart/1` are
 notifications: if one raises, it is ignored and the deploy stands.
 
+`examples/pulse` configures one (`lib/pulse/hooks.ex`): its `before_deploy/1` vetoes every
+deploy while a maintenance flag file exists (`{:error, :maintenance_window}`, v8 is refused that
+way and deployed once the flag is gone), and its `after_deploy/1` and `after_rollback/1` log
+what the deploy did to the supervision tree and which application was restarted, and announce
+the move to the connected clients. Hooks also run when stored patches are re-applied at boot,
+before your application has started: check that what a hook uses is running.
+
 ## Clusters
 
 `mix hotcode.deploy` against any node rolls across that node and its peers that run Hotcode,
@@ -121,8 +146,16 @@ node 1: deploy ─▶ settle ─▶ health check ✓ ─▶ node 2: deploy ─�
 * `settle` gives new code time to take traffic before the check runs.
 * A node whose call exceeds `node_timeout` is reported under `needs_attention` and is *not*
   rolled back blindly: it may still finish and commit. Check it by hand.
+* Every node is asked for a dry run before any node is touched, so a patch one node would
+  refuse never runs on the others, even briefly.
+* One roll at a time: a roll started while another runs returns `reason: :roll_in_progress`
+  at `stage: :plan` and touches nothing. Run it again once the first has returned.
+* A failed roll undoes only the patch it applied. A node where another patch is on top by then
+  is left alone and listed under `needs_attention`.
 * During a rollout the cluster briefly runs two versions. Messages between nodes must be
-  compatible across both.
+  compatible across both, and a format change takes three releases (readers, then writers
+  gated by `Hotcode.Cluster.applied?/1` and `--requires`, then cleanup). See
+  [Clusters and mixed versions](clusters.md).
 * `--local` deploys only to the node that answers, which is a reasonable canary.
 
 ## Dependency bumps
@@ -165,8 +198,9 @@ next patch and reports it in the manifest), files in `priv/`, and anything an `@
 does (see [NIFs](restart-free.md#nifs-ship-a-new-module-beside-the-old-one)). A rolling restart
 brings the node onto the new `mix.lock` for real.
 
-`examples/live_edge` bumps `phoenix_live_view` and `jason` under open LiveView sessions, then
-rolls the bump back.
+`examples/pulse` (v6) bumps `phoenix` and `jason` under 16 open Phoenix channels, replacing
+`Phoenix.Channel.Server` under them, then rolls the bump back. Its `mix.lock` is part of every
+version: resolve dependencies once, not separately on each machine that builds.
 
 ## Releases
 

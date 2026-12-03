@@ -17,6 +17,7 @@ defmodule Hotcode.Bundle do
     :version,
     :otp,
     :elixir,
+    :mix_env,
     modules: %{},
     removed: [],
     removed_names: [],
@@ -29,6 +30,7 @@ defmodule Hotcode.Bundle do
           version: String.t(),
           otp: String.t() | nil,
           elixir: String.t() | nil,
+          mix_env: String.t() | nil,
           modules: %{module() => %{md5: String.t(), hash: String.t(), binary: binary()}},
           removed: [module()],
           trust: nil | :verified
@@ -47,6 +49,7 @@ defmodule Hotcode.Bundle do
       "version" => version,
       "otp" => System.otp_release(),
       "elixir" => System.version(),
+      "mix_env" => mix_env(),
       "removed" => opts |> Keyword.get(:removed, []) |> Enum.map(&Atom.to_string/1),
       "apps" =>
         opts
@@ -61,7 +64,7 @@ defmodule Hotcode.Bundle do
     }
 
     files =
-      [{~c"manifest.json", JSON.encode!(manifest)}] ++
+      [{~c"manifest.json", Hotcode.JSON.encode!(manifest)}] ++
         for {m, bin} <- entries, do: {~c"ebin/#{m}.beam", bin}
 
     tmp = Path.join(System.tmp_dir!(), "hotcode_#{System.unique_integer([:positive])}.tgz")
@@ -87,6 +90,13 @@ defmodule Hotcode.Bundle do
     build(entries, version, opts)
   end
 
+  # the environment the code was compiled in (nil outside a Mix project)
+  defp mix_env do
+    if Code.ensure_loaded?(Mix) and function_exported?(Mix, :env, 0),
+      do: Atom.to_string(Mix.env()),
+      else: nil
+  end
+
   @doc "Unpacks and checks a bundle entirely in memory (nothing touches the disk)."
   @spec unpack(binary()) :: {:ok, t()} | {:error, term()}
   def unpack(binary) when byte_size(binary) > @max_bytes, do: {:error, :too_large}
@@ -101,6 +111,7 @@ defmodule Hotcode.Bundle do
          version: manifest["version"],
          otp: manifest["otp"],
          elixir: manifest["elixir"],
+         mix_env: manifest["mix_env"],
          modules: modules,
          removed: existing_atoms(manifest["removed"] || []),
          apps: apps_of(manifest, modules),
@@ -144,7 +155,7 @@ defmodule Hotcode.Bundle do
   defp extract(binary), do: Hotcode.Archive.extract(binary)
 
   defp manifest(%{"manifest.json" => json}) do
-    case JSON.decode(json) do
+    case Hotcode.JSON.decode(json) do
       {:ok, %{"version" => _, "modules" => %{}} = m} -> {:ok, m}
       _ -> {:error, :bad_manifest}
     end

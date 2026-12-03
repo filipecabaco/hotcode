@@ -15,6 +15,16 @@ defmodule Hotcode.Patch do
 
   `dirs` is `[{app_name | :consolidated, ebin_dir}]`; consolidated beams win over
   the regular beam of the same protocol.
+
+  ## Protocol implementations that cannot ship
+
+  `defimpl String.Chars, for: MyApp.Money` compiles to `String.Chars.MyApp.Money`, outside
+  `allowed_prefixes`, and only takes effect once the consolidated `String.Chars` (a
+  standard-library module) is replaced too. Neither can ship, so such an implementation
+  is left out, and the summary carries a `:warn` finding (`:protocol_impl_not_shipped`)
+  per implementation, also written to standard error, because the deployed code will
+  raise `Protocol.UndefinedError` until a release brings it. See the security guide for
+  why the policy does not make an exception.
   """
 
   @spec build(map(), [{atom(), Path.t()}], keyword()) ::
@@ -49,6 +59,8 @@ defmodule Hotcode.Patch do
     removed_mods = Map.new(removed, &{&1, %{module: String.to_atom(&1)}})
     {removed, skipped_removed} = split_allowed(removed, removed_mods, prefixes)
     skipped = Enum.sort(skipped_changed ++ skipped_removed)
+    findings = not_shipped_impls(skipped_changed, local)
+    warn(findings)
 
     if changed == [] and removed == [] do
       if skipped == [], do: :no_changes, else: {:no_changes, skipped}
@@ -87,6 +99,7 @@ defmodule Hotcode.Patch do
            new: Enum.sort(new),
            removed: Enum.sort(removed),
            skipped: skipped,
+           findings: findings,
            bumps: bumps(versions, remote["apps"]),
            base: base,
            bytes: byte_size(binary)
@@ -139,6 +152,34 @@ defmodule Hotcode.Patch do
     Enum.split_with(names, fn name ->
       Hotcode.Trust.module_allowed?(by_name[name].module, prefixes)
     end)
+  end
+
+  # A left-out module that is a protocol implementation (the beam says so: Elixir persists
+  # `__impl__: [protocol: P, for: T]`) gets a finding: unlike a dependency that merely differs
+  # byte for byte, the code being deployed may well depend on it.
+  defp not_shipped_impls(skipped, local) do
+    for name <- Enum.sort(skipped),
+        {:ok, {_, [attributes: attrs]}} <- [:beam_lib.chunks(local[name].binary, [:attributes])],
+        [protocol: protocol, for: type] <- [attrs[:__impl__]] do
+      %{
+        severity: :warn,
+        code: :protocol_impl_not_shipped,
+        module: name,
+        protocol: inspect(protocol),
+        for: inspect(type),
+        message:
+          "#{inspect(local[name].module)} (defimpl #{inspect(protocol)}, for: #{inspect(type)}) is NOT shipped: " <>
+            "its module name is outside the node's allowed_prefixes, and it would only take effect once the " <>
+            "consolidated #{inspect(protocol)} is replaced, which no patch may do. After this deploy " <>
+            "#{inspect(protocol)} still has no implementation for #{inspect(type)} (Protocol.UndefinedError). " <>
+            "Deploy it with a release."
+      }
+    end
+  end
+
+  defp warn(findings) do
+    for %{message: message} <- findings, do: IO.puts(:stderr, "warning: " <> message)
+    :ok
   end
 
   defp read(dirs) do

@@ -3,13 +3,30 @@ defmodule DepApp.Application do
   use Application
 
   def start(_type, _args) do
-    Supervisor.start_link(
-      [
-        {DynamicSupervisor, name: DepApp.Sessions, strategy: :one_for_one},
-        DepApp.Listener
-      ],
-      strategy: :one_for_one
-    )
+    result =
+      Supervisor.start_link(
+        [
+          {DynamicSupervisor, name: DepApp.Sessions, strategy: :one_for_one},
+          DepApp.Listener
+        ],
+        strategy: :one_for_one
+      )
+
+    # a clustered run: join the node named in CLUSTER_PEER (distribution comes from the VM flags)
+    with peer when is_binary(peer) <- System.get_env("CLUSTER_PEER") do
+      spawn(fn -> join(String.to_atom(peer), 100) end)
+    end
+
+    result
+  end
+
+  defp join(_peer, 0), do: :gave_up
+
+  defp join(peer, tries) do
+    unless Node.connect(peer) == true do
+      Process.sleep(100)
+      join(peer, tries - 1)
+    end
   end
 end
 
@@ -80,4 +97,19 @@ defmodule DepApp.Session do
   end
 
   def handle_info({:tcp_closed, _}, s), do: {:stop, :normal, s}
+end
+
+defmodule DepApp.Health do
+  @moduledoc false
+  # `config :hotcode, health_check:` when HEALTH_FAIL=1 (config/runtime.exs): never healthy
+  def check, do: {:error, :nope}
+end
+
+defmodule DepApp.SlowDeploy do
+  @moduledoc false
+  # a hook that takes its time after a real deploy (never on a plan or a preflight)
+  @behaviour Hotcode.Hook
+
+  @impl true
+  def after_deploy(_report), do: Process.sleep(Application.fetch_env!(:hotcode, :slow_deploy_ms))
 end

@@ -1,68 +1,131 @@
 defmodule Mix.Tasks.Hotcode.Rollback do
   @shortdoc "Reverts the last hot deploy (needs the same signers as a deploy)"
   @moduledoc """
-      mix hotcode.rollback TARGET --key alice.key [--key bob.key] [--local] [--cookie C]
+      mix hotcode.rollback TARGET --key alice.key [--key bob.key] [--local] [--cookie C] [--json]
 
   A rollback is a signed statement naming the version it undoes, with the same
   signature threshold, audience, expiry and replay rules as a deploy. One stolen key
   cannot undo a deploy that needed two people. For a two-person rule build the
   statement with `--out FILE`, pass the file around for `hotcode.sign`, and send it
   with `--file FILE`.
+
+  Exit codes: 0 ok, 2 usage, 3 node unreachable, 4 refused, 5 failed. See the CI guide.
   """
   use Mix.Task
 
   @impl true
   def run(argv) do
     {opts, [target]} =
-      OptionParser.parse!(argv,
-        strict: [
+      Hotcode.CLI.parse(
+        argv,
+        [
           local: :boolean,
           key: [:string, :keep],
           cookie: :string,
+          cacert: :string,
           out: :string,
           file: :string
-        ]
+        ],
+        1
       )
 
     client = Hotcode.CLI.client(target, opts)
 
     envelope =
-      cond do
-        opts[:file] -> File.read!(opts[:file])
-        true -> build(client, opts)
-      end
+      if opts[:file],
+        do: read_file(opts[:file]),
+        else: build(client, opts)
 
     if opts[:out] do
-      File.write!(opts[:out], envelope)
-      Mix.shell().info("wrote #{opts[:out]}; sign it with mix hotcode.sign, then --file")
+      write_file(opts[:out], envelope)
+      Hotcode.CLI.say("wrote #{opts[:out]}; sign it with hotcode.sign, then --file")
+      Hotcode.CLI.ok(%{status: :built, out: opts[:out]})
     else
       case Hotcode.Client.rollback(
              client,
              envelope,
              if(opts[:local], do: [scope: :local], else: [])
            ) do
-        {:ok, result} -> Mix.shell().info(Hotcode.CLI.show(result))
-        {:error, reason} -> Mix.raise("rollback failed: #{Hotcode.CLI.show(reason)}")
+        {:ok, result} ->
+          Hotcode.CLI.say(Hotcode.CLI.show(result))
+
+          # the cluster answers with one result per node: a refusal is in there, not in the status
+          if refused = refused_nodes(result) do
+            Hotcode.CLI.fail(
+              :refused,
+              "rollback refused by: #{Hotcode.CLI.show_failure(refused)}",
+              result
+            )
+          end
+
+          Hotcode.CLI.ok(%{status: :rolled_back, result: result})
+
+        {:error, reason} ->
+          Hotcode.CLI.fail_reason("rollback failed", reason)
       end
+    end
+  end
+
+  @doc false
+  def refused_nodes(result) do
+    nodes = if is_map(result), do: Map.get(result, "nodes", result), else: %{}
+
+    case for {node, res} <- nodes, failed?(res), do: node do
+      [] -> nil
+      bad -> bad
+    end
+  end
+
+  # distribution: {:error, _}; HTTP (JSON): %{"error" => _} or an "ok" => false object
+  defp failed?({:error, _}), do: true
+  defp failed?(%{"error" => _}), do: true
+  defp failed?(%{"ok" => false}), do: true
+  defp failed?(_), do: false
+
+  defp read_file(path) do
+    case File.read(path) do
+      {:ok, bin} -> bin
+      {:error, r} -> Hotcode.CLI.fail(:usage, "cannot read #{path}: #{:file.format_error(r)}")
+    end
+  end
+
+  defp write_file(path, bin) do
+    case File.write(path, bin) do
+      :ok -> :ok
+      {:error, r} -> Hotcode.CLI.fail(:usage, "cannot write #{path}: #{:file.format_error(r)}")
     end
   end
 
   defp build(client, opts) do
     keys = Hotcode.CLI.keys(opts)
-    {:ok, manifest} = Hotcode.Client.manifest(client)
-    {:ok, status} = Hotcode.Client.status(client)
+    if keys == [], do: Hotcode.CLI.fail(:usage, "--key is required: a rollback is signed")
 
-    version =
-      status
-      |> Map.get("nodes", status)
-      |> Map.get(manifest["node"])
-      |> then(&(&1["version"] || Map.get(&1, :version)))
+    with {:ok, manifest} <- Hotcode.Client.manifest(client),
+         {:ok, status} <- Hotcode.Client.status(client) do
+      # HTTP answers with string keys, distribution with the node name as an atom
+      entry =
+        status
+        |> Map.get("nodes", status)
+        |> Enum.find_value(fn {n, v} -> if to_string(n) == to_string(manifest["node"]), do: v end)
 
-    unless version, do: Mix.raise("the node reports no hot-deployed version to roll back")
+      version =
+        case entry do
+          %{} = e -> e["version"] || Map.get(e, :version)
+          _ -> nil
+        end
 
-    envelope =
-      Hotcode.Envelope.build_rollback(audience: manifest["audience"], target_version: version)
+      unless version,
+        do: Hotcode.CLI.fail(:refused, "the node reports no hot-deployed version to roll back")
 
-    Enum.reduce(keys, envelope, &Hotcode.Envelope.sign(&2, &1))
+      envelope =
+        Hotcode.Envelope.build_rollback(
+          audience: manifest["audience"],
+          target_version: version
+        )
+
+      Enum.reduce(keys, envelope, &Hotcode.Envelope.sign(&2, &1))
+    else
+      {:error, reason} -> Hotcode.CLI.fail_reason("rollback failed", reason)
+    end
   end
 end

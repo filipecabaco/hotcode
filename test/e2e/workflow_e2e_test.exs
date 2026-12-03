@@ -57,10 +57,13 @@ defmodule Hotcode.E2E.WorkflowTest do
     node_dir = Path.join([work, "node", "app"])
     node = start_node(node_dir, node_env, [tcp, http])
     # a restartable handle: the persistence test stops this node and starts it again
-    {:ok, handle} = Agent.start_link(fn -> node end)
+    {:ok, handle} = Agent.start(fn -> node end)
 
     on_exit(fn ->
-      if Process.alive?(handle), do: stop_node(Agent.get(handle, & &1))
+      if Process.alive?(handle) do
+        stop_node(Agent.get(handle, & &1))
+        Agent.stop(handle)
+      end
     end)
 
     {:ok,
@@ -135,8 +138,9 @@ defmodule Hotcode.E2E.WorkflowTest do
     {out, status} =
       cmd("mix", ["hotcode.status", ctx.http, "--key", ctx.stranger.private], ctx.dev)
 
-    assert status != 0
-    assert out =~ "401" or out =~ "unauthorized" or out =~ "refused"
+    # 4: the node refused (401); an unreachable node would be 3, and must not pass for this
+    assert status == 4
+    assert out =~ "401" or out =~ "unauthorized"
 
     {out, 0} = cmd("mix", ["hotcode.status", ctx.http, "--key", ctx.key.private], ctx.dev)
     assert out =~ "accepting"
@@ -149,8 +153,9 @@ defmodule Hotcode.E2E.WorkflowTest do
     {out, status} =
       cmd("mix", ["hotcode.deploy", ctx.http, "--key", ctx.stranger.private], ctx.dev)
 
-    assert status != 0
-    assert out =~ "401" or out =~ "unauthorized" or out =~ "refused"
+    # 4: the node refused (401); an unreachable node would be 3, and must not pass for this
+    assert status == 4
+    assert out =~ "401" or out =~ "unauthorized"
     assert ask(sock) =~ "greet=v1"
   end
 

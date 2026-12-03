@@ -1,1 +1,0 @@
-the supervisor gains a child, a `Ticker`: the tree is reconciled in place (nothing uses it yet)

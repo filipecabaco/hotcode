@@ -2,6 +2,7 @@ defmodule Mix.Tasks.Hotcode.Build do
   @shortdoc "Builds an unsigned patch envelope against a live node"
   @moduledoc """
       mix hotcode.build TARGET --out patch.hcp [--key FILE] [--force] [--ttl-minutes 15]
+        [--requires VERSION] [--auto-rollback-after 120s [--auto-rollback-attempts N]] [--json]
 
   Compiles, asks the node what it runs, and writes the smallest patch as an
   envelope bound to that node's audience, its current code (`base`) and a
@@ -17,6 +18,25 @@ defmodule Mix.Tasks.Hotcode.Build do
   downgrade or a non-semver version of that application (usually a dependency). Without it
   the node refuses such a patch.
 
+  `--requires VERSION` (repeatable) makes the patch refuse to apply on a node, and a cluster roll
+  refuse to start, unless that earlier release is live on EVERY node (a `--local` push or a direct
+  deploy checks that one node only). Build the earlier release with `--version NAME` so the name is
+  yours: the default version is a git short SHA, which two builds of one commit share. Use it for the release
+  that starts writing a new message format: the one before it taught every node to read it.
+
+  `--auto-rollback-after DURATION` (`120s`, `5m`; from 10 s to 24 h) puts a deadman policy inside the
+  signed statement: on a cluster running `convergence: [mode: :auto]`, if a reachable node has not
+  caught up with this release that long after it was applied (and its pulls have failed), the
+  release is undone on every node that has it. `--auto-rollback-attempts N` lets the undo start
+  once the lagging nodes have made N failed catch-up attempts. Co-signers see it as an
+  `AUTO-ROLLBACK:` line. Without the flag the statement has no such field and nothing is ever
+  undone automatically. See "Deadman rollback" in the clusters guide.
+
+  `--json` prints the result as one JSON line, the last line of stdout (human text goes to
+  stderr; Mix itself may print `==> dep` lines before the task runs). Exit codes: 0 ok
+  (also when there is nothing to deploy), 2 usage, 3 node unreachable, 4 refused (a major
+  bump, a module the node does not allow...). See the CI guide.
+
   `--force` records, inside the signed statement, that the signers accept
   overriding analyzer blocks. A caller cannot add it later.
   """
@@ -26,32 +46,55 @@ defmodule Mix.Tasks.Hotcode.Build do
     out: :string,
     key: [:string, :keep],
     cookie: :string,
+    cacert: :string,
     force: :boolean,
     ttl_minutes: :integer,
     version: :string,
     restart_app: [:string, :keep],
-    accept_major: [:string, :keep]
+    accept_major: [:string, :keep],
+    requires: [:string, :keep],
+    auto_rollback_after: :string,
+    auto_rollback_attempts: :integer
   ]
 
   @impl true
   def run(argv) do
-    {opts, [target]} = OptionParser.parse!(argv, strict: @switches)
-    Mix.Task.run("compile")
-    out = opts[:out] || Mix.raise("--out is required")
+    {opts, [target]} = Hotcode.CLI.parse(argv, @switches, 1)
+    out = opts[:out] || Hotcode.CLI.fail(:usage, "--out is required")
+    # a bad policy is a usage error before anything is compiled or contacted
+    Hotcode.CLI.auto_rollback_opt(opts)
+    compile(opts)
 
     case build(target, opts) do
       {:ok, envelope, summary} ->
         File.write!(out, envelope)
         Hotcode.CLI.print_summary(summary)
-        Mix.shell().info("wrote #{out}; now: mix hotcode.sign #{out} --key YOUR.key")
+        Hotcode.CLI.say("wrote #{out}; now: mix hotcode.sign #{out} --key YOUR.key")
+        Hotcode.CLI.ok(%{status: :built, out: out, patch: Map.drop(summary, [:base])})
 
       :no_changes ->
-        Mix.shell().info("nothing to deploy: the node already runs this build")
+        Hotcode.CLI.say("nothing to deploy: the node already runs this build")
+        Hotcode.CLI.ok(%{status: :no_changes})
 
       {:no_changes, skipped} ->
-        Mix.shell().info(
+        Hotcode.CLI.say(
           "nothing to deploy; #{length(skipped)} module(s) differ but are not allowed by the node"
         )
+
+        Hotcode.CLI.ok(%{status: :no_changes, not_allowed: skipped})
+    end
+  end
+
+  @doc false
+  # `mix compile` talks on stdout; with `--json` stdout belongs to the result
+  def compile(opts) do
+    shell = Mix.shell()
+    if opts[:json], do: Mix.shell(Mix.Shell.Quiet)
+
+    try do
+      Mix.Task.run("compile")
+    after
+      Mix.shell(shell)
     end
   end
 
@@ -61,7 +104,8 @@ defmodule Mix.Tasks.Hotcode.Build do
 
     with {:ok, remote} <- Hotcode.Client.manifest(client),
          audience when is_binary(audience) <-
-           remote["audience"] || Mix.raise("the node has no :audience configured"),
+           remote["audience"] ||
+             Hotcode.CLI.fail(:refused, "the node has no :audience configured"),
          {:ok, bundle, summary} <-
            Hotcode.Patch.build(remote, Hotcode.CLI.compile_dirs(), Keyword.take(opts, [:version])) do
       envelope =
@@ -71,6 +115,8 @@ defmodule Mix.Tasks.Hotcode.Build do
           force: opts[:force] || false,
           restart_apps: Keyword.get_values(opts, :restart_app),
           accept_major: Keyword.get_values(opts, :accept_major),
+          requires: Keyword.get_values(opts, :requires),
+          auto_rollback: Hotcode.CLI.auto_rollback_opt(opts),
           ttl_ms: (opts[:ttl_minutes] || 15) * 60_000
         )
 
@@ -78,7 +124,7 @@ defmodule Mix.Tasks.Hotcode.Build do
     else
       :no_changes -> :no_changes
       {:no_changes, skipped} -> {:no_changes, skipped}
-      {:error, reason} -> Mix.raise("hotcode: #{inspect(reason)}")
+      {:error, reason} -> Hotcode.CLI.fail_reason("hotcode", reason)
     end
   end
 end

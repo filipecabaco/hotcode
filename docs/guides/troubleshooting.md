@@ -65,7 +65,7 @@ node's operator lists `APP` in `allow_app_restart`. See
 
 | reason | meaning | what to do |
 |---|---|---|
-| `{:lingering_old_code, %{module => pids}}` | processes still run a displaced version of a module, so the old slot cannot be purged. A hard purge would kill them | stop those processes. Typical causes: a plain `spawn` loop that never makes a remote call, or a fun stored in state or ETS that points at old code |
+| `{:lingering_old_code, %{module => pids}}` | processes still run a displaced version of a module, so the old slot cannot be purged. A hard purge would kill them | stop those processes. Typical cause: a plain `spawn` loop that never makes a remote call. (A fun stored in state or ETS does not keep old code alive: it breaks with `:badfun` once the old code is purged, at the next deploy) |
 | `{:migration_failed, %{...}}` | a process could not migrate. `reverted`, `killed` and `code_restored` say what was undone | fix `migrate/2` or `code_change/3`; reproduce with the state of the `failed` process |
 | `{:load_failed, reasons}` | the VM refused to load the new beams | usually an OTP mismatch or a corrupt beam |
 | `{:vetoed_by_hook, hook, reason}` | your `before_deploy/1` said no | resolve what the hook checks, retry |
@@ -146,7 +146,7 @@ The node already runs this build, or the only differences are outside `allowed_p
 You deployed from the directory the node runs from. The `mix compile` that preceded the
 deploy overwrote the beams on disk, so the code on disk no longer equals what is loaded and a
 rollback could not restore the old code. Run the node from one directory and deploy from
-another (the `tcp_counter` example does exactly this).
+another (the `examples/pulse` project does exactly this).
 
 ### `base_mismatch` right after a successful deploy
 

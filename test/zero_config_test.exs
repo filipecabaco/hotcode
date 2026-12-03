@@ -51,6 +51,47 @@ defmodule Hotcode.ZeroConfigTest do
       refute Map.has_key?(shaped, :unused)
       assert Demo.Bystander.held(other) == %{just: :data}
     end
+
+    # examples/pulse: a Phoenix channel keeps the struct in `socket.assigns`, and its process
+    # reports `{PulseWeb.RoomChannel, :join, 3}`, not `{_, :init, 1}`. No `carriers` needed.
+    test "inside a Phoenix channel process (initial call {Channel, :join, 3}), and back on rollback" do
+      deploy!(:plain1)
+      struct = apply(Demo.Plain.State, :__struct__, [])
+
+      {:ok, channel} =
+        Demo.Bystander.start_link(%{assigns: %{counter: struct}},
+          initial_call: {Demo.RoomChannel, :join, 3}
+        )
+
+      deploy!(:plain2)
+      assert %{assigns: %{counter: shaped}} = Demo.Bystander.held(channel)
+      assert %{label: "default"} = shaped
+      refute Map.has_key?(shaped, :unused)
+
+      {:ok, _} = Loader.rollback()
+      assert %{assigns: %{counter: back}} = Demo.Bystander.held(channel)
+      assert Map.has_key?(back, :unused)
+      refute Map.has_key?(back, :label)
+    end
+
+    # Found by examples/pulse: a channel process runs PulseWeb.RoomChannel's code inside
+    # Phoenix.Channel.Server, so it was not suspended when RoomChannel changed. A request it
+    # was handling at the moment of the switch ran half on the old code and half on the new
+    # (the checker saw one reply tagged v3 in the v2 format).
+    test "a process running a changed module's code (initial call {Mod, :join, 3}) is suspended across the switch" do
+      deploy!(:plain1)
+      {:ok, before} = Loader.plan(unpack!(bundles().plain2))
+
+      {:ok, channel} =
+        Demo.Bystander.start_link(%{nothing: :of_interest}, initial_call: {Demo.Plain, :join, 3})
+
+      {:ok, plan} = Loader.plan(unpack!(bundles().plain2))
+      assert plan.processes == before.processes + 1
+
+      report = deploy!(:plain2)
+      assert report.migrated == before.processes + 1
+      assert Demo.Bystander.held(channel) == %{nothing: :of_interest}
+    end
   end
 
   describe "a plain GenServer with structs in its state" do
@@ -94,7 +135,8 @@ defmodule Hotcode.ZeroConfigTest do
     test "plan is a dry run" do
       {:ok, plan} = Loader.plan(unpack!(bundles().plain1))
       assert plan.new == [Demo.Plain, Demo.Plain.State]
-      assert plan.findings == []
+      # (the suite compiles in MIX_ENV=test: that warning is the test environment's)
+      assert Enum.reject(plan.findings, &(&1.code == :build_env)) == []
       assert :code.is_loaded(Demo.Plain) == false
     end
 
@@ -257,6 +299,43 @@ defmodule Hotcode.ZeroConfigTest do
       Application.put_env(:hotcode_test, :veto, false)
       deploy!(:plain1)
       assert_receive {:after_deploy, "p1"}
+    end
+
+    # Found by examples/pulse: under `mix run` (interactive code loading) a hook module that
+    # nothing had called yet was not loaded, `function_exported?/3` said no, and every hook,
+    # the veto included, was silently skipped.
+    test "a hook module that is not loaded yet still runs (and can veto)" do
+      dir =
+        Path.join(System.tmp_dir!(), "hotcode_lazy_hook_#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(dir)
+
+      [{mod, bin}] =
+        Code.compile_string("""
+        defmodule Demo.LazyHook do
+          @behaviour Hotcode.Hook
+          def before_deploy(_plan), do: {:error, :not_now}
+        end
+        """)
+
+      File.write!(Path.join(dir, "Elixir.Demo.LazyHook.beam"), bin)
+      :code.purge(mod)
+      :code.delete(mod)
+      :code.purge(mod)
+      true = :code.add_pathz(String.to_charlist(dir))
+
+      on_exit(fn ->
+        :code.purge(mod)
+        :code.delete(mod)
+        :code.del_path(String.to_charlist(dir))
+        File.rm_rf(dir)
+      end)
+
+      assert :code.is_loaded(Demo.LazyHook) == false
+      Application.put_env(:hotcode, :hooks, [Demo.LazyHook])
+
+      assert {:error, {:vetoed_by_hook, Demo.LazyHook, :not_now}} =
+               Loader.deploy(unpack!(bundles().plain1))
     end
 
     test "telemetry" do

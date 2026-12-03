@@ -91,7 +91,7 @@ defmodule Hotcode.SecurityTest do
         tar([
           {~c"bundle.tgz", bundles().v2},
           {~c"statement.json", st},
-          {~c"signatures.json", JSON.encode!(sigs)}
+          {~c"signatures.json", Hotcode.JSON.encode!(sigs)}
         ])
 
       assert {:error, :bundle_hash_mismatch} = Loader.deploy_binary(forged)
@@ -107,7 +107,7 @@ defmodule Hotcode.SecurityTest do
         tar([
           {~c"bundle.tgz", bundles().v1},
           {~c"statement.json", st},
-          {~c"signatures.json", JSON.encode!(sigs)}
+          {~c"signatures.json", Hotcode.JSON.encode!(sigs)}
         ])
 
       assert {:error, {:insufficient_signatures, _}} = Loader.deploy_binary(forged)
@@ -159,7 +159,7 @@ defmodule Hotcode.SecurityTest do
 
     test "OTP and standard library modules cannot be replaced, even when signed" do
       assert {:error, {:policy_denied, [:crypto]}} = Loader.deploy_binary(envelope_for([:crypto]))
-      assert {:error, {:policy_denied, [JSON]}} = Loader.deploy_binary(envelope_for([JSON]))
+      assert {:error, {:policy_denied, [Enum]}} = Loader.deploy_binary(envelope_for([Enum]))
     end
 
     test "Hotcode cannot replace itself" do
@@ -230,7 +230,7 @@ defmodule Hotcode.SecurityTest do
         |> Path.join("audit.log")
         |> File.read!()
         |> String.split("\n", trim: true)
-        |> Enum.map(&JSON.decode!/1)
+        |> Enum.map(&Hotcode.JSON.decode!/1)
 
       assert Enum.any?(events, &(&1["event"] == "rejected"))
       assert Enum.any?(events, &(&1["event"] == "deployed" and &1["signers"] == ["alice"]))
@@ -273,7 +273,7 @@ defmodule Hotcode.SecurityTest do
         tar([
           {~c"bundle.tgz", bundles().v3},
           {~c"statement.json", st},
-          {~c"signatures.json", JSON.encode!(sigs)}
+          {~c"signatures.json", Hotcode.JSON.encode!(sigs)}
         ])
       )
 
@@ -371,6 +371,36 @@ defmodule Hotcode.SecurityTest do
       assert patches(dir) == []
     end
 
+    # Found while extending examples/pulse (it restarts the node, then rolls back the patches
+    # the store re-applied): a patch re-applied at boot carried no sequence number, so rolling
+    # it back did not revoke it, and a copy of its file came back at the next boot.
+    test "a patch re-applied at boot and rolled back after it cannot come back either",
+         %{dir: dir} do
+      load_release(:v1)
+      {:ok, _} = Loader.deploy_binary(signed(:v2, %{@session => md5(:v1, Demo.Session)}))
+      [file] = patches(dir) |> Enum.map(&Path.join(dir, &1))
+      saved = File.read!(file)
+
+      # a reboot: v2 comes back from the store
+      load_release(:v1)
+      Store.reapply()
+      assert [2] = vsn()
+
+      rollback =
+        Hotcode.Envelope.build_rollback(audience: "test", target_version: "2")
+        |> Hotcode.Envelope.sign(priv(:alice))
+
+      assert {:ok, _} = Loader.rollback_signed(rollback)
+      assert [1] = vsn()
+      assert MapSet.size(Store.revoked()) == 1
+
+      # the old, still-valid file is put back
+      File.write!(file, saved)
+      load_release(:v1)
+      Store.reapply()
+      assert [1] = vsn()
+    end
+
     defp patches(dir),
       do: dir |> File.ls!() |> Enum.filter(&(Path.extname(&1) in [".hcp", ".patch"]))
 
@@ -386,9 +416,13 @@ defmodule Hotcode.SecurityTest do
 
   describe "HTTP endpoint" do
     setup do
-      {:ok, pid} = Hotcode.serve(port: 4749)
+      # a port of our own (a fixed one collides with a concurrent run); `challenge/0` reads it back
+      port = Hotcode.E2E.free_port()
+      {:ok, pid} = Hotcode.serve(port: port)
       on_exit(fn -> stop_child(pid) end)
-      {:ok, url: "http://127.0.0.1:4749"}
+      url = "http://127.0.0.1:#{port}"
+      Process.put(:hc_url, url)
+      {:ok, url: url}
     end
 
     defp raw(method, url, path, body, headers) do
@@ -417,9 +451,14 @@ defmodule Hotcode.SecurityTest do
 
     defp challenge do
       {:ok, {{_, 200, _}, _, resp}} =
-        :httpc.request(:get, {~c"http://127.0.0.1:4749/challenge", []}, [], [])
+        :httpc.request(
+          :get,
+          {String.to_charlist(Process.get(:hc_url) <> "/challenge"), []},
+          [],
+          []
+        )
 
-      JSON.decode!(to_string(resp))["nonce"]
+      Hotcode.JSON.decode!(to_string(resp))["nonce"]
     end
 
     test "no credentials: nothing, not even the module list", %{url: url} do
@@ -577,7 +616,7 @@ defmodule Hotcode.SecurityTest do
 
   describe "hostile input cannot take the loader down" do
     defp craft(statement, signers \\ [:alice], bundle \\ bundles().v1) do
-      json = JSON.encode!(statement)
+      json = Hotcode.JSON.encode!(statement)
 
       sigs =
         for s <- signers do
@@ -592,7 +631,7 @@ defmodule Hotcode.SecurityTest do
       tar([
         {~c"bundle.tgz", bundle},
         {~c"statement.json", json},
-        {~c"signatures.json", JSON.encode!(sigs)}
+        {~c"signatures.json", Hotcode.JSON.encode!(sigs)}
       ])
     end
 
@@ -649,7 +688,7 @@ defmodule Hotcode.SecurityTest do
         tar([
           {~c"bundle.tgz", bundles().v1},
           {~c"statement.json", st},
-          {~c"signatures.json", JSON.encode!([%{"fp" => fp, "sig" => sig}])}
+          {~c"signatures.json", Hotcode.JSON.encode!([%{"fp" => fp, "sig" => sig}])}
         ])
       end
 
@@ -783,24 +822,25 @@ defmodule Hotcode.SecurityTest do
 
   describe "operators cannot be locked out by strangers" do
     setup do
-      {:ok, pid} = Hotcode.serve(port: 4752)
+      port = Hotcode.E2E.free_port()
+      {:ok, pid} = Hotcode.serve(port: port)
       on_exit(fn -> stop_child(pid) end)
-      :ok
+      {:ok, url: "http://127.0.0.1:#{port}"}
     end
 
-    test "anonymous garbage does not feed the lockout" do
+    test "anonymous garbage does not feed the lockout", %{url: url} do
       for _ <- 1..20 do
         {:ok, {{_, 401, _}, _, _}} =
-          :httpc.request(:get, {~c"http://127.0.0.1:4752/manifest", []}, [], [])
+          :httpc.request(:get, {String.to_charlist(url <> "/manifest"), []}, [], [])
       end
 
       assert Guard.check() == :ok
-      client = Client.new("http://127.0.0.1:4752", key: priv(:alice))
+      client = Client.new(url, key: priv(:alice))
       assert {:ok, %{"audience" => "test"}} = Client.manifest(client)
     end
 
-    test "unknown keys are not even read" do
-      client = Client.new("http://127.0.0.1:4752", key: priv(:mallory))
+    test "unknown keys are not even read", %{url: url} do
+      client = Client.new(url, key: priv(:mallory))
       assert {:error, {401, _}} = Client.manifest(client)
       assert Guard.check() == :ok
     end
@@ -808,10 +848,11 @@ defmodule Hotcode.SecurityTest do
 
   describe "runtime server and key handling" do
     test "Hotcode.serve refuses plain HTTP off loopback and an unconfigured node" do
-      assert {:error, :refused} = Hotcode.serve(port: 4753, ip: {0, 0, 0, 0})
+      port = Hotcode.E2E.free_port()
+      assert {:error, :refused} = Hotcode.serve(port: port, ip: {0, 0, 0, 0})
 
       untrust!()
-      assert {:error, :refused} = Hotcode.serve(port: 4753)
+      assert {:error, :refused} = Hotcode.serve(port: port)
     end
 
     test "a malformed key file raises without printing its contents" do
@@ -836,7 +877,14 @@ defmodule Hotcode.SecurityTest do
       ExUnit.CaptureIO.capture_io(fn -> Mix.Tasks.Hotcode.GenKey.run(["carol", "--dir", dir]) end)
       mode = File.stat!(Path.join(dir, "carol.key")).mode
       assert Bitwise.band(mode, 0o077) == 0
-      assert_raise Mix.Error, fn -> Mix.Tasks.Hotcode.GenKey.run(["carol", "--dir", dir]) end
+
+      err =
+        ExUnit.CaptureIO.capture_io(:stderr, fn ->
+          assert {:shutdown, 2} =
+                   catch_exit(Mix.Tasks.Hotcode.GenKey.run(["carol", "--dir", dir]))
+        end)
+
+      assert err =~ "refusing to overwrite"
     end
   end
 
@@ -877,7 +925,10 @@ defmodule Hotcode.SecurityTest do
       {:ok, files} = Hotcode.Archive.extract(bundles().v1)
 
       manifest =
-        files["manifest.json"] |> JSON.decode!() |> Map.put("removed", [name]) |> JSON.encode!()
+        files["manifest.json"]
+        |> Hotcode.JSON.decode!()
+        |> Map.put("removed", [name])
+        |> Hotcode.JSON.encode!()
 
       bundle =
         tar([
@@ -931,11 +982,15 @@ defmodule Hotcode.SecurityTest do
         ])
       )
 
-      ExUnit.CaptureIO.capture_io(fn ->
-        assert_raise Mix.Error, ~r/refusing to sign/, fn ->
-          Mix.Tasks.Hotcode.Sign.run([bad, "--key", key, "--yes"])
-        end
-      end)
+      err =
+        ExUnit.CaptureIO.capture_io(:stderr, fn ->
+          ExUnit.CaptureIO.capture_io(fn ->
+            assert {:shutdown, 4} =
+                     catch_exit(Mix.Tasks.Hotcode.Sign.run([bad, "--key", key, "--yes"]))
+          end)
+        end)
+
+      assert err =~ "refusing to sign"
     end
   end
 
@@ -984,27 +1039,28 @@ defmodule Hotcode.SecurityTest do
         ~w(x509 -req -in leaf.csr -CA #{ca} -CAkey #{ca_key} -CAcreateserial -days 1 -extfile #{ext} -out #{cert})
       )
 
-      {:ok, pid} = Hotcode.serve(port: 4754, tls: [certfile: cert, keyfile: key])
+      port = Hotcode.E2E.free_port()
+      {:ok, pid} = Hotcode.serve(port: port, tls: [certfile: cert, keyfile: key])
       on_exit(fn -> stop_child(pid) && File.rm_rf(dir) end)
-      {:ok, cert: cert, ca: ca}
+      {:ok, cert: cert, ca: ca, port: port}
     end
 
-    test "a client that trusts the CA works end to end", %{ca: ca} do
-      client = Client.new("https://127.0.0.1:4754", key: priv(:alice), cacertfile: ca)
+    test "a client that trusts the CA works end to end", %{ca: ca, port: port} do
+      client = Client.new("https://127.0.0.1:#{port}", key: priv(:alice), cacertfile: ca)
       assert {:ok, %{"audience" => "test"}} = Client.manifest(client)
     end
 
-    test "a client that does not trust the CA refuses to talk", %{cert: _} do
+    test "a client that does not trust the CA refuses to talk", %{port: port} do
       # system CA store: our test CA is not in it
-      client = Client.new("https://127.0.0.1:4754", key: priv(:alice))
+      client = Client.new("https://127.0.0.1:#{port}", key: priv(:alice))
       assert {:error, {:request_failed, _}} = Client.manifest(client)
     end
 
-    test "plain HTTP against the TLS port gets nothing" do
+    test "plain HTTP against the TLS port gets nothing", %{port: port} do
       assert {:error, _} =
                :httpc.request(
                  :get,
-                 {~c"http://127.0.0.1:4754/challenge", []},
+                 {String.to_charlist("http://127.0.0.1:#{port}/challenge"), []},
                  [timeout: 2_000],
                  []
                )
@@ -1014,11 +1070,11 @@ defmodule Hotcode.SecurityTest do
       assert [{Bandit, _}] =
                Hotcode.Application.server_spec(
                  ip: {0, 0, 0, 0},
-                 port: 4755,
+                 port: Hotcode.E2E.free_port(),
                  tls: [certfile: cert, keyfile: cert]
                )
 
-      assert [] = Hotcode.Application.server_spec(ip: {0, 0, 0, 0}, port: 4755)
+      assert [] = Hotcode.Application.server_spec(ip: {0, 0, 0, 0}, port: Hotcode.E2E.free_port())
     end
   end
 

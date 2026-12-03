@@ -2,11 +2,12 @@
 
 This guide takes an application from nothing to a first hot deploy, then to a two-person
 rule. It assumes you ship with `mix release` (or run `mix run` in development) and have
-Elixir 1.18+.
+Elixir 1.17+ (on 1.17, add `{:jason, "~> 1.4"}` to your deps: the `JSON` module arrived in 1.18).
 
 If you would rather watch it work first, run the [examples](../../examples/README.md):
-`elixir examples/tcp_counter/demo.exs` does everything below against a real node in about
-ten seconds.
+`elixir examples/pulse/demo.exs` moves a real node through ten versions and back and restarts
+it, while a checker proves nothing broke (a few minutes, the first time: it builds Rust and fetches
+dependencies).
 
 ## How the pieces fit
 
@@ -25,6 +26,19 @@ Two roles, two sets of secrets:
   whether it will *accept* a signed patch at all. It cannot create one.
 
 ## 1. Add the dependency
+
+**With [Igniter](https://hex.pm/packages/igniter):** one command adds the dependency and writes the
+node's configuration (`audience`, `allowed_prefixes` from your module prefix, `store_dir`,
+`threshold`) to `config/runtime.exs`, steps 1 and 3 below:
+
+```
+mix igniter.install hotcode --audience production
+```
+
+It adds Credo and the [Hotcode rules](static-analysis.md) too (`--no-credo` to skip), and it does
+not choose a signing key for you: a node with none refuses every deploy, so go on to step 2.
+
+**By hand:**
 
 ```elixir
 # mix.exs
@@ -66,7 +80,13 @@ config :hotcode,
   audience: "prod",
   allowed_prefixes: ["MyApp"],
   store_dir: "/var/lib/my_app/hotcode",
-  server: [port: 4747, tls: [certfile: "/etc/ssl/app.pem", keyfile: "/etc/ssl/app.key"]]
+  # the server listens on loopback unless you give it an address, and plain HTTP is refused off
+  # loopback: bind the interface the deploy tool reaches, with a certificate
+  server: [
+    port: 4747,
+    ip: {0, 0, 0, 0},
+    tls: [certfile: "/etc/ssl/app.pem", keyfile: "/etc/ssl/app.key"]
+  ]
 ```
 
 | key | what it does |
@@ -168,7 +188,7 @@ by the transport.
   on-disk hash of modules that are not yet loaded), but you must deploy from a *different*
   build directory than the node runs from. If you deploy from the node's own `_build`, the
   code on disk no longer matches what is loaded, and the deploy is refused because rollback
-  could not be guaranteed. The `tcp_counter` example shows the right layout.
+  could not be guaranteed. The `examples/pulse` project shows the right layout.
 
 ## Where next
 

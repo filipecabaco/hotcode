@@ -14,9 +14,13 @@ mix compile --force --warnings-as-errors
 mix docs          # the guides, built with ExDoc
 ```
 
-Requirements: Elixir 1.18+, OTP with `:peer` (25+), `openssl` on the `PATH` (for the TLS
+Requirements: Elixir 1.17+, OTP 26+, `openssl` on the `PATH` (for the TLS
 tests), and `epmd` reachable (the cluster tests start distributed nodes; they are skipped
 automatically if distribution cannot start).
+
+The CI matrix (Elixir 1.17 / OTP 26 up to Elixir 1.20 / OTP 29, `.github/workflows/ci.yml`) runs
+locally in docker with `elixir scripts/matrix.exs` (all pairs) or `elixir scripts/matrix.exs
+1.17:26 1.20:29` (chosen ones); logs land in `/tmp/hotcode_matrix/`.
 
 ## Layout
 
@@ -26,6 +30,10 @@ automatically if distribution cannot start).
 | `lib/mix/tasks/` | the `mix hotcode.*` tasks |
 | `test/` | the suite, one file per concern (`security_test`, `app_swap_test`, `store_test`, ...) |
 | `test/e2e/` | end-to-end tests: a real Mix project, a real node (`mix run`), the real `mix hotcode.*` tasks over HTTP, a real TCP client. Tagged `:e2e`; helpers in `test/support/e2e.ex` |
+| `test/credo/` | the Credo rules (`lib/hotcode/credo`): `checks_test.exs` runs each on source text with `Credo.Test.Case` (what it flags, the near misses it must leave alone); `mix_credo_test.exs` runs the real `mix credo` and reads its JSON and exit code; `install_test.exs` covers the `.credo.exs` editing; `test/e2e/credo_e2e_test.exs` runs `mix hotcode.check` and `mix hotcode.credo.install` in a real project that depends on Hotcode and Credo |
+| `test/cli_test.exs` | the contract a pipeline relies on: exit codes, `--json`, keys from the environment, the stand-alone `hotcode` command |
+| `test/cluster_e2e_test.exs`, `test/cluster_wire_test.exs` | real multi-node clusters (`:peer`): rolls, refusals, partitions, restarts, messages between mixed versions; helper in `test/support/test_cluster.ex`. Tagged `:cluster` |
+| `test/robustness_test.exs`, `test/transport_test.exs`, `test/requires_test.exs` | bad input and unkind environments (garbage envelopes, every health-check shape, UDP and failed swaps), the client over HTTP and distribution, `requires` and preflight |
 | `test/fixtures/` | small applications compiled on demand by the tests (see `test/support/fixtures.ex`) |
 | `examples/` | runnable examples for users |
 | `docs/guides/` | the guides published with the docs |
@@ -41,7 +49,9 @@ automatically if distribution cannot start).
   two-person rule.
 * End-to-end tests (`test/e2e/`) need network for `mix deps.get`, use free ports they pick
   themselves, and start real OS processes: keep them few, and prove mechanisms in the faster
-  suites first. When you touch the loader, also run `elixir examples/live_edge/demo.exs`.
+  suites first. When you touch the loader, also run `elixir examples/pulse/demo.exs`.
+* The CI image test (`:docker`) is off by default: it needs a docker daemon and a node a
+  container can reach (it serves TLS on all interfaces for the container): `mix test --include docker`.
 * **Check that your test can fail.** A mutation check (remove the fix, see the test fail) has
   caught tests here that passed for the wrong reason more than once.
 * Never compare `System.monotonic_time/0` with zero: it can be negative.

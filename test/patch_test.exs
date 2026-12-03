@@ -171,4 +171,15 @@ defmodule Hotcode.PatchTest do
       assert :no_changes = Patch.build(manifest_of(:v1, "hotcode"), [{:hotcode, dir(:v2)}])
     end
   end
+
+  describe "the build directories the mix tasks read" do
+    # Found by examples/pulse: reading a consolidation path that no longer exists made every
+    # patch ship the UNconsolidated protocols of allowed dependencies (Jason.Encoder,
+    # Phoenix.Param), replacing the consolidated ones the node runs.
+    test "include the consolidated protocols that `mix compile` really wrote" do
+      # `mix test` compiled this project, protocols consolidated (the default)
+      {:consolidated, dir} = List.keyfind(Hotcode.CLI.compile_dirs(), :consolidated, 0)
+      assert File.exists?(Path.join(dir, "Elixir.Enumerable.beam"))
+    end
+  end
 end

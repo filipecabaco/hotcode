@@ -134,6 +134,76 @@ defmodule Hotcode.Store do
     File.rename!(path <> ".tmp", path)
   end
 
+  @doc """
+  The signed envelopes kept here, oldest first, as `{:ok, [%{version:, seq:}]}`, or
+  `{:error, :no_store}` when no `store_dir` is configured. A rolled-back patch is not listed.
+
+  The labels are read from each envelope's statement WITHOUT verifying it: they say which file
+  is which, nothing more. This is what a lagging peer asks for when it converges
+  (`Hotcode.Cluster.Members`); the peer verifies the bytes itself, as for any deploy. A patch
+  applied on a node without a `store_dir` is not kept anywhere after its deploy, so such a node
+  has nothing to offer.
+  """
+  @spec stored() :: {:ok, [%{version: String.t(), seq: integer()}]} | {:error, :no_store}
+  def stored do
+    if enabled?() do
+      revoked = revoked()
+
+      labels =
+        for file <- files(),
+            Path.extname(file) == ".hcp",
+            {:ok, label} <- [label(file)],
+            not MapSet.member?(revoked, label.seq),
+            do: label
+
+      {:ok, labels}
+    else
+      {:error, :no_store}
+    end
+  end
+
+  @doc """
+  The raw bytes of the stored signed envelope whose statement names `version` (the newest one if
+  several do). Unverified: whoever receives it must verify it (`Hotcode.Loader.deploy_binary/2`).
+  """
+  @spec envelope(String.t()) :: {:ok, binary()} | {:error, :no_store | :not_stored}
+  def envelope(version) when is_binary(version) do
+    if enabled?() do
+      revoked = revoked()
+
+      files()
+      |> Enum.filter(&(Path.extname(&1) == ".hcp"))
+      |> Enum.reverse()
+      |> Enum.find_value({:error, :not_stored}, &read_if(&1, version, revoked))
+    else
+      {:error, :no_store}
+    end
+  end
+
+  defp read_if(file, version, revoked) do
+    case label(file) do
+      {:ok, %{version: ^version, seq: seq}} ->
+        if MapSet.member?(revoked, seq), do: nil, else: File.read(file)
+
+      _ ->
+        nil
+    end
+  end
+
+  # the version and seq a stored envelope's statement names; a label, not a verification
+  defp label(file) do
+    with {:ok, bytes} <- File.read(file),
+         {:ok, %{statement: statement}} <- Hotcode.Envelope.unpack(bytes),
+         {:ok, %{"version" => v, "seq" => seq}} when is_binary(v) and is_integer(seq) <-
+           Hotcode.JSON.decode(statement) do
+      {:ok, %{version: v, seq: seq}}
+    else
+      _ -> :error
+    end
+  rescue
+    _ -> :error
+  end
+
   @doc false
   def drop_last do
     if enabled?(), do: files() |> List.last() |> then(&(&1 && File.rm(&1)))
@@ -163,7 +233,7 @@ defmodule Hotcode.Store do
   defp do_reapply([], _prev_seq, _revoked), do: :ok
 
   defp do_reapply([file | rest] = all, prev_seq, revoked) do
-    with {:ok, bundle, force, seq, base, restart_apps, accept_major} <- load(file),
+    with {:ok, bundle, force, seq, base, restart_apps, accept_major, signed} <- load(file),
          # rolled back since: forget it, but keep replaying anything that is still valid
          {:revoked, false} <- {:revoked, MapSet.member?(revoked, seq)},
          true <- seq > prev_seq or {:error, {:out_of_order, seq, prev_seq}},
@@ -171,10 +241,15 @@ defmodule Hotcode.Store do
          {:ok, _} <-
            Hotcode.Loader.deploy(bundle,
              store: false,
+             # so that a rollback after this boot revokes it, as it would have before
+             seq: seq,
              force: force,
              boot: true,
              restart_apps: restart_apps,
-             accept_major: accept_major
+             accept_major: accept_major,
+             # the stack entry keeps what the statement signed, as it did before the restart
+             requires: signed[:requires] || [],
+             auto_rollback: signed[:auto_rollback]
            ) do
       Logger.info("hotcode: re-applied stored patch #{bundle.version}")
       do_reapply(rest, seq, revoked)
@@ -199,7 +274,8 @@ defmodule Hotcode.Store do
         with {:ok, envelope} <- File.read(file),
              {:ok, bundle, ctx} <- Hotcode.Trust.verify(envelope, mode: :stored) do
           {:ok, bundle, ctx.force, ctx.seq, ctx.statement["base"] || %{},
-           existing_atoms(ctx.restart_apps), ctx.accept_major}
+           existing_atoms(ctx.restart_apps), ctx.accept_major,
+           %{requires: ctx.requires, auto_rollback: ctx.auto_rollback}}
         else
           {:error, reason} -> {:error, {:verification_failed, reason}}
         end
@@ -227,7 +303,7 @@ defmodule Hotcode.Store do
 
       base = Map.new(patch.from, fn {m, md5} -> {Atom.to_string(m), md5} end)
       seq = file |> Path.basename() |> Path.rootname() |> String.to_integer()
-      {:ok, bundle, true, seq, base, [], []}
+      {:ok, bundle, true, seq, base, [], [], %{}}
     else
       {:error, :unsigned_stored_patch}
     end
@@ -246,7 +322,10 @@ defmodule Hotcode.Store do
       reason: inspect(reason, limit: 6)
     })
 
-    Enum.each(all, &File.rm/1)
+    # kept, renamed, as evidence (and so one failure at boot does not destroy every patch for
+    # good): they no longer match the *.hcp pattern, so nothing replays them
+    stamp = System.os_time(:second)
+    Enum.each(all, &File.rename(&1, "#{&1}.rejected-#{stamp}"))
   end
 
   # A patch fits while every module it touches is still at the statement's `base`,

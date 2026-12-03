@@ -29,13 +29,28 @@ defmodule Hotcode.E2E do
   def env, do: [{"HOTCODE_PATH", @root}]
 
   def copy(from, to) do
+    # a dependency swapped a moment after it was compiled: wait for the clock to tick over
+    if Path.basename(to) == "dep", do: Process.sleep(1_100)
     File.mkdir_p!(Path.dirname(to))
     File.cp_r!(from, to)
+    # Mix decides what to recompile by modification time: files copied from an older checkout
+    # would look older than the build they replace, and a version bump would be ignored
+    for path <- Path.wildcard(Path.join(to, "**/*"), match_dot: true),
+        File.regular?(path),
+        do: File.touch!(path)
   end
 
   @doc "Runs a command; returns `{output, exit_status}`."
   def cmd(exe, args, dir, extra_env \\ []) do
     System.cmd(exe, args, cd: dir, env: env() ++ extra_env, stderr_to_stdout: true)
+  end
+
+  @doc "Like `cmd/4` but stdout only (stderr discarded): for commands whose stdout is JSON."
+  def cmd_stdout(exe, args, dir, extra_env \\ []) do
+    System.cmd("sh", ["-c", ~s(exec "$0" "$@" 2>/dev/null), exe | args],
+      cd: dir,
+      env: env() ++ extra_env
+    )
   end
 
   def mix!(args, dir, extra_env \\ []) do
@@ -80,14 +95,58 @@ defmodule Hotcode.E2E do
 
     Process.sleep(400)
 
-    for p <- ports do
-      {pids, _} =
-        System.cmd("lsof", ["-nP", "-t", "-iTCP:#{p}", "-sTCP:LISTEN"], stderr_to_stdout: true)
+    # the BEAM under `mix run` outlives the port's pid: find it by the port it listens on
+    # (needs `lsof`; the CI workflow installs it)
+    kill_listeners(ports, [])
 
-      for pid <- String.split(pids, "\n", trim: true), do: System.cmd("kill", [pid])
+    # the next node on these ports must be a NEW VM: wait until the old one has let go (a test
+    # that restarts a node would otherwise talk to the dying one and pass without a re-apply).
+    # A VM that is slow to shut down (a loaded machine, a container) is given a few seconds, then
+    # killed outright.
+    for p <- ports do
+      unless closed?(p, 15) do
+        kill_listeners([p], ["-9"])
+        wait_closed(p, 40)
+      end
+    end
+  end
+
+  defp kill_listeners(ports, kill_args) do
+    if lsof = System.find_executable("lsof") do
+      for p <- ports do
+        {pids, _} =
+          System.cmd(lsof, ["-nP", "-t", "-iTCP:#{p}", "-sTCP:LISTEN"], stderr_to_stdout: true)
+
+        for pid <- String.split(pids, "\n", trim: true),
+            do: System.cmd("kill", kill_args ++ [pid])
+      end
     end
 
-    Process.sleep(200)
+    :ok
+  end
+
+  defp closed?(port, tries) do
+    case :gen_tcp.connect(~c"127.0.0.1", port, [], 200) do
+      {:ok, s} ->
+        :gen_tcp.close(s)
+
+        if tries > 0 do
+          Process.sleep(200)
+          closed?(port, tries - 1)
+        else
+          false
+        end
+
+      {:error, _} ->
+        true
+    end
+  end
+
+  defp wait_closed(port, tries) do
+    unless closed?(port, tries),
+      do: raise("the node did not stop: port #{port} is still open (is lsof installed?)")
+
+    :ok
   end
 
   defp wait_for(tcp, node_port, tries) do
