@@ -167,7 +167,9 @@ and not yet run against a production fleet.
   before, `{:table_migration_failed, info}` or `{:migration_failed, info}`, with the new field
   `loaded: false`; a refusal found after loading has `loaded: true` and is undone as before. The
   CLI exit codes do not change. Which refusals are found before loading and which only after is
-  listed in [How it works](docs/guides/how-it-works.md#refused-before-or-after-loading).
+  listed in [How it works](docs/guides/how-it-works.md#refused-before-or-after-loading). Works on
+  OTP 26 to 29. A module that cannot be run under another name is checked after loading instead,
+  with a warning logged once and the telemetry event `[:hotcode, :shadow, :unavailable]`.
 - `Hotcode.Swap` docs said a call waiting in the old mailbox is answered by the new process. It
   is run by the new process, but its caller monitors the old one and always exits with
   `:shutdown`, so the reply is lost and a caller that retries runs the request twice. The docs

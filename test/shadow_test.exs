@@ -85,4 +85,33 @@ defmodule Hotcode.ShadowTest do
       refute shadow.raises_trusted
     end)
   end
+
+  test "a module that cannot be shadowed is left out, with a warning and a telemetry event" do
+    mod = Hotcode.ShadowTest.Unreadable
+    ref = make_ref()
+    me = self()
+    :persistent_term.erase({Shadow, :warned, :rewrite_failed})
+
+    :telemetry.attach(
+      {__MODULE__, ref},
+      [:hotcode, :shadow, :unavailable],
+      &__MODULE__.forward/4,
+      {me, ref}
+    )
+
+    try do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert Shadow.load(%{modules: %{mod => %{binary: "not a beam"}}}, [mod]) == %{}
+        end)
+
+      assert log =~ "cannot load a shadow of #{inspect(mod)}"
+      assert log =~ "after loading instead"
+      assert_received {^ref, %{module: ^mod, reason: {:rewrite_failed, _}}}
+    after
+      :telemetry.detach({__MODULE__, ref})
+    end
+  end
+
+  def forward(_event, _measurements, meta, {pid, ref}), do: send(pid, {ref, meta})
 end

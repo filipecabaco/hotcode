@@ -16,6 +16,18 @@ defmodule Hotcode.Shadow do
   # calls another module of the patch: an exception raised inside it may come from that, and only
   # a run on the loaded code can tell. A module with `@on_load` is never shadowed (loading it
   # would run its hook).
+  #
+  # Fail safe: a module left without a shadow is not checked before loading, only after (load,
+  # check, undo), so a release is never accepted on the strength of a check that did not run.
+  # Any reason other than `@on_load` is unexpected (a beam this rewriting does not understand):
+  # it is logged once per reason and reported as telemetry `[:hotcode, :shadow, :unavailable]`.
+  #
+  # Beam formats: the atom table (`AtU8`) has one length byte per atom up to OTP 27 and
+  # compact-encoded lengths (negative count) from OTP 28. The literal table (`LitT`) is zlib
+  # compressed up to OTP 27 (whose loader accepts nothing else) and may be stored uncompressed
+  # from OTP 28. The rewritten chunk keeps the form it came in.
+
+  require Logger
 
   @prefix "hotcode_shadow$"
 
@@ -32,11 +44,35 @@ defmodule Hotcode.Shadow do
 
     for mod <- Enum.uniq(mods),
         %{binary: bin} <- [bundle.modules[mod]],
-        {:ok, shadow} <- [load_one(mod, bin)],
+        {:ok, shadow} <- [load_one(mod, bin) |> report(mod)],
         into: %{} do
       {mod, %{real: mod, mod: shadow, raises_trusted: not calls_patch?(bin, mod, patch)}}
     end
   end
+
+  defp report({:ok, _} = ok, _mod), do: ok
+  # expected: loading a shadow would run the hook
+  defp report({:error, :on_load}, _mod), do: :error
+
+  defp report({:error, reason}, mod) do
+    :telemetry.execute([:hotcode, :shadow, :unavailable], %{}, %{module: mod, reason: reason})
+    key = {__MODULE__, :warned, kind(reason)}
+
+    unless :persistent_term.get(key, false) do
+      :persistent_term.put(key, true)
+
+      Logger.warning(
+        "hotcode: cannot load a shadow of #{inspect(mod)} (#{inspect(reason, limit: 8)}) on " <>
+          "OTP #{:erlang.system_info(:otp_release)}; its table and state checks run after " <>
+          "loading instead (load, check, undo). Logged once per reason."
+      )
+    end
+
+    :error
+  end
+
+  defp kind(reason) when is_tuple(reason), do: elem(reason, 0)
+  defp kind(reason), do: reason
 
   @doc false
   @spec unload(%{module() => t()}) :: :ok
@@ -86,18 +122,21 @@ defmodule Hotcode.Shadow do
     :code.delete(shadow)
     :code.purge(shadow)
 
-    with true <- byte_size(Atom.to_string(shadow)) <= 255,
+    with {:name, true} <- {:name, byte_size(Atom.to_string(shadow)) <= 255},
          {:ok, renamed} <- rename_beam(bin, shadow),
-         # prepare_loading refuses an @on_load module: it is not shadowed
          {:ok, prepared} <-
            :code.prepare_loading([{shadow, ~c"hotcode-shadow://#{mod}", renamed}]),
          :ok <- :code.finish_loading(prepared) do
       {:ok, shadow}
     else
-      _ -> :error
+      {:name, false} -> {:error, :name_too_long}
+      # prepare_loading refuses an @on_load module: it is not shadowed
+      {:error, [{_, :on_load_not_allowed}]} -> {:error, :on_load}
+      {:error, reason} -> {:error, {:load_failed, reason}}
+      other -> {:error, {:load_failed, other}}
     end
   rescue
-    _ -> :error
+    e -> {:error, {:rewrite_failed, Exception.message(e)}}
   end
 
   # Does the code of `mod` call another module of the patch?
@@ -152,12 +191,17 @@ defmodule Hotcode.Shadow do
   defp encode_len(n) when n < 16, do: <<n::4, 0::4>>
   defp encode_len(n) when n < 2048, do: <<div(n, 256)::3, 0::1, 1::1, 0::3, rem(n, 256)>>
 
-  # <<0:32, Count:32, (Size:32, Term)*>> uncompressed, or <<Size:32, zlib(...)>>
+  # <<0:32, Count:32, (Size:32, Term)*>> uncompressed (OTP 28+), or
+  # <<UncompressedSize:32, zlib(Count:32, (Size:32, Term)*)>>. Up to OTP 27 the loader only
+  # reads the compressed form (it reports "corrupt literal table" otherwise), so the table is
+  # written back in the form it was read.
   defp rename_literals(<<0::32, table::binary>>, real, shadow),
     do: <<0::32, rename_literal_table(table, real, shadow)::binary>>
 
-  defp rename_literals(<<_size::32, compressed::binary>>, real, shadow),
-    do: <<0::32, rename_literal_table(:zlib.uncompress(compressed), real, shadow)::binary>>
+  defp rename_literals(<<_size::32, compressed::binary>>, real, shadow) do
+    table = compressed |> :zlib.uncompress() |> rename_literal_table(real, shadow)
+    <<byte_size(table)::32, :zlib.compress(table)::binary>>
+  end
 
   defp rename_literal_table(<<count::32, rest::binary>>, real, shadow) do
     {terms, <<>>} =

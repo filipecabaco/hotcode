@@ -183,6 +183,14 @@ Found only once the release is loaded, then undone as described above (`loaded: 
 * rows written to a table, between step 6 and the migration, by a process the deploy does not
   suspend.
 
+The checks of step 6 need a shadow: the new module loaded under another name, so its chains run
+on a copy while every process still runs the old code. When a shadow cannot be loaded (an
+`@on_load` module, or a beam the node cannot rewrite on its OTP version), that module's checks
+run after loading instead: the release is loaded, checked, and undone if a check fails
+(`loaded: true`). A release is never accepted because a check could not run. Any reason other
+than `@on_load` is unexpected: it is logged once as a warning and reported as telemetry
+`[:hotcode, :shadow, :unavailable]` (metadata `%{module:, reason:}`).
+
 The check runs the `migrate/2` and `downgrade/2` chains that the generated `code_change/3` runs.
 A module that overrides `code_change/3` is still checked against those chains.
 

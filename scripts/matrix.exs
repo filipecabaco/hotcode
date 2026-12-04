@@ -68,7 +68,7 @@ results =
 
       File.write!(log, output)
       File.rm_rf!(src)
-      summary = output |> String.split("\n") |> Enum.find(&(&1 =~ ~r/\d+ tests?, \d+ failures?/))
+      summary = output |> String.split("\n") |> Enum.find(&(&1 =~ ~r/(\d+ tests?, \d+ failures?|^Result: )/))
       {{e, o}, status, summary, log}
     end,
     max_concurrency: 2,
