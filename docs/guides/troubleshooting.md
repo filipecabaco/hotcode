@@ -52,11 +52,15 @@ every analyzer finding without changing anything.
 | `:on_load` | warn if new, block if replacing | a module has `@on_load` | same |
 | `:dependency_bump` | info, warn for a pre-release | an application changes version by semver patch or minor | informational |
 | `:major_bump` | block, warn if accepted | a major bump, a `0.x` minor bump, a downgrade or a non-semver version | read the changelog, then `--accept-major APP` at build time, see [dependency bumps](operations.md#dependency-bumps) |
-| `:application_callback` | block | an `Application` callback changed; `start/2` will not run again | same |
+| `:application_callback` | block | a module with the `Application` behaviour changed (any function of it, also when a library macro expands to `use Application`); `start/2` will not run again | keep that module to one-line delegations and change the modules it calls; otherwise same as above |
 | `:unloadable` | block | a beam cannot be loaded on this node | usually an OTP mismatch; rebuild |
 | `:no_rollback_binary` | block | the beam on disk differs from the one loaded, so rollback could not be guaranteed | deploy from a *different* build directory than the node runs from, or restart the node onto a known release |
 | `:supervisor` | warn | a supervisor's child specs changed | see [restart-free replacement](restart-free.md#supervision-reconciliation) |
 | `:removed` | info | a module will be unloaded | informational |
+| `:closure_in_state` | warn, block with `block_on_closure_in_state: true` | a process the deploy touches keeps a closure defined in a patched module; the finding carries `process`, `processes` (how many share it), `path` (`state.callbacks.0`) and `closure_module` | change the code that stores it to `&Mod.fun/n` or `{M, F, A}` before the next deploy of `closure_module`: from then on calling it raises `:badfun` (at once if it was made before an earlier deploy) |
+| `:closure_scan_sampled` | info | `struct_scan: [max_processes: n]` capped the states read for closures | informational |
+| `:struct_scan_limit` | block | a struct changes and more processes than `struct_scan: [max_processes: n]` would have their state read | narrow with `struct_scan: [only: [...]]`, raise the limit, or ship the struct change with a restart, see [struct scan at scale](operations.md#struct-scan-at-scale) |
+| `:cross_node_contract` | warn | the app calls a function the patch removes or adds on other nodes (`:erpc`, `:rpc`, `Node.spawn`, `:gen_rpc` with literal module and function); the finding carries `caller`, `function` and `change` | during a roll that call gets `:undef`: see [Clusters](clusters.md#calls-whose-target-a-patch-changes) |
 
 **Blocks that need a restart can be lifted** for a *replaced* `:nif`, `:on_load` and
 `:application_callback` if *both* the signers pass `--restart-app APP` at build time and the

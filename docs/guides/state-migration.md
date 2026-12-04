@@ -214,6 +214,26 @@ release without `downgrade/2`) needs the user state, so it runs for `GenStage`, 
 `{Host, mod_key, state_key}` and a function returning `{module, state}`, and is skipped for
 `{Host, mod_key}` and a function returning only the module.
 
+A **`gen_statem` host** (a `Postgrex.ReplicationConnection`, a protocol library's connection)
+is listed the same way and found by `{Host, :init, 1}`. Its state is `{state_name, data}`: the
+`{Host, mod_key}` and `{Host, mod_key, state_key}` entries read those keys from `data` when it is
+a map, and a `{Host, {M, F}}` reader receives the whole tuple. `:sys.change_code/4` runs the
+host's `code_change/4`, so your module's code change runs only if the host forwards it:
+
+```elixir
+# in the host (or a wrapper you own): pass the change on to the hosted module
+def code_change(old_vsn, name, %{mod: mod} = data, extra) do
+  {:ok, state} = mod.code_change(old_vsn, data.state, extra)
+  {:ok, name, %{data | state: state}}
+end
+```
+
+`Postgrex.ReplicationConnection` defines no `code_change/4`: with
+`{Postgrex.ReplicationConnection, {MyApp.Hosts, :read}}` its processes are suspended across the
+switch and the structs in their state are migrated, but no code change of yours runs. Keep the
+state a replication handler carries across a deploy in structs, or read new keys with defaults.
+The test with a forwarding host is `test/hosted_statem_test.exs`.
+
 Not covered: **Broadway** is not built in. Its stages are GenStage processes whose GenStage
 callback is Broadway's own (`Broadway.Topology.ProcessorStage`, ...), which defines no
 `code_change/3`; your module sits in that stage's state. A `{GenStage, {M, F}}` entry (it
@@ -269,7 +289,13 @@ Limits:
 * A channel or LiveView whose own module did not change, but that holds a changed struct, gets
   struct migration only.
 * The transport process of a websocket (where `UserSocket` assigns live) is not a channel: on
-  Bandit list Bandit.DelegatingHandler in `carriers`; on Cowboy it is not reached.
+  Bandit list Bandit.DelegatingHandler in `carriers`; on Cowboy it is not reached. A Cowboy
+  connection process reports the initial call `{:cowboy_clear, :connection_process, 4}` (or
+  `:cowboy_tls`), and `carriers` only match `{Module, :init, 1}`, so listing a Cowboy module
+  there does nothing. Whether `:sys.replace_state/2` on a `cowboy_websocket` process would reach
+  the handler state was not tested. On Cowboy, keep the transport-level state free of structs
+  whose fields change (or read new fields with defaults), and put per-connection state that must
+  follow the code in the channel processes.
 * Checked against the Phoenix 1.8 and LiveView 1.2 sources (`Phoenix.Channel.Server.code_change/3`,
   `Phoenix.LiveView.Channel.code_change/3`). Hotcode's tests run stand-ins with the same initial
   call, state shape and forwarding, not Phoenix itself.
@@ -352,6 +378,11 @@ rows. A table you already have is registered with `Hotcode.Table.adopt(table, My
 * The assigns of a LiveComponent, and the assigns of a channel or LiveView without a
   `code_change/3` beyond their structs (see
   [Phoenix channels and LiveViews](#phoenix-channels-and-liveviews)).
+* Closures. A closure in a migrated state keeps pointing at the module version that made it and
+  raises `:badfun` once that version is purged (at the next deploy of its module). The plan
+  reports those it finds in the states it reads as `:closure_in_state`, with a path such as
+  `state.callbacks.0`; replace them with `&Mod.fun/n` or `{M, F, A}` before the next deploy of
+  that module, or set `config :hotcode, block_on_closure_in_state: true` to refuse such deploys.
 
 What to do instead:
 

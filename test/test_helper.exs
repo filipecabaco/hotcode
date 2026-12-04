@@ -21,4 +21,4 @@ if not cluster? and System.get_env("HOTCODE_REQUIRE_CLUSTER") do
           "and HOTCODE_REQUIRE_CLUSTER is set"
 end
 
-ExUnit.start(exclude: [:docker, :known_bug | if(cluster?, do: [], else: [:cluster])])
+ExUnit.start(exclude: [:docker, :known_bug, :bench | if(cluster?, do: [], else: [:cluster])])

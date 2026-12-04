@@ -149,9 +149,8 @@ defmodule Hotcode.Patch do
   defp split_allowed(names, _by_name, []), do: {names, []}
 
   defp split_allowed(names, by_name, prefixes) do
-    Enum.split_with(names, fn name ->
-      Hotcode.Trust.module_allowed?(by_name[name].module, prefixes)
-    end)
+    allowed? = Hotcode.Trust.module_allowed_fun(prefixes)
+    Enum.split_with(names, fn name -> allowed?.(by_name[name].module) end)
   end
 
   # A left-out module that is a protocol implementation (the beam says so: Elixir persists

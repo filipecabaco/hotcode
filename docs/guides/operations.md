@@ -24,6 +24,8 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `carriers` | `[]` | modules **outside** `allowed_prefixes` whose processes hold *your* structs and should be struct-migrated too (processes running your own code are found automatically) |
 | `hosts` | `[]` | libraries that host your behaviour, so a deploy changing your module reaches their processes: `GenStage` and `:gen_event` (built in), `{Host, mod_key}`, `{Host, mod_key, state_key}` or `{Host, {M, F}}`. See [State migration](state-migration.md#behaviours-hosted-by-a-library) |
 | `hooks` | `[]` | modules implementing `Hotcode.Hook` |
+| `block_on_closure_in_state` | `false` | `true`: a closure of a patched module found in the state of a process the deploy touches is a block (`:closure_in_state`), not a warning. See [Troubleshooting](troubleshooting.md#analyzer-findings) |
+| `struct_scan` | `[concurrency: 16, suspend_concurrency: 1, timeout_ms: 300]` | how a deploy reads states and suspends processes: states read at the same time, suspensions at the same time (1: one after the other), the `:sys.get_state` timeout per process (a process slower than that counts as a holder and is suspended); `max_processes: n` refuses in the plan a struct scan that would read more states (`:struct_scan_limit`) and caps the states read for closures; `only: [MyApp.Session, "MyAppWeb.*"]` reads, for a changed struct, only processes whose initial-call module matches. See [Struct scan at scale](#struct-scan-at-scale) |
 | `health_check` | none | `{module, function, args}` returning `:ok`/`true` or `{:error, _}`, run on each upgraded node |
 | `settle` | `0` | ms to wait before the health check |
 | `node_timeout` | `600_000` | ms to wait for one node during a rollout |
@@ -145,6 +147,41 @@ config :hotcode, hooks: [MyApp.HotHooks]
 too (the safe reading). `after_deploy/1`, `after_rollback/1` and `after_app_restart/1` are
 notifications: if one raises, it is ignored and the deploy stands.
 
+The `after_deploy/1` report carries `version`, `changed`, `new` (modules the patch added),
+`removed`, `processes`, `migrated`, `lingering`, `warnings` and `supervision`; the
+`after_rollback/1` report carries `rolled_back`, `to`, `modules` (what the undo touched) and
+`unloaded` (the modules the undone patch had added).
+
+A registry of modules (every module implementing a behaviour, a plugin or connector list) built
+from `Application.spec(app, :modules)` misses modules a patch adds: a hot deploy does not change
+the `.app` file. Build it from `Hotcode.Loader.modules/1` and rebuild it when the module set
+changes:
+
+```elixir
+defmodule MyApp.Connectors do
+  def all do
+    modules =
+      if Process.whereis(Hotcode.Loader),
+        do: Hotcode.Loader.modules(:my_app),
+        else: Application.spec(:my_app, :modules)
+
+    for mod <- modules, Code.ensure_loaded?(mod), MyApp.Connector in behaviours(mod), do: mod
+  end
+
+  defp behaviours(mod), do: mod.module_info(:attributes) |> Keyword.get_values(:behaviour) |> List.flatten()
+end
+
+# in the hook module
+@impl true
+def after_deploy(%{new: new, removed: removed}) when new != [] or removed != [],
+  do: :persistent_term.put(MyApp.Connectors, MyApp.Connectors.all())
+
+def after_deploy(_report), do: :ok
+
+@impl true
+def after_rollback(_report), do: :persistent_term.put(MyApp.Connectors, MyApp.Connectors.all())
+```
+
 `examples/pulse` configures one (`lib/pulse/hooks.ex`): its `before_deploy/1` vetoes every
 deploy while a maintenance flag file exists (`{:error, :maintenance_window}`, v8 is refused that
 way and deployed once the flag is gone), and its `after_deploy/1` and `after_rollback/1` log
@@ -244,6 +281,67 @@ def after_deploy(_report), do: Oban.resume_queue(queue: :exports, local_only: tr
 ```
 
 A job that runs for hours is better split into steps than waited for.
+
+## Struct scan at scale
+
+When a patch changes a struct, the plan and the deploy look for the processes that hold it: every
+process whose initial call is a module under `allowed_prefixes` has its state read with
+`:sys.get_state` (no suspension), and those that hold the struct, or do not answer in
+`timeout_ms`, are suspended with the processes of the changed modules, migrated, and resumed. The
+same reads serve the closure check (`:closure_in_state`). A deploy reads twice (its plan, then
+the processes to suspend), so its time includes two scans.
+
+Measured with `mix test --only bench test/struct_scan_bench_test.exs` on an Apple M5 Pro (18
+schedulers), OTP 29, Elixir 1.20. The holders are `GenServer`s whose state holds the struct;
+"busy" holders handle one 2 ms message after another, so the run queue holds about as many
+processes as there are holders. "schedulers" is the busy share of all schedulers, dirty ones
+included, so 50% is the ceiling here; "ticker" is the longest delay a process waiting 1 ms saw.
+
+| scenario | plan | deploy | memory during the deploy | ticker |
+|---|---|---|---|---|
+| 20 000 idle holders, 100-element payload, defaults | 0.19 s | 0.58 s (rollback 0.41 s) | +22 MB | 2 ms |
+| same, `concurrency: 64` | 0.21 s | | | 2 ms |
+| same, `suspend_concurrency: 64` | | 0.71 s (rollback 0.51 s) | +60 MB | 2 ms |
+| same, `only:` matching none of them | 0.07 s | | | 2 ms |
+| same, `max_processes: 1000` (refused, nothing read) | 0.07 s | | | 2 ms |
+| 500 busy holders, 10 000-element payload, defaults | 3.4 s | 9.0 s | +147 MB | 21 ms |
+| same, `concurrency: 64, suspend_concurrency: 64` | 3.4 s | 8.2 s | +97 MB | 10 ms |
+| 5 000 busy holders, 10 000-element payload, defaults | 334 s | not measured | | 91 ms |
+| same, `concurrency: 256` | more than 15 minutes, stopped | | | |
+
+What the numbers say:
+
+* Idle processes are cheap: 20 000 reads take a fifth of a second, and a full deploy with
+  sequential suspension well under a second. Before this measurement the scan tested every
+  process against `allowed_prefixes` by rebuilding the set of core modules each time, which took
+  1.1 of the 1.3 seconds of the same plan; it is now computed once per scan.
+* On saturated schedulers the cost is the run queue, not the number of reads in flight: each read
+  and each suspension waits for the target to be scheduled, and so do the loader and its read
+  tasks, which wait behind the same busy processes. More concurrency did not help (at 5 000 busy
+  processes it made the plan slower). A process that does not answer in `timeout_ms` is treated as
+  a holder and suspended, which waits for it again.
+* Parallel suspension saves little: once a process is suspended it only answers system messages,
+  so migration is fast; the time goes into reaching each process the first time.
+
+The settings (`config :hotcode, struct_scan: [...]`):
+
+* `only: [MyAppWeb.UserSocket, "MyApp.Sessions.*"]`: for a struct change, read only processes
+  whose initial-call module matches (module names or `allowed_prefixes`-style prefixes). The
+  cheapest way to keep tens of thousands of unrelated processes out of the scan. A process whose
+  own module is in the patch is always reached. A holder left out keeps the old struct shape under
+  the new code: list every module whose processes can hold the struct.
+* `max_processes: n`: the plan refuses (`:struct_scan_limit`, a block) a struct scan that would
+  read more than `n` states, before reading any, and reads at most `n` states of the processes the
+  deploy suspends anyway when looking for closures (`:closure_scan_sampled`). Use it so that a
+  deploy on an unexpectedly large node stops with a reason instead of stalling.
+* `concurrency` (default 16) and `timeout_ms` (default 300): reads in flight and the time a
+  process has to answer. Raising either helps only when the node has idle schedulers.
+* `suspend_concurrency` (default 1, one after the other): suspensions in flight. All or none, as
+  with one at a time.
+
+On a node whose run queue is long (`:erlang.statistics(:run_queue)` in the thousands), do not
+deploy a struct change that reaches the busy processes: wait for a quieter moment, narrow it with
+`only:`, or ship it with a restart.
 
 ## Clusters
 

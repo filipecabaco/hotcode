@@ -71,7 +71,7 @@ defmodule Hotcode.SkillAuditTest do
     """,
     "lib/fix/router.ex" => """
     defmodule Fix.Router do
-      use Francis
+      use Fix.Web
 
       ws("/live", fn :join, socket -> {:reply, "hi", socket} end)
     end
@@ -243,12 +243,11 @@ defmodule Hotcode.SkillAuditTest do
     report = json(dir, ["--exclude", "vendor_skip"])
 
     expected = %{
-      "francis_router_is_app" => [{"lib/fix/router.ex", 1}],
       "application_callback" => [{"lib/fix/application.ex", 1}],
       "app_start_side_effect" => [{"lib/fix/application.ex", 9}],
       "inline_root_supervisor" => [{"lib/fix/application.ex", 11}],
       "closure_kept" => [{"lib/fix/application.ex", 10}, {"lib/fix/worker.ex", 10}],
-      "francis_handler_closure" => [{"lib/fix/router.ex", 4}],
+      "handler_closure" => [{"lib/fix/router.ex", 4}],
       "telemetry_closure" => [{"lib/fix/worker.ex", 5}],
       "logger_closure" => [{"lib/fix/worker.ex", 6}],
       "local_loop" => [{"lib/fix/loop.ex", 4}],
@@ -291,7 +290,7 @@ defmodule Hotcode.SkillAuditTest do
 
     # every finding carries its fix
     assert Enum.all?(report["findings"], &(is_binary(&1["fix"]) and &1["fix"] != ""))
-    assert report["summary"]["block"] == 1
+    assert report["summary"]["block"] == 0
   end
 
   test "skips comments, docs, strings, deps/, test/ and --exclude", %{dir: dir} do
@@ -338,11 +337,11 @@ defmodule Hotcode.SkillAuditTest do
     assert snapshot(dir) == before
 
     assert out =~ "DEPLOYMENT SHAPE"
-    assert out =~ "[block] francis_router_is_app"
+    assert out =~ "[warn] handler_closure"
     assert out =~ "lib/fix/loop.ex:4"
     assert out =~ "scale to zero without a volume"
     assert out =~ ~s("Fix" does not match FixWeb)
-    assert out =~ ~r/SUMMARY: 1 block, \d+ warn, \d+ info/
+    assert out =~ ~r/SUMMARY: 0 block, \d+ warn, \d+ info/
   end
 
   test "a missing directory is a usage error" do

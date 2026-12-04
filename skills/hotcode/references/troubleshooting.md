@@ -43,10 +43,16 @@ mix hotcode.deploy TARGET --key K --dry-run
 | `:no_rollback_binary` | the node's beams on disk differ from what is loaded (a dev node deploying from its own `_build`): deploy from another build directory, or restart the node onto a known release |
 | `:self_upgrade` | Hotcode itself changed: upgrade it with a normal release |
 | `:unloadable` | usually an OTP mismatch |
+| `:closure_in_state` (only with `block_on_closure_in_state: true`) | a process the deploy touches keeps a closure of a patched module (`path` says where). Change the code that stores it to `&Mod.fun/n` or `{M, F, A}` in a release, or restart those processes first; do not turn the option off to get through |
+| `:struct_scan_limit` | a struct change would read more process states than `struct_scan: [max_processes: n]`. Propose `struct_scan: [only: [...]]` naming the modules whose processes can hold the struct, or ship the struct change with a release; raising the limit is the human's call |
 
 Warnings to read and report, not to silence: `:elixir_mismatch`, `:build_env` (not
 `MIX_ENV=prod`), `:removed_exports` (check job args, messages in flight and config MFAs for the
-removed functions), `:protocol_impl_not_shipped`, `:supervisor`, `:dependency_bump`.
+removed functions), `:protocol_impl_not_shipped`, `:supervisor`, `:dependency_bump`,
+`:closure_in_state` (a closure of a patched module kept in a process state: it raises `:badfun`
+after the next deploy of that module; fix the storing code before then), `:cross_node_contract`
+(a function the patch removes or adds is called on other nodes: during a roll that call gets
+`:undef`; plan three releases), `:closure_scan_sampled` (only part of the processes were read).
 
 A signed `--force` overrides any block. Never add it. Only the human may, after reading why.
 

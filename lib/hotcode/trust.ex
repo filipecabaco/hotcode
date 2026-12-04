@@ -415,6 +415,21 @@ defmodule Hotcode.Trust do
   """
   def module_allowed?(mod, prefixes), do: not denied?(mod, prefixes, core_modules())
 
+  @doc false
+  # `module_allowed?/2` as a function of the module, with the core module set read once: for
+  # callers that test many modules (the loader's struct scan looks at every process)
+  def module_allowed_fun(prefixes) do
+    core = core_modules()
+    fn mod -> not denied?(mod, prefixes, core) end
+  end
+
+  @doc false
+  # whether `mod` matches one of `prefixes` (the `allowed_prefixes` syntax), nothing else
+  def prefix_allowed?(mod, prefixes) do
+    name = module_name(mod)
+    Enum.any?(prefixes, &prefix_match?(name, &1))
+  end
+
   defp denied?(mod, prefixes, core) do
     name = module_name(mod)
 

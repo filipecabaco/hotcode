@@ -101,7 +101,8 @@ Not a fit, or not yet:
 The ones that matter most:
 
 * An `fn` kept in state, ETS or a message fails with `:badfun` after the second deploy that
-  replaces its module.
+  replaces its module. The dry run reports those in the states of the processes a deploy
+  touches.
 * Plain `:ets.new/2` tables, `Agent`, `Task` and plain `spawn` loops are not migrated.
 * Nodes on different releases must understand each other's messages. A message format change
   takes three releases.

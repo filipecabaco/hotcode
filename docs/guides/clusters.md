@@ -92,6 +92,34 @@ The only order that works is **expand, then contract**, in three releases:
 It is the same shape as the supervisor child you add in one deploy and use in the next, and the
 Postgres migration you expand before the code that needs it.
 
+### Calls whose target a patch changes
+
+A remote call is a contract too. A function the patch removes (or whose arity it changes) is
+still called by the nodes on the old release; a function it adds is not there yet on them. The
+plan (`--dry-run`, the preflight of a roll, every deploy) reads the compiled code of the app
+(the modules loaded under `allowed_prefixes` and the patch itself) for calls to other nodes with
+a literal module and function, and reports each one whose target changes as
+`:cross_node_contract`, a warning:
+
+```elixir
+# release 1, still running on the nodes not yet upgraded
+def total(node, id), do: :erpc.call(node, MyApp.Cart, :total, [id])
+
+# the patch changes MyApp.Cart.total/1 to total/2: the plan says
+# [warn] MyApp.Remote calls MyApp.Cart.total/1 on other nodes (erpc:call/4) and this patch
+#        removes it: while the roll runs, a node on the old release calling an upgraded one
+#        gets :undef. Change a cross-node contract in three releases: ...
+```
+
+Recognised: `:erpc.call/cast/multicall/multicast/send_request`, `:rpc.call/cast/multicall/
+async_call/block_call/eval_everywhere`, `Node.spawn` and `:erlang.spawn*` with a node, and
+`:gen_rpc.call/cast/async_call/multicall`. The arity is known when the argument list is a literal
+or built in place. Not seen, so still yours to check: an MFA held in a variable or in config
+(Quantum jobs, `{M, F, A}` options), job arguments, `GenServer.call({name, node}, msg)` (the
+message shape is the contract), and `Phoenix.PubSub` payloads. The fix is the same three releases:
+add the new function beside the old one (R1), switch the callers gated by
+`Hotcode.Cluster.applied?/1` (R2), remove the old function (R3).
+
 ## What the library provides
 
 ### 1. `requires`: the order, signed

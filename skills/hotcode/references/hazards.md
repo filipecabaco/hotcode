@@ -29,19 +29,10 @@ Terms used here:
   application that owns your listeners or sockets: it stops and starts that whole application.
   An application that another running application depends on is never restartable.
 * Stays restart-only: changes to `start/2`, `stop/1`, `prep_stop/1`, `config_change/3`.
-
-## francis_router_is_app
-
-* Find: `use Francis`.
-* Why: `use Francis` expands to `use Application` (checked in Francis 0.3.3 and 0.4). Every
-  Francis router module is therefore an Application callback, and every route edit is blocked
-  (`:application_callback`).
-* Fix today: there is no clean fix inside the app. Options, in order:
-  1. Accept that route modules are restart-only and hot-deploy only the modules they call
-     (keep route bodies one line long, delegating to `MyApp.Handlers.*`).
-  2. Use `--restart-app` plus `allow_app_restart` only if the Francis app is a separate OTP
-     application with no dependents (rare). It drops that application's connections.
-* Report this to the human as a blocker for Francis apps. It is listed in the library's gap list.
+* A library macro that expands to `use Application` makes the module using it an Application
+  callback too: check what a framework's `use` adds (`mix compile` then
+  `MyApp.Mod.module_info(:attributes)[:behaviour]`). Every edit to such a module is blocked
+  the same way; keep its body to one-line delegations to other modules.
 
 ## app_start_side_effect
 
@@ -76,10 +67,16 @@ Terms used here:
   Also check by reading: closures built in one module and stored by another (a `log_fn:` passed
   to a counter process), `configure: fn` given to `Postgrex.start_link` (Postgrex calls it on
   every reconnect), `Telemetry.Metrics` `tag_values:`/`keep:`/`measurement:` closures (kept by the
-  reporter), `ws`/`sse` handler `fn`s in Francis 0.4.
+  reporter), handler `fn`s given to a web or socket library that keeps them per connection
+  (see `handler_closure`).
 * Why: an `fn` and a local capture (`&helper/1`) point at the exact module version that built
-  them. After the second deploy that replaces that module, calling one raises `:badfun`. Nothing
-  reports it: a process holding a fun does not keep old code alive.
+  them. After the second deploy that replaces that module, calling one raises `:badfun`. A
+  process holding a fun does not keep old code alive, so the purge does not see it.
+* At deploy time the plan (and `--dry-run`) reads the states of the processes the deploy touches
+  and reports each closure defined in a patched module as `:closure_in_state` (warn; a block
+  with `config :hotcode, block_on_closure_in_state: true`), with the process, the module and a
+  path into the state (`state.callbacks.0`). It does not look in processes the deploy does not
+  touch, ETS or `persistent_term`: the text search above is still needed.
 * Fix: store an external capture (`&MyApp.Mod.fun/2`, also `&__MODULE__.fun/2`) or an MFA tuple
   (`{MyApp.Mod, :fun, extra_args}` called with `apply/3`). `& &1` becomes `&Function.identity/1`.
   A closure used on the spot (`Enum.map(xs, fn ...)`, `Repo.transaction(fn ...)`) is fine.
@@ -107,14 +104,18 @@ Terms used here:
 * Fix: `{&__MODULE__.filter/2, extra}`. Credo `HC0013` finds the `:logger` calls; `HC0012`
   finds `sni_fun:`/`verify_fun:` closures.
 
-## francis_handler_closure
+## handler_closure
 
-* Find: `ws("/path", fn` and `sse("/path", fn`.
-* Why: in Francis 0.4 `Francis.Websocket.upgrade/3` keeps `handler: handler` in each connection
-  process state and calls `state.handler.(...)`. A `fn` there goes stale after the second deploy
-  of the router module, and every open socket crashes on its next event. Check your version:
-  read `deps/francis/lib/francis/websocket.ex` and look for `handler:` in the state.
+* Find: `ws("/path", fn`, `sse("/path", fn`, `socket("/path", fn`, `on("event", fn`,
+  `subscribe("topic", fn`, `register("name", fn`.
+* Why: a library that registers a handler often keeps the function: in each connection
+  process's state (a websocket or SSE handler), or in a registry process. A `fn` there goes stale
+  after the second deploy of the module that wrote it, and every open connection crashes on its
+  next event. Read the library's code for where the handler ends up (`handler:` in a connection
+  state, a registry table).
 * Fix: pass an external capture: `ws("/live", &MyApp.LiveSocket.handle/2)`.
+* At deploy time, `:closure_in_state` reports it if the process keeping it is one the deploy
+  touches (its module changes, or it holds a changed struct).
 
 ## local_loop
 
@@ -269,10 +270,13 @@ Terms used here:
   host with a map state: `{Host, :mod_key, :state_key}`. Otherwise `{Host, {MyApp.Hosts, :read}}`
   where `read/1` gets the host's state and returns the user module, `{module, state}` or `nil`.
   Hosts are matched on the initial call `{Host, :init, 1}`.
-* Limits: Broadway has no built-in entry and runs no `code_change/3` of yours. A `gen_statem`
-  host (Postgrex replication connections) is not built in and not covered by Hotcode's tests:
-  a `{Host, {M, F}}` reader receives `{state_name, data}`; your `code_change` runs only if the
-  host's own `code_change/4` calls it. Say so to the human; do not claim it works.
+* `gen_statem` hosts (Postgrex replication connections, protocol libraries) are listed the same
+  way: `{Host, mod_key, state_key}` reads the keys from `data` of the `{state_name, data}` state,
+  a `{Host, {M, F}}` reader receives the whole tuple. The processes are suspended and their
+  structs migrated; your code change runs only if the host's `code_change/4` calls it
+  (Hotcode's test uses such a forwarding host). `Postgrex.ReplicationConnection` has no
+  `code_change/4`: no code change of yours runs there. Say so to the human.
+* Limits: Broadway has no built-in entry and runs no `code_change/3` of yours.
 
 ## gen_statem
 
@@ -307,11 +311,15 @@ Terms used here:
 
 ## module_registry
 
-* Find: `:application.get_key(app, :modules)`, `Application.spec(app, :modules)`.
-* Why: a hot deploy does not change the `.app` file. A module added by a patch is not in that list,
-  so a registry built from it misses the new module.
-* Fix: rebuild the registry in `after_deploy/1` from `:code.all_loaded()` filtered by prefix and
-  behaviour, not from the `.app` list.
+* Find: `:application.get_key(app, :modules)`, `Application.spec(app, :modules)`, and caches of
+  "every module implementing X" in `persistent_term` or ETS built from them.
+* Why: a hot deploy does not change the `.app` file (the application controller keeps the list
+  read at boot, and replacing it would reset the application's env). A module added by a patch is
+  not in that list, so a registry built from it misses the new module.
+* Fix: build the list from `Hotcode.Loader.modules(:my_app)` (the `.app` modules plus those
+  patches added, minus those they removed) and rebuild the registry in `after_deploy/1` when
+  `report.new` or `report.removed` is not empty, and in `after_rollback/1` (`report.unloaded`).
+  Without Hotcode running (tests), fall back to `Application.spec/2`.
 
 ## dynamic_children
 
@@ -332,6 +340,10 @@ Terms used here:
   `Hotcode.Cluster.applied?("r1")` and built with `--requires r1 --version r2`. R3: drop the old
   clause. `applied?/1` needs Erlang distribution; without it, gate on a capability your nodes
   advertise, or deploy readers everywhere before writers.
+* At deploy time the plan reports `:cross_node_contract` (warn) for each function the patch
+  removes or adds that the app's code calls on other nodes with a literal module and function
+  (`:erpc`, `:rpc`, `Node.spawn`, `:gen_rpc`). Calls through variables, MFAs in config and
+  message shapes are not seen.
 
 ## jobs
 

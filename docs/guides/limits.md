@@ -8,11 +8,21 @@ around, with code, are in [How it works](how-it-works.md#pitfalls-it-does-not-so
 
 * OTP or Elixir upgrades.
 * Changes to Hotcode itself.
-* Replacing a loaded NIF or `@on_load` module, and `Application.start/2` changes, unless the
-  application may be restarted in place (never a core application, or one that others depend
+* Replacing a loaded NIF or `@on_load` module, and any change to a module with the
+  `Application` behaviour (blocked as `:application_callback`, whichever function changed: the
+  behaviour is read per module; a library macro that expands to `use Application` counts), unless
+  the application may be restarted in place (never a core application, or one that others depend
   on). See [In-place application restart](restart-free.md#in-place-application-restart). A new
   NIF module needs no restart
   ([NIFs](restart-free.md#nifs-ship-a-new-module-beside-the-old-one)).
+* No patch changes an application's `.app` file: `Application.spec(app, :modules)` and
+  `:application.get_key(app, :modules)` keep the boot-time list, without the modules a patch
+  added. Replacing the list through the application controller
+  (the call release upgrades make, `change_application_data` of `:application_controller`) also
+  rewrites the application's environment from the `.app` file and `sys.config`, dropping values
+  set at runtime, so Hotcode does not do it. `Hotcode.Loader.modules/1` gives the list with
+  hot-added modules, and the `after_deploy/1` report lists `new` and `removed` modules (see
+  [Hooks](operations.md#hooks)).
 * A dependency bump cannot change an application's `.app` file or `priv/`. The node keeps
   reporting the version it booted with (Hotcode tracks the deployed one), and a rolling restart
   brings it onto the new `mix.lock`. See [Dependency bumps](operations.md#dependency-bumps).
@@ -64,9 +74,13 @@ release does not contain. Use it to veto, for example while a long backfill is s
 
 ## Not detected
 
-* Funs stored in state, ETS or `persistent_term` that point at replaced code fail with `badfun`
-  after the second deploy that replaces their module. Hotcode keeps one displaced version until
-  the next deploy.
+* Funs stored in ETS, `persistent_term`, messages, timers, or in the state of a process the
+  deploy does not touch, that point at replaced code fail with `badfun` after the second deploy
+  that replaces their module. Hotcode keeps one displaced version until the next deploy. In the
+  states of the processes a deploy does touch (their module changes, or they hold a changed
+  struct), the plan finds them and reports `:closure_in_state`; the walk of one state stops after
+  24 levels or 20 000 terms, and when `struct_scan: [max_processes: n]` caps the number of states
+  read.
 * Plain ETS tables are not migrated. A `Hotcode.Table` is (see
   [state migration](state-migration.md#ets-tables)).
 * A plain `spawn` loop never leaves the code it started on.
@@ -74,12 +88,18 @@ release does not contain. Use it to veto, for example while a long backfill is s
   `code_change/3` (see [state migration](state-migration.md#phoenix-channels-and-liveviews)), and
   the assigns of a LiveComponent.
 * Messages between nodes must be compatible across two versions during a roll. A message format
-  change takes three releases (see [Clusters](clusters.md)).
+  change takes three releases (see [Clusters](clusters.md)). The plan reports remote calls to a
+  function the patch removes or adds only when the module and function are literal atoms
+  (`:cross_node_contract`); not MFAs in variables, config or job args, and not message shapes.
 
 ## Implementation limits
 
 * Only `gen_server`, `gen_statem` and supervisors started with `proc_lib` are migrated. `Agent`
   and `Task` are skipped on purpose.
+* A struct change reads the state of every process under `allowed_prefixes` (16 at a time) to
+  find its holders. On a node with tens of thousands of such processes, or with saturated
+  schedulers, that and the suspension take seconds to minutes: numbers and settings in
+  [Operations](operations.md#struct-scan-at-scale).
 * Rollback needs the old binary, which the VM does not keep. If Hotcode cannot prove that the
   binary it has is what is loaded, the deploy is blocked.
 * An in-place application restart keeps statically supervised `gen_*` workers with safe state.

@@ -15,10 +15,20 @@ defmodule Hotcode.Analyzer do
   | `:self_upgrade` | block | the loader cannot replace itself while running |
   | `:nif` | block, warn if the module is new | replacing a NIF library is unsafe (processes die on purge); a NEW module replaces nothing |
   | `:on_load` | block, warn if the module is new | `@on_load` runs on every load; same distinction |
-  | `:application_callback` | block | `Application.start/2` does not run again, so the change would not apply |
+  | `:application_callback` | block | the module has the `Application` behaviour (any function of it changed): `Application.start/2` does not run again, so the change would not apply |
   | `:dependency_bump` | info, warn (pre-release) | an application changes version by semver patch/minor, see `Hotcode.Semver` |
   | `:major_bump` | block, warn if the signers accepted it | a major bump, a downgrade or a non-semver version of an application: breaking by contract |
   | `:supervisor` | warn | its running children are reconciled after the deploy (`Hotcode.Supervision`), or only reported with `supervision: :report` |
+
+  The plan (`Hotcode.Loader.plan/1`, a dry run, every deploy) adds findings that need the running
+  node:
+
+  | code | severity | why |
+  |---|---|---|
+  | `:closure_in_state` | warn, block with `block_on_closure_in_state: true` | a process the deploy touches keeps a closure defined in a patched module (`Hotcode.Closures`): `:badfun` once that version is purged. Extra keys: `process`, `processes`, `path`, `closure_module` |
+  | `:closure_scan_sampled` | info | `struct_scan: [max_processes: n]` capped the states read for closures |
+  | `:struct_scan_limit` | block | a struct change would read more states than `struct_scan: [max_processes: n]` |
+  | `:cross_node_contract` | warn | the app calls, on other nodes, a function the patch removes or adds (`Hotcode.CrossNode`). Extra keys: `caller`, `function`, `change` |
   """
 
   @doc """

@@ -163,6 +163,34 @@ loaded; it cannot make the node load something else. After a hot deploy, the rel
 no longer describes the nodes: build the next patch against a node, or bake the patch into the
 next release and save its manifest.
 
+### Several environments, several images
+
+Teams often build staging and production separately: `MIX_ENV=staging` and `MIX_ENV=prod`, or
+the same `MIX_ENV` with different `config/*.exs` overlays. The beams then differ: everything read
+at compile time (`Application.compile_env`, `@attr Application.get_env(...)`, `Mix.env()`) is
+compiled in. A patch is therefore per environment:
+
+* build one patch per environment, each against that environment's manifest (or a node of it),
+  with that environment's `MIX_ENV` and config; never reuse the staging patch for production;
+* bind each to its own `audience` (from that environment's manifest, or `--audience` at build
+  time): a node refuses an envelope for another audience (`:wrong_audience`), so a staging patch
+  cannot land on production by mistake, and the staging keys can differ;
+* the manifest records `MIX_ENV`, the release and the `audience`; `hotcode describe
+  manifest.json` shows them, and a patch built in another `MIX_ENV` than `prod` is reported by the
+  node as `:build_env` (a warning: a staging node built with `MIX_ENV=staging` sees it on every
+  patch, which is expected there).
+
+```bash
+for env in staging prod; do
+  MIX_ENV=$env mix hotcode.build --manifest manifests/$env.json --out patch-$env.hcp --json
+done
+hotcode sign patch-prod.hcp --key env:HOTCODE_KEY_PROD --yes   # each with its own keys
+```
+
+What staging proves is the source change and its state migration, not the production beams:
+keep compile-time differences between environments small, and run the dry run against a
+production node before pushing.
+
 ## Exit codes and `--json`
 
 Every command, `mix hotcode.*` or `hotcode`, exits with a code that says what happened

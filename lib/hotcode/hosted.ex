@@ -20,6 +20,13 @@ defmodule Hotcode.Hosted do
     * `{Host, {M, F}}`: `M.F(host_state)` returns the user module, `{user_module,
       user_state}`, or `nil`
 
+  A `gen_statem` host (a `Postgrex.ReplicationConnection`, say) is matched the same way, on
+  `{Host, :init, 1}`. Its state as `:sys.get_state/1` returns it is `{state_name, data}`: the
+  `{Host, mod_key}` and `{Host, mod_key, state_key}` entries read the keys from `data` when it
+  is a map, and a `{Host, {M, F}}` reader receives the whole tuple. `:sys.change_code/4` runs the
+  host's `code_change/4`; the user module's code change runs only if the host's calls it (a host
+  without `code_change/4` keeps its state as is: struct migration still runs).
+
   For a `gen_server`-based host the user's `code_change/3` only runs if the HOST's
   `code_change/3` calls it (GenStage does). Without a user state (`{Host, mod_key}`, or a
   function returning only the module), the rollback pre-flight of a `Hotcode.Versioned` user
@@ -74,16 +81,18 @@ defmodule Hotcode.Hosted do
   end
 
   defp host_user_state(pid, mod, reader, timeout) do
-    with {:ok, state} <- get_state(pid, timeout) do
-      case for({^mod, user_state} <- read(reader, state), do: user_state) do
-        [:unknown | _] -> :unknown
-        [user_state | _] -> {:ok, user_state}
-        [] -> :unknown
-      end
-    else
-      _ -> :unknown
+    case get_state(pid, timeout) do
+      {:ok, state} ->
+        first_user_state(for({^mod, user_state} <- read(reader, state), do: user_state))
+
+      _ ->
+        :unknown
     end
   end
+
+  defp first_user_state([:unknown | _]), do: :unknown
+  defp first_user_state([user_state | _]), do: {:ok, user_state}
+  defp first_user_state([]), do: :unknown
 
   # The socket is what Phoenix hands to the user's code_change/3: the channel server's whole
   # state (a `Phoenix.Socket`), or the `:socket` of the LiveView channel's state.
@@ -241,6 +250,9 @@ defmodule Hotcode.Hosted do
         []
     end
   end
+
+  # a gen_statem host: `:sys.get_state/1` answers `{state_name, data}`, the keys are in data
+  defp read({:keys, _, _} = reader, {_state_name, %{} = data}), do: read(reader, data)
 
   defp read({:fun, m, f}, state) do
     case apply(m, f, [state]) do

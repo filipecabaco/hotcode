@@ -3,4 +3,5 @@ defmodule Hotcode.DoctestTest do
 
   doctest Hotcode.Hash
   doctest Hotcode.StructMigrator
+  doctest Hotcode.Closures
 end

@@ -99,7 +99,7 @@ The hazards, each detailed in `references/hazards.md` (detection, cause, fix):
 | `:persistent_term.put` (often in `start/2`) | never migrated or re-run | version the key or re-put in `after_deploy/1` | hot |
 | side effects in a Supervisor `init/1` | `init/1` runs again on deploy: named table exists, new tids restart children | move into an owner worker | restart-only until moved |
 | `Application.start/2` side effects, inline child list | `start/2` never runs again | owner processes, a `MyApp.Supervisor` module | restart-only |
-| any module with `use Application` (incl. every `use Francis` router) | every change to it is blocked (`:application_callback`) | keep it tiny | restart-only |
+| any module with `use Application`, or a library `use` that expands to it | every change to it is blocked (`:application_callback`) | keep it tiny | restart-only |
 | NIF, `@on_load`, Rustler | replacing it is blocked | new module beside the old, facade switch | restart-only otherwise |
 | port or OS process owned by a process | dies with its owner | never swap or restart the owner | hot, in place only |
 | `defimpl` of a stdlib or dependency protocol, `@derive Jason.Encoder` | not shipped (`:protocol_impl_not_shipped`) | ship with a release | restart-only |
@@ -109,8 +109,8 @@ The hazards, each detailed in `references/hazards.md` (detection, cause, fix):
 | GenStage, Broadway, `gen_event`, Postgrex replication, Ranch/ThousandIsland handlers, `gen_statem` | found under the library's module: no `code_change`, no struct migration | `hosts:` entry; `code_change/4` by hand for `gen_statem` | hot, partly untested |
 | Phoenix channels and LiveViews | their `code_change/3` runs on the socket (Phoenix forwards it); a new assign is not added without one; Cowboy transport state is not reachable | `use Hotcode.Versioned, vsn: N, gen_server: false` when assigns change, or read new assigns with defaults; Bandit: `carriers: [Bandit.DelegatingHandler]` | hot |
 | `terminate/2` closing sockets | a swap's client is dropped | check `Hotcode.Swap.swapping?/0` | hot |
-| registry from `Application.spec(app, :modules)` | new modules missing | rebuild from `:code.all_loaded()` in `after_deploy/1` | hot |
-| `:erpc`, `:rpc`, `gen_rpc`, `{name, node}` calls, PubSub payloads | mixed releases during a roll | three releases: readers, gated writers, cleanup | hot, sequenced |
+| registry from `Application.spec(app, :modules)` | new modules missing (the `.app` list never changes) | build from `Hotcode.Loader.modules(app)`, rebuild in `after_deploy/1` when `report.new` or `report.removed` is set | hot |
+| `:erpc`, `:rpc`, `gen_rpc`, `{name, node}` calls, PubSub payloads | mixed releases during a roll; the plan warns `:cross_node_contract` for literal remote calls to functions a patch removes or adds | three releases: readers, gated writers, cleanup | hot, sequenced |
 
 ## STEP 2: classify, then show the human
 
@@ -178,7 +178,13 @@ config :hotcode,
 * Cluster keys only if the nodes are connected: `expected_nodes`, `convergence`, `region`,
   `canary`, `canary_check`, `members_backend` (STEP 8).
 * Bandit WebSocket handlers holding your structs: `carriers: [Bandit.DelegatingHandler]`.
-  Hosted behaviours: `hosts: [GenStage, :gen_event]`.
+  Hosted behaviours: `hosts: [GenStage, :gen_event]` (a `gen_statem` host:
+  `{Host, :mod_key, :state_key}` or `{Host, {M, F}}`).
+* Thousands of processes under your prefixes (sockets, sessions): a struct change reads every
+  one's state and suspends the holders. Propose `struct_scan: [only: [MyAppWeb.UserSocket, ...],
+  max_processes: n]` and read the measured costs in `docs/guides/operations.md#struct-scan-at-scale`.
+* `block_on_closure_in_state: true` refuses a deploy while a touched process keeps a closure of a
+  patched module (`:closure_in_state`); propose it once the closures the audit found are fixed.
 
 Keys:
 
@@ -252,8 +258,11 @@ end
 * `mix hotcode.check --strict` runs the seventeen Credo rules (exit 16 on a finding). They miss:
   closures built in another module or passed through `Keyword.get(opts, :x, fn ...)` defaults,
   option names outside HC0012's `keys:` list, `sni_fun`/`verify_fun` set through variables,
-  Francis `ws`/`sse` handlers, changes to `use Application` modules, `.app` module registries,
-  `:protected` tables. The audit script covers those as leads.
+  handler `fn`s given to `ws`/`socket`/`on`-style registrations, changes to `use Application`
+  modules, `.app` module registries, `:protected` tables. The audit script covers those as
+  leads. At deploy time the plan adds `:closure_in_state` (closures of patched modules in the
+  states of the processes it touches) and `:cross_node_contract` (remote calls to functions the
+  patch removes or adds).
 * The tests do not cover a whole-release diff, signatures or the cluster: STEP 7 does.
 
 ## STEP 6: build, release, CI
@@ -350,7 +359,8 @@ Rules:
   and reviewable (dependency and config; each conversion; tests; CI).
 * Never claim a hot deploy works without running the tests and a `--dry-run` against a real node.
   If you could not run them, say so.
-* State what you could not verify (untested shapes: Cowboy transport state, `gen_statem` hosts,
-  IPv6 listeners, packed runtimes; anything the audit flagged that you did not read).
+* State what you could not verify (untested shapes: Cowboy transport state, a real
+  `Postgrex.ReplicationConnection` host, IPv6 listeners, packed runtimes; anything the audit
+  flagged that you did not read).
 * Read-only on infrastructure: do not deploy, restart or roll back anything unless the human
   asked for that action on that target.

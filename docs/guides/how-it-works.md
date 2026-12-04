@@ -69,6 +69,18 @@ The node works out what changes and what is risky, and may refuse (see
 [Troubleshooting](troubleshooting.md#analyzer-findings) for each finding). `--dry-run` stops
 here.
 
+The plan also reads, without suspending anything, the states of the processes step 5 will
+suspend and of the processes that may hold a changed struct (one `:sys.get_state` each, 16 at a
+time, 300 ms each; see [struct scan settings](operations.md#struct-scan-at-scale)). In those
+states it looks for closures defined in a patched module (`Hotcode.Closures`): such a closure
+raises `:badfun` once the version it points at is purged, so each one is reported as
+`:closure_in_state`, a warning (a block with `config :hotcode, block_on_closure_in_state:
+true`), with the process, the module and a path into the state (`state.callbacks.0`). The walk
+stops after 24 levels or 20 000 terms per state. And it reads the app's compiled code for calls
+to other nodes (`:erpc`, `:rpc`, `Node.spawn`, `:gen_rpc` with a literal module and function)
+whose target the patch removes or adds: `:cross_node_contract`
+(see [Clusters](clusters.md#calls-whose-target-a-patch-changes)).
+
 ### 3. Snapshot
 
 To roll back, the node needs the beam it is about to replace. The VM keeps no copy of a
@@ -257,8 +269,10 @@ Found by reviewing the engine against the BEAM's behaviour. Design around each o
   a module until the next deploy (one grace version, like the VM's own two), and purges it then.
   An `fn` or a local capture (`&helper/1`) in state, ETS, `:persistent_term`, a message or a timer
   works for one more deploy and raises `:badfun` after the next one that replaces its module. A
-  process holding one does not keep old code alive, so nothing reports it. Store
-  `&Mod.fun/arity` or `{mod, fun}`.
+  process holding one does not keep old code alive, so the purge does not see it. The plan
+  reports those it finds in the states of the processes the deploy touches
+  (`:closure_in_state`); closures in other processes, ETS, `:persistent_term`, messages and
+  timers are not looked for. Store `&Mod.fun/arity` or `{mod, fun}`.
 * **`:telemetry` handlers attached with a closure are detached,** at the first event after the
   second deploy of their module (telemetry logs it). Attach with `&Mod.handle/4`.
 * **A worker that traps exits must check `Hotcode.Swap.swapping?/0` in `terminate/2`.**
@@ -288,10 +302,13 @@ Found by reviewing the engine against the BEAM's behaviour. Design around each o
   run twice ([see restart-free](restart-free.md#when-others-call-the-process-you-swap)).
 * **A busy process is migrated, or the deploy fails.** A struct holder that does not answer
   `:sys.get_state` in 300 ms is treated as a holder (suspended, which waits for it), never
-  skipped. Suspension is sequential: every affected process stays suspended until the last is
-  migrated, so a caller using the default 5 s call timeout may give up meanwhile, and two
-  processes that call each other can make the deploy fail with `suspend_failed`. Deploy at a
-  quiet moment, and keep `carriers` narrow.
+  skipped. Suspension is sequential by default (`struct_scan: [suspend_concurrency: n]` runs n at
+  a time): every affected process stays suspended until the last is migrated, so a caller using
+  the default 5 s call timeout may give up meanwhile, and two processes that call each other can
+  make the deploy fail with `suspend_failed`. On a node whose schedulers are saturated every one
+  of those reads and suspensions waits in the run queue: measured costs and the settings are in
+  [Operations](operations.md#struct-scan-at-scale). Deploy at a quiet moment, and keep `carriers`
+  narrow.
 * **Hosted behaviours are not migrated unless their host is listed.** A process whose behaviour
   is hosted by a library (GenStage, Broadway, `gen_event`) is reported under the library's
   module, not yours: by default its `code_change/3` is not run and its state is not migrated.
@@ -312,8 +329,9 @@ Found by reviewing the engine against the BEAM's behaviour. Design around each o
   read when the patch is compiled. The analyzer warns about a build outside `MIX_ENV=prod`
   (`:build_env`); it cannot know what a module captured.
 * **Removed functions are warned about, not checked.** The analyzer lists the exports a changed
-  module drops (`:removed_exports`); an MFA in a job queue or a message in flight that names one
-  still fails with `undef`.
+  module drops (`:removed_exports`), and the remote calls to them it can read in the code
+  (`:cross_node_contract`); an MFA in a job queue, in config or in a message in flight that names
+  one still fails with `undef`.
 * **ETS** is handled by [`Hotcode.Table`](state-migration.md#ets-tables): create
   tables with it and the rows are migrated and the table survives its owner. A plain `:ets.new/2`
   table is neither, and is lost with a replaced process.

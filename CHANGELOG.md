@@ -11,6 +11,28 @@ and not yet run against a production fleet.
 
 ### Added
 
+- Closures held in state are reported before a deploy: the plan (`--dry-run`, the preflight,
+  every deploy) reads the states of the processes the deploy touches and reports each closure
+  defined in a patched module as `:closure_in_state` (warn), with the process, how many processes
+  share it, a path into the state (`state.callbacks.0`) and the closure's module.
+  `config :hotcode, block_on_closure_in_state: true` makes it a block. `Hotcode.Closures` walks a
+  term with bounds (24 levels, 20 000 terms). The struct scan's read of a state serves this check
+  too ([guide](docs/guides/how-it-works.md)).
+- Cross-node contracts: the plan reports `:cross_node_contract` (warn) for every function a patch
+  removes or adds that the app calls on other nodes with a literal module and function (`:erpc`,
+  `:rpc`, `Node.spawn`, `:gen_rpc`), read from the compiled code (`Hotcode.CrossNode`)
+  ([guide](docs/guides/clusters.md#calls-whose-target-a-patch-changes)).
+- `config :hotcode, struct_scan: [concurrency:, suspend_concurrency:, timeout_ms:,
+  max_processes:, only:]`: how many states are read and processes suspended at a time, the read
+  timeout, a cap that refuses a larger struct scan in the plan (`:struct_scan_limit`, block), and
+  a filter on the initial-call module of the processes read for a changed struct. Measured costs
+  in [Operations](docs/guides/operations.md#struct-scan-at-scale).
+- `Hotcode.Loader.modules/1`: an application's modules including those hot deploys added (the
+  `.app` list, which `Application.spec/2` reads, never changes). The `after_deploy/1` report
+  carries `new`; the `after_rollback/1` report carries `modules` and `unloaded`.
+- `gen_statem` hosts: the `{Host, mod_key}` and `{Host, mod_key, state_key}` entries of `hosts:`
+  read the keys from the `data` of a `{state_name, data}` state; tested with a host whose
+  `code_change/4` forwards to the hosted module.
 - Fleets that are not an Erlang cluster (`Hotcode.Fleet`, [guide](docs/guides/ci.md#a-fleet-that-is-not-an-erlang-cluster)):
   `hotcode push patch.hcp --targets FILE|-` (or `--target URL[=REGION]`, `--targets-cmd CMD`)
   surveys every node (status and dry run; nodes already on the release are skipped, so a rerun
@@ -256,6 +278,12 @@ and not yet run against a production fleet.
 
 ### Changed
 
+- The struct scan tests `allowed_prefixes` with the core-module set computed once per scan, not
+  once per process: a plan over 20 000 processes went from about 1.3 s to 0.2 s.
+- The audit script of the agent skill no longer names a web framework: `francis_router_is_app`
+  is gone (an edited `Application` module stays `application_callback`), and
+  `francis_handler_closure` is now `handler_closure`, any handler `fn` given to a `ws`, `sse`,
+  `socket`, `on`, `subscribe` or `register` call.
 - `Hotcode.Cluster.Members.lineage/0` judges "ahead" over the distinct `(version, history)` pairs
   instead of node by node: the same answer, without a cost quadratic in the number of nodes.
 - `Hotcode.Loader.status/0` also returns `region` and `spread`; the stack entry and `head` keep the

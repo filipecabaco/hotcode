@@ -72,6 +72,9 @@ locally in docker with `elixir scripts/matrix.exs` (all pairs) or `elixir script
   suites first. When you touch the loader, also run `elixir examples/pulse/demo.exs`.
 * The CI image test (`:docker`) is off by default: it needs a docker daemon and a node a
   container can reach (it serves TLS on all interfaces for the container): `mix test --include docker`.
+* The struct scan benchmark (`:bench`) is off by default and prints timings:
+  `mix test --only bench test/struct_scan_bench_test.exs`. Update the table in the operations
+  guide when its numbers move.
 * **Check that your test can fail.** A mutation check (remove the fix, see the test fail) has
   caught tests here that passed for the wrong reason more than once.
 * Never compare `System.monotonic_time/0` with zero: it can be negative.

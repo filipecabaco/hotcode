@@ -20,10 +20,6 @@ defmodule HotcodeAudit do
       {:warn, "Application callback module",
        "any change to this module is blocked (:application_callback); keep it tiny and move logic out, or ship it with a restart",
        true},
-    francis_router_is_app:
-      {:block, "use Francis: the router is the Application callback",
-       "every route edit is blocked (:application_callback); split the router from the Application or plan --restart-app",
-       true},
     app_start_side_effect:
       {:info, "side effect in Application.start/2",
        "runs once at boot; a hot deploy never re-runs it (use a Hotcode.Hook after_deploy/1 to redo it)",
@@ -43,9 +39,9 @@ defmodule HotcodeAudit do
     logger_closure:
       {:warn, "logger filter or handler given a closure or local capture",
        "pass &__MODULE__.filter/2 (external capture)", false},
-    francis_handler_closure:
-      {:warn, "Francis ws/sse handler written as fn",
-       "the fn is kept in every connection process: :badfun after the second deploy of the router; use &Mod.fun/2",
+    handler_closure:
+      {:warn, "handler registered as fn for a route, socket or event",
+       "a library that keeps it in each connection or in a registry calls it after the second deploy of this module: :badfun; pass &Mod.fun/n",
        false},
     local_loop:
       {:warn, "process loop that calls itself locally",
@@ -138,8 +134,8 @@ defmodule HotcodeAudit do
        false}
   }
 
-  @order ~w(francis_router_is_app application_callback app_start_side_effect inline_root_supervisor
-            closure_kept telemetry_closure logger_closure francis_handler_closure local_loop
+  @order ~w(application_callback app_start_side_effect inline_root_supervisor
+            closure_kept telemetry_closure logger_closure handler_closure local_loop
             plain_process supervisor_init_side_effect terminate_closes nif port_or_os_process
             ets_restricted ets_plain persistent_term protocol_impl compile_time_config
             external_resource priv_runtime process_dictionary agent hosted_behaviour gen_statem
@@ -428,8 +424,10 @@ defmodule HotcodeAudit do
       # closures kept
       closure_line(code) && f.(:closure_kept),
       Regex.match?(@child_closure, code) && f.(:closure_kept),
-      Regex.match?(~r/(?:^|[\s(])(ws|sse)\(?\s*"[^"]*"\s*,\s*fn\b/, raw) &&
-        f.(:francis_handler_closure),
+      Regex.match?(
+        ~r/(?:^|[\s(])(ws|sse|websocket|socket|subscribe|register|on)\(?\s*"[^"]*"\s*,\s*fn\b/,
+        raw
+      ) && f.(:handler_closure),
       if(telemetry_attach? and closure_in?(stmt.()), do: f.(:telemetry_closure)),
       if(logger_attach? and closure_in?(stmt.()), do: f.(:logger_closure)),
 
@@ -557,19 +555,14 @@ defmodule HotcodeAudit do
       text = Enum.map_join(own, "\n", &elem(&1, 2))
       head = Enum.find(lines, fn {n, _, _} -> n == mod.from end)
 
-      francis? = Regex.match?(~r/^\s*use Francis\b/m, text)
       app? = Regex.match?(~r/^\s*use Application\b|^\s*@behaviou?r\s+Application\b/m, text)
       sup? = Regex.match?(~r/^\s*use Supervisor\b|^\s*@behaviou?r\s+:supervisor\b/m, text)
 
       app_findings =
-        cond do
-          francis? -> [finding(file, mod.from, elem(head, 2), :francis_router_is_app)]
-          app? -> [finding(file, mod.from, elem(head, 2), :application_callback)]
-          true -> []
-        end
+        if app?, do: [finding(file, mod.from, elem(head, 2), :application_callback)], else: []
 
       start =
-        if francis? or app? do
+        if app? do
           for {name, block} <- defs(own, ~w(def)),
               name == "start",
               {n, _, code} <- block,
@@ -752,7 +745,7 @@ defmodule HotcodeAudit do
         (Regex.run(~r/elixir:\s*"([^"]+)"/, mix_text) || [nil, nil]) |> Enum.at(1),
       deps:
         Enum.filter(
-          ~w(phoenix phoenix_live_view plug_cowboy cowboy bandit thousand_island francis libcluster
+          ~w(phoenix phoenix_live_view plug_cowboy cowboy bandit thousand_island libcluster
              dns_cluster libcluster_postgres syn horde gen_rpc oban oban_pro broadway gen_stage
              quantum rustler cachex ecto_sql postgrex flame hotcode credo igniter jason stream_data),
           has

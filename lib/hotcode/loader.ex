@@ -51,8 +51,8 @@ defmodule Hotcode.Loader do
     Bundle,
     Guard,
     Hook,
-    StructMigrator,
     Store,
+    StructMigrator,
     Supervision,
     Trust
   }
@@ -107,6 +107,31 @@ defmodule Hotcode.Loader do
 
   @doc false
   def tracked, do: GenServer.call(__MODULE__, :tracked)
+
+  @doc """
+  The modules of the application `app` on this node: those of its `.app` file, plus those hot
+  deploys added to it, minus those they removed.
+
+  `Application.spec(app, :modules)` and `:application.get_key(app, :modules)` read the `.app`
+  file loaded at boot; a hot deploy does not change it, so a module a patch adds is missing
+  there. A registry built from that list ("every module implementing `MyApp.Connector`")
+  should be rebuilt from this function in `c:Hotcode.Hook.after_deploy/1` (the report lists
+  the `new` and `removed` modules) and `c:Hotcode.Hook.after_rollback/1` (`unloaded`).
+
+  A module is attributed to `app` when the patch said so (`mix hotcode.build` records each
+  module's application). A rollback forgets what the undone patch added.
+  """
+  @spec modules(atom()) :: [module()]
+  def modules(app) when is_atom(app) do
+    # read from a copy the loader publishes, not by a call: hooks run inside the loader
+    known = :persistent_term.get({__MODULE__, :modules}, %{owners: %{}, removed: []})
+    name = Atom.to_string(app)
+    listed = Application.spec(app, :modules) || []
+    added = for {mod, ^name} <- known.owners, do: mod
+    removed = Enum.filter(known.removed, &(:code.is_loaded(&1) == false))
+
+    (listed -- removed) |> Enum.concat(added) |> Enum.uniq() |> Enum.sort()
+  end
 
   @doc "Remote rollback: a signed rollback envelope (see `Hotcode.Envelope.build_rollback/1`)."
   def rollback_signed(envelope),
@@ -426,8 +451,8 @@ defmodule Hotcode.Loader do
   def handle_call(:reset, _from, _st) do
     :persistent_term.erase({__MODULE__, :seq})
 
-    {:reply, :ok,
-     %{current: %{}, stack: [], version: nil, last_seq: 0, owners: %{}, versions: %{}}}
+    st = %{current: %{}, stack: [], version: nil, last_seq: 0, owners: %{}, versions: %{}}
+    {:reply, :ok, publish_modules(st)}
   end
 
   defp head_of([]), do: nil
@@ -525,18 +550,32 @@ defmodule Hotcode.Loader do
         Store.drop_last()
         # a rolled-back patch must not come back from the store at the next boot
         if entry.seq, do: Store.revoke(entry.seq)
+
+        # for hooks that keep registries of modules: what the undo touched, and the modules
+        # it unloaded (those the undone patch had added)
+        report =
+          Map.merge(report, %{
+            modules: Enum.sort(entry.mods),
+            unloaded:
+              entry.previous
+              |> Enum.filter(&(elem(&1, 1) == nil))
+              |> Enum.map(&elem(&1, 0))
+              |> Enum.sort()
+          })
+
+        st =
+          publish_modules(%{
+            st
+            | stack: rest,
+              current: current,
+              version: entry.previous_version,
+              owners: Map.get(entry, :owners_before, st.owners),
+              versions: Map.get(entry, :versions_before, st.versions)
+          })
+
         Hook.notify(:after_rollback, report)
         telemetry(:rollback, t0, entry.version, :ok)
-
-        {:reply, {:ok, report},
-         %{
-           st
-           | stack: rest,
-             current: current,
-             version: entry.previous_version,
-             owners: Map.get(entry, :owners_before, st.owners),
-             versions: Map.get(entry, :versions_before, st.versions)
-         }}
+        {:reply, {:ok, report}, st}
 
       {:error, _} = error ->
         telemetry(:rollback, t0, entry.version, :error)
@@ -755,7 +794,7 @@ defmodule Hotcode.Loader do
   # A blocking finding about an Application callback, a NIF or an @on_load module is
   # lifted to a warning when the module's application may be restarted in place:
   # the signers asked for it AND the node's operator allowed it (Hotcode.AppSwap).
-  defp lift_restartable(findings, requested, boot?) do
+  defp lift_restartable(findings, requested, boot?, owners) do
     # At boot the application is not running yet: nothing uses the old code, so there
     # is nothing to restart and the new code can simply be loaded (still only if the
     # operator allowed that app to be restarted at all).
@@ -767,7 +806,8 @@ defmodule Hotcode.Loader do
     {lifted, apps} =
       Enum.map_reduce(findings, [], fn
         %{severity: :block, code: code, module: mod} = f, acc when code in @restartable ->
-          app = AppSwap.owner(mod)
+          # a module an earlier patch added is in no .app file: the patch named its app
+          app = AppSwap.owner(mod) || hot_owner(owners, mod)
 
           if app in ok do
             {%{
@@ -787,6 +827,18 @@ defmodule Hotcode.Loader do
   end
 
   defp running?(app), do: List.keymember?(Application.started_applications(), app, 0)
+
+  defp hot_owner(owners, mod) do
+    case owners do
+      %{^mod => name} when is_binary(name) ->
+        Enum.find_value(Application.loaded_applications(), fn {app, _, _} ->
+          if Atom.to_string(app) == name, do: app
+        end)
+
+      _ ->
+        nil
+    end
+  end
 
   defp build_plan(bundle, st, restart_apps \\ [], boot? \\ false, accept_major \\ []) do
     load_existing(bundle)
@@ -810,8 +862,15 @@ defmodule Hotcode.Loader do
           accept_major: accept_major
         ) ++ no_rollback,
         restart_apps,
-        boot?
+        boot?,
+        st.owners
       )
+
+    findings =
+      findings ++
+        Hotcode.CrossNode.findings(bundle, changed, fn -> caller_binaries(changed, st) end)
+
+    scan = scan(changed, %{closures: changed ++ removed, limit?: true})
 
     %{
       version: bundle.version,
@@ -819,9 +878,108 @@ defmodule Hotcode.Loader do
       new: changed |> Enum.filter(&(:code.is_loaded(&1) == false)) |> Enum.sort(),
       removed: Enum.sort(removed),
       restart: restart,
-      processes: length(affected(changed)),
-      findings: findings
+      processes: length(scan.pids),
+      findings: findings ++ scan_findings(scan)
     }
+  end
+
+  # The code the node runs now, for `Hotcode.CrossNode`: the loaded modules under
+  # `allowed_prefixes` or under the top-level namespace of a changed module, as loaded (a
+  # patched module's binary is the one this loader holds, not the release's file on disk).
+  defp caller_binaries(changed, st) do
+    tops = for m <- changed, do: m |> inspect() |> String.split(".") |> hd()
+    prefixes = Enum.uniq(Application.get_env(:hotcode, :allowed_prefixes, []) ++ tops)
+
+    for {mod, file} <- :code.all_loaded(),
+        file != :preloaded,
+        Trust.prefix_allowed?(mod, prefixes),
+        bin = st.current[mod] || object_code(mod),
+        bin != nil,
+        do: {mod, bin}
+  end
+
+  defp object_code(mod) do
+    case :code.get_object_code(mod) do
+      {^mod, bin, _file} -> bin
+      :error -> nil
+    end
+  end
+
+  # What reading the states before the deploy found: closures that point at code this deploy
+  # displaces (`Hotcode.Closures`), and a struct scan too large to run (`struct_scan:`).
+  defp scan_findings(scan) do
+    severity =
+      if Application.get_env(:hotcode, :block_on_closure_in_state, false),
+        do: :block,
+        else: :warn
+
+    closures =
+      scan.closures
+      |> Enum.flat_map(fn {pid, mod, hits} -> for hit <- hits, do: {pid, mod, hit} end)
+      |> Enum.group_by(fn {_pid, mod, hit} -> {mod, hit.module, hit.path} end)
+      |> Enum.sort()
+      |> Enum.map(fn {{mod, defined_in, path}, [{pid, _, _} | _] = all} ->
+        closure_finding(severity, mod, defined_in, path, pid, length(all))
+      end)
+
+    limit =
+      case scan.limit do
+        nil ->
+          []
+
+        {count, max} ->
+          [
+            Analyzer.finding(
+              :block,
+              nil,
+              :struct_scan_limit,
+              "a struct changes, and #{count} processes would have their state read to find its holders, " <>
+                "more than struct_scan: [max_processes: #{max}]. Narrow the candidates with " <>
+                "struct_scan: [only: [...]], raise max_processes, or ship the struct change with a restart"
+            )
+          ]
+      end
+
+    sampled =
+      case scan.sampled do
+        {read, total} when read < total ->
+          [
+            Analyzer.finding(
+              :info,
+              nil,
+              :closure_scan_sampled,
+              "closures were looked for in #{read} of the #{total} processes this deploy touches (struct_scan: [max_processes: #{read}])"
+            )
+          ]
+
+        _ ->
+          []
+      end
+
+    closures ++ limit ++ sampled
+  end
+
+  defp closure_finding(severity, mod, defined_in, path, pid, count) do
+    name =
+      case Process.info(pid, :registered_name) do
+        {:registered_name, name} when is_atom(name) and name != [] -> inspect(name)
+        _ -> inspect(pid)
+      end
+
+    who =
+      if count == 1,
+        do: "process #{name} (#{inspect(mod)})",
+        else: "#{count} processes of #{inspect(mod)} (one is #{name})"
+
+    Analyzer.finding(
+      severity,
+      mod,
+      :closure_in_state,
+      "#{who} keeps a closure defined in #{inspect(defined_in)} at #{path}. It runs code this deploy " <>
+        "displaces: after the next deploy of #{inspect(defined_in)} (or this one, if the closure " <>
+        "was made before an earlier deploy of it) calling it raises :badfun. Keep &Mod.fun/n or {M, F, A} instead"
+    )
+    |> Map.merge(%{process: name, processes: count, path: path, closure_module: defined_in})
   end
 
   # -- deploy ---------------------------------------------------------------
@@ -951,6 +1109,8 @@ defmodule Hotcode.Loader do
               stack: [entry | st.stack],
               version: bundle.version
           }
+
+          publish_modules(st)
 
           Logger.info(
             "hotcode: deployed #{bundle.version}: #{length(plan.changed)} changed, #{length(plan.removed)} removed, #{migrated}/#{length(pids)} processes migrated"
@@ -1519,7 +1679,14 @@ defmodule Hotcode.Loader do
   # configured "carrier" (code outside allowed_prefixes, e.g. Bandit.DelegatingHandler)
   # that keeps user structs in its state. Plain spawn/Task processes are invisible here; they only show up as
   # "lingering" when they hold old code.
-  defp affected(changed) do
+  defp affected(changed), do: scan(changed, %{closures: nil, limit?: false}).pids
+
+  # The processes a deploy of `changed` touches (`pids`), and what reading their states found.
+  # `opts.closures`: the modules whose closures to look for in the states (nil: do not look);
+  # `opts.limit?`: whether `struct_scan: [max_processes: n]` applies (the plan; a deploy that
+  # got past the plan, or was forced, scans whatever it has to).
+  defp scan(changed, opts) do
+    cfg = struct_scan_config()
     set = MapSet.new(changed)
     carriers = MapSet.new(Application.get_env(:hotcode, :carriers, []))
 
@@ -1543,7 +1710,95 @@ defmodule Hotcode.Loader do
     # visible in the host's state, see Hotcode.Hosted
     chosen = Hotcode.Hosted.merge(chosen, changed, &hotcode_own?/1)
 
-    Enum.sort(chosen ++ struct_holders(changed, chosen))
+    {holders, holder_hits, limit} = struct_holders(changed, chosen, opts, cfg)
+    {chosen_hits, sampled} = sample_closures(chosen, opts.closures, cfg)
+
+    %{
+      pids: Enum.sort(chosen ++ holders),
+      closures: chosen_hits ++ holder_hits,
+      limit: limit,
+      sampled: sampled
+    }
+  end
+
+  # config :hotcode, struct_scan: [concurrency: 16, suspend_concurrency: 1, timeout_ms: 300,
+  #                               max_processes: n, only: [...]]
+  defp struct_scan_config do
+    cfg = Application.get_env(:hotcode, :struct_scan, [])
+
+    only =
+      case Keyword.get(cfg, :only) do
+        nil -> nil
+        list -> Enum.map(list, &prefix_name/1)
+      end
+
+    %{
+      concurrency: Keyword.get(cfg, :concurrency, 16),
+      suspend_concurrency: Keyword.get(cfg, :suspend_concurrency, 1),
+      timeout: Keyword.get(cfg, :timeout_ms, 300),
+      max: Keyword.get(cfg, :max_processes, :infinity),
+      only: only
+    }
+  end
+
+  defp prefix_name(mod) when is_atom(mod), do: inspect(mod)
+  defp prefix_name(prefix) when is_binary(prefix), do: prefix
+
+  # Reads `items` ({pid, mod}) states with bounded concurrency and calls `fun.(item, state)`
+  # (`state` is `:busy` when the process did not answer in time, `:gone` when it is dead).
+  # Returns [{item, result}].
+  defp read_states(items, cfg, fun) do
+    items
+    |> Task.async_stream(
+      fn {pid, _mod} = item ->
+        state =
+          try do
+            :sys.get_state(pid, cfg.timeout)
+          catch
+            :exit, {:timeout, _} -> :busy
+            _, _ -> :gone
+          end
+
+        {item, fun.(item, state)}
+      end,
+      max_concurrency: cfg.concurrency,
+      timeout: cfg.timeout + 700,
+      on_timeout: :kill_task,
+      zip_input_on_exit: true
+    )
+    |> Enum.map(fn
+      {:ok, result} -> result
+      # the read itself ran out of time
+      {:exit, {item, :timeout}} -> {item, fun.(item, :busy)}
+      {:exit, {item, _}} -> {item, fun.(item, :gone)}
+    end)
+  end
+
+  defp closures_in(_state, nil), do: []
+  defp closures_in(state, _mods) when state in [:busy, :gone], do: []
+
+  defp closures_in(state, mods) do
+    {hits, _complete} = Hotcode.Closures.find(state, mods)
+    hits
+  end
+
+  # The processes chosen by their callback module (and hosts, carriers) are suspended by the
+  # deploy anyway; before that, the plan reads their states once to look for closures. At most
+  # `max_processes` of them are read: the rest is reported as not looked at.
+  defp sample_closures(_chosen, nil, _cfg), do: {[], nil}
+  defp sample_closures([], _mods, _cfg), do: {[], nil}
+
+  defp sample_closures(chosen, mods, cfg) do
+    sample = if cfg.max == :infinity, do: chosen, else: Enum.take(chosen, cfg.max)
+    items = for {pid, mod, _kind} <- sample, do: {pid, mod}
+
+    hits =
+      for {{pid, mod}, hits} <-
+            read_states(items, cfg, fn _, state -> closures_in(state, mods) end),
+          hits != [],
+          do: {pid, mod, hits}
+
+    {hits, {length(sample), length(chosen)}}
   end
 
   # A struct is changing (possibly one that belongs to a dependency). A process running the
@@ -1562,59 +1817,70 @@ defmodule Hotcode.Loader do
   # runs that module's code, so it must be suspended across the switch, or a request it is
   # handling at that moment runs half on the old code and half on the new. It is only
   # suspended if it answers `:sys` (a process that does not, a `Task`, say, is left alone).
-  defp struct_holders(changed, chosen) do
+  #
+  # `struct_scan: [only: [...]]` narrows the processes looked at for a changed struct to those
+  # whose initial-call module matches (modules or prefixes, as in `allowed_prefixes`), before
+  # any state is read. `max_processes` refuses, in the plan, a scan that would read more states.
+  #
+  # Returns `{holders, closure_hits, limit}`; the same read serves the closure check.
+  defp struct_holders(changed, chosen, opts, cfg) do
     structs = Enum.filter(changed, &function_exported?(&1, :__struct__, 0))
     changed_set = MapSet.new(changed)
     prefixes = Application.get_env(:hotcode, :allowed_prefixes, [])
     taken = MapSet.new(chosen, &elem(&1, 0))
 
-    if prefixes == [] do
-      []
-    else
-      for pid <- Process.list(),
-          pid != self(),
-          pid not in taken,
-          {:dictionary, dict} <- [Process.info(pid, :dictionary)],
-          not hotcode_own?(dict),
-          {mod, _fun, _arity} <- [dict[:"$initial_call"]],
-          is_atom(mod),
-          structs != [] or MapSet.member?(changed_set, mod),
-          Hotcode.Trust.module_allowed?(mod, prefixes),
-          do: {pid, mod}
-    end
-    |> case do
-      [] ->
+    candidates =
+      if prefixes == [] do
         []
+      else
+        allowed? = Hotcode.Trust.module_allowed_fun(prefixes)
 
-      candidates ->
-        candidates
-        |> Task.async_stream(
-          fn {pid, mod} ->
-            holds? =
-              try do
-                state = :sys.get_state(pid, 300)
-                MapSet.member?(changed_set, mod) or Hotcode.StructMigrator.holds?(state, structs)
-              catch
-                # busy inside a long call: it may well hold the struct, and skipping it would
-                # leave an old-shape struct under new code. Treat it as a holder: it is then
-                # suspended (waiting for it, and failing the deploy if it never answers)
-                :exit, {:timeout, _} -> true
-                _, _ -> false
-              end
+        for pid <- Process.list(),
+            pid != self(),
+            pid not in taken,
+            {:dictionary, dict} <- [Process.info(pid, :dictionary)],
+            not hotcode_own?(dict),
+            {mod, _fun, _arity} <- [dict[:"$initial_call"]],
+            is_atom(mod),
+            reach?(mod, structs, changed_set, cfg.only),
+            allowed?.(mod),
+            do: {pid, mod}
+      end
 
-            {pid, mod, holds?}
-          end,
-          max_concurrency: 16,
-          timeout: 1_000,
-          on_timeout: :kill_task,
-          zip_input_on_exit: true
-        )
-        |> Enum.flat_map(fn
-          {:ok, {pid, mod, true}} -> [{pid, mod, :carrier}]
-          # the check itself ran out of time: same reasoning as above
-          {:exit, {{pid, mod}, :timeout}} -> [{pid, mod, :carrier}]
-          _ -> []
+    count = length(candidates)
+
+    if opts.limit? and cfg.max != :infinity and count > cfg.max do
+      {[], [], {count, cfg.max}}
+    else
+      results =
+        read_states(candidates, cfg, fn {_pid, mod}, state ->
+          holds? =
+            case state do
+              # busy inside a long call: it may well hold the struct, and skipping it would
+              # leave an old-shape struct under new code. Treat it as a holder: it is then
+              # suspended (waiting for it, and failing the deploy if it never answers)
+              :busy -> true
+              :gone -> false
+              state -> MapSet.member?(changed_set, mod) or StructMigrator.holds?(state, structs)
+            end
+
+          {holds?, closures_in(state, opts.closures)}
         end)
+
+      holders = for {{pid, mod}, {true, _}} <- results, do: {pid, mod, :carrier}
+      hits = for {{pid, mod}, {_, hits}} <- results, hits != [], do: {pid, mod, hits}
+      {holders, hits, nil}
+    end
+  end
+
+  # a process running a changed module is always reached; one that may only hold a changed
+  # struct is reached when `struct_scan: [only: ...]` (if set) lists its initial-call module
+  defp reach?(mod, structs, changed_set, only) do
+    cond do
+      MapSet.member?(changed_set, mod) -> true
+      structs == [] -> false
+      only == nil -> true
+      true -> Hotcode.Trust.prefix_allowed?(mod, only)
     end
   end
 
@@ -1641,6 +1907,47 @@ defmodule Hotcode.Loader do
   defp suspend(pids, opts) do
     timeout = Keyword.get(opts, :suspend_timeout, 5_000)
 
+    case struct_scan_config().suspend_concurrency do
+      n when n > 1 -> suspend_parallel(pids, timeout, n)
+      _ -> suspend_serial(pids, timeout)
+    end
+  end
+
+  # `struct_scan: [suspend_concurrency: n]`: n suspensions in flight at a time. Same outcome as
+  # one at a time: all suspended, or none (every process this call suspended is resumed).
+  defp suspend_parallel(pids, timeout, n) do
+    results =
+      pids
+      |> Task.async_stream(
+        fn {pid, _, _} ->
+          try do
+            :sys.suspend(pid, timeout)
+            {:ok, pid}
+          catch
+            :exit, {:noproc, _} -> :gone
+            :exit, reason -> {:error, pid, reason}
+          end
+        end,
+        max_concurrency: n,
+        # :sys.suspend/2 has its own timeout
+        timeout: :infinity
+      )
+      |> Enum.map(fn {:ok, result} -> result end)
+
+    suspended = for {:ok, pid} <- results, do: pid
+
+    case for({:error, pid, reason} <- results, do: {pid, reason}) do
+      [] ->
+        {:ok, Enum.reverse(suspended)}
+
+      [{pid, reason} | _] = failed ->
+        # a suspension that timed out may still land later: resume those processes too
+        resume(suspended ++ Enum.map(failed, &elem(&1, 0)))
+        {:error, {:suspend_failed, pid, reason}}
+    end
+  end
+
+  defp suspend_serial(pids, timeout) do
     Enum.reduce_while(pids, {:ok, []}, fn {pid, _, _}, {:ok, acc} ->
       try do
         :sys.suspend(pid, timeout)
@@ -1705,9 +2012,8 @@ defmodule Hotcode.Loader do
 
           with :ok <- load_each(fresh),
                {:ok, prepared} <- prepare(rest),
-               :ok <- finish_or_unload(prepared, fresh),
-               :ok <- load_each(replacing) do
-            :ok
+               :ok <- finish_or_unload(prepared, fresh) do
+            load_each(replacing)
           end
         else
           {:error, {:load_failed, errors}}
@@ -1942,17 +2248,16 @@ defmodule Hotcode.Loader do
   # Releases may strip beams of their Attr chunk; a missing version is just unknown
   # (code_change then gets `nil` as the old version), never a crash mid-deploy.
   defp vsn_of(binary) do
-    with {:ok, {_mod, [attributes: attrs]}} <- :beam_lib.chunks(binary, [:attributes]) do
-      case attrs[:vsn] do
-        [vsn] -> vsn
-        other -> other
-      end
-    else
+    case :beam_lib.chunks(binary, [:attributes]) do
+      {:ok, {_mod, [attributes: attrs]}} -> unwrap_vsn(attrs[:vsn])
       _ -> nil
     end
   catch
     _, _ -> nil
   end
+
+  defp unwrap_vsn([vsn]), do: vsn
+  defp unwrap_vsn(other), do: other
 
   defp persist(bundle, from, opts) do
     if Keyword.get(opts, :store, true) do
@@ -2001,10 +2306,18 @@ defmodule Hotcode.Loader do
     end
   end
 
+  # what modules/1 reads: the modules patches attributed to an app, and those they removed
+  defp publish_modules(st) do
+    removed = for entry <- st.stack, mod <- entry.mods -- entry.changed, do: mod
+    :persistent_term.put({__MODULE__, :modules}, %{owners: st.owners, removed: removed})
+    st
+  end
+
   defp report(plan, migrated, lingering, t0, persisted) do
     %{
       version: plan.version,
       changed: plan.changed,
+      new: plan.new,
       removed: plan.removed,
       processes: plan.processes,
       migrated: migrated,

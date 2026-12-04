@@ -73,8 +73,11 @@ with no distribution between regions.
 * Fan-out over the tasks: `hotcode push patch.hcp --targets-cmd "<aws ecs list-tasks ...>"`
   from a runner inside the VPC (recipe in `docs/guides/ci.md#ecs-tasks`).
 * Several `MIX_ENV` images (staging and prod built separately): a patch must be built with the
-  target's `MIX_ENV` and signed for its `audience`. "Tested on staging" means the same source, not
-  the same beams.
+  target's `MIX_ENV` and config, against that environment's manifest, and signed for its
+  `audience` (a node refuses another audience). Build one patch per environment; the manifest
+  records `MIX_ENV` and audience (`hotcode describe manifest.json`). A staging node built with
+  `MIX_ENV=staging` reports `:build_env` on every patch: expected there. "Tested on staging"
+  means the same source, not the same beams. Recipe: `docs/guides/ci.md#several-environments-several-images`.
 
 ## Kubernetes
 
@@ -90,7 +93,7 @@ A Phoenix JSON API with a Rustler NIF ran as a Deployment (StatefulSet when clus
 
 ## Fly.io
 
-A Francis SaaS ran two process groups from one image on Fly, no volume, no clustering. A blog and
+A Bandit SaaS ran two process groups from one image on Fly, no volume, no clustering. A blog and
 a small LiveView app ran with `auto_stop_machines` and `min_machines_running = 0`.
 
 * Always-on machines with a volume: `store_dir: "/data/hotcode"` on the mount, `server` on

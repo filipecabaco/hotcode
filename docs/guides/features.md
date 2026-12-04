@@ -28,7 +28,7 @@ versions it runs on, what it does not do, and how it is tested.
 | a signature binds the patch hash, `audience`, a 15-minute expiry, a replay counter, the `base` code it replaces, and the `force`, `restart_apps`, `accept_major`, `requires` and `auto_rollback` fields | [What a signature binds](security.md#what-a-signature-binds) |
 | `allowed_prefixes` limits which modules a patch may touch; OTP, the Elixir standard library and Hotcode are always refused | [Module policy](security.md#the-module-policy-limits-the-blast-radius) |
 | a kill switch (`Hotcode.lock/0`) and a failure lockout (five refused envelopes in a minute lock deploys for five minutes) | [Brakes](security.md#brakes) |
-| a dry run (`--dry-run`) and analyzer findings (`:otp_mismatch`, `:nif`, `:on_load`, `:major_bump`, `:removed_exports`, `:build_env` and others) that block or warn before anything loads | [Analyzer findings](troubleshooting.md#analyzer-findings) |
+| a dry run (`--dry-run`) and analyzer findings (`:otp_mismatch`, `:nif`, `:on_load`, `:major_bump`, `:removed_exports`, `:build_env`, `:closure_in_state`, `:cross_node_contract` and others) that block or warn before anything loads | [Analyzer findings](troubleshooting.md#analyzer-findings) |
 | `mix hotcode.sign` shows what a signature authorizes, and refuses an envelope whose statement does not match its code | [Signing](security.md#signing-is-informed-consent) |
 | rollback is signed like a deploy and names the release it undoes; it is refused where another release is on top | [Rollback](how-it-works.md#rollback) |
 | a failure at any step reverts the node; if the revert cannot complete, the node locks itself | [When something fails](how-it-works.md#when-something-fails) |
@@ -100,7 +100,8 @@ versions it runs on, what it does not do, and how it is tested.
 * Migrate plain `:ets.new/2` tables, `:persistent_term`, the process dictionary, `Agent`, `Task`
   or plain `spawn` loops.
 * Keep stored closures working: an `fn` kept in state, ETS or a message fails with `:badfun`
-  after the second deploy that replaces its module.
+  after the second deploy that replaces its module. The plan reports those it finds in the
+  states of the processes a deploy touches (`:closure_in_state`).
 * Translate messages between nodes on different releases. A message format change takes three
   releases (see [Clusters](clusters.md)).
 * Protect against a holder of the Erlang cookie, a compromised signer's machine or a malicious

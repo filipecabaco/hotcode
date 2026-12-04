@@ -157,7 +157,9 @@ defmodule Hotcode.MixProject do
           Hotcode.Bundle,
           Hotcode.Hash,
           Hotcode.Archive,
-          Hotcode.Analyzer
+          Hotcode.Analyzer,
+          Hotcode.Closures,
+          Hotcode.CrossNode
         ],
         "State migration": [Hotcode.StructMigrator, Hotcode.Versioned, Hotcode.Table],
         "Static analysis (Credo)": [
