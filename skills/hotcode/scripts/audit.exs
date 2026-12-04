@@ -416,6 +416,13 @@ defmodule HotcodeAudit do
     stmt = fn -> statement(file.lines, n) end
     # string contents blanked, so text inside messages and docs does not match code patterns
     code = Regex.replace(~r/"(?:[^"\\]|\\.)*"/, raw, "\"\"")
+    telemetry_attach? = Regex.match?(~r/:telemetry\.attach(_many)?\(/, code)
+
+    logger_attach? =
+      Regex.match?(
+        ~r/:logger\.(add_primary_filter|add_handler_filter|add_handler)\(|Logger\.add_translator\(/,
+        code
+      )
 
     [
       # closures kept
@@ -423,12 +430,8 @@ defmodule HotcodeAudit do
       Regex.match?(@child_closure, code) && f.(:closure_kept),
       Regex.match?(~r/(?:^|[\s(])(ws|sse)\(?\s*"[^"]*"\s*,\s*fn\b/, raw) &&
         f.(:francis_handler_closure),
-      (Regex.match?(~r/:telemetry\.attach(_many)?\(/, code) and closure_in?(stmt.())) &&
-        f.(:telemetry_closure),
-      (Regex.match?(
-         ~r/:logger\.(add_primary_filter|add_handler_filter|add_handler)\(|Logger\.add_translator\(/,
-         code
-       ) and closure_in?(stmt.())) && f.(:logger_closure),
+      if(telemetry_attach? and closure_in?(stmt.()), do: f.(:telemetry_closure)),
+      if(logger_attach? and closure_in?(stmt.()), do: f.(:logger_closure)),
 
       # plain processes
       Regex.match?(
