@@ -1,0 +1,195 @@
+# CI recipes
+
+## Rules
+
+* The patch is compiled by the build's OTP and Elixir and loaded by the node's. Pin the release's
+  exact pair everywhere: `mise.toml` or `.tool-versions`, the Dockerfile `ARG`s, and the CI setup
+  step (`otp-version: "28.5.0.5"`, not `"28"`). Another OTP is refused (`:otp_mismatch`), another
+  Elixir warns (`:elixir_mismatch`).
+* Build patches with the release's `MIX_ENV`, the same `mix.lock`, the same `config/*.exs`, and
+  ideally in the same path as the release (`/app`). The simplest way: run the build inside the
+  builder stage of the release's own Dockerfile (`docker build --target build ...`).
+* The private key lives in the CI secret store, in a protected environment, handed only to the
+  step that signs or deploys (`--key env:HOTCODE_KEY`). Never to the step that runs
+  `mix deps.get` or compiles: that step runs dependency code.
+* Never pass the key itself as an argument (`--key "$HOTCODE_KEY"` is refused).
+* Every `uses:` must be an action whose runtime is `node24`. Verify the exact ref before pinning:
+
+  ```sh
+  gh api "repos/OWNER/REPO/contents/action.yml?ref=TAG" -q .content \
+    | tr -d '\n' | base64 --decode | grep -E '^[[:space:]]*using:'
+  ```
+
+  Pin the newest major that prints `node24`. Read the release notes when you jump several majors.
+  If no `node24` release exists, keep the current pin, add a comment naming it as a `node20`
+  holdout, and tell the human. Some actions publish `action.yaml` instead of `action.yml`.
+  On 2026-12-04 these printed `node24`: `actions/checkout@v7`, `actions/upload-artifact@v7`,
+  `actions/cache@v6`, `erlef/setup-beam@v1`, `tailscale/github-action@v4`. Check again: majors move.
+
+## Exit codes and JSON
+
+Every `mix hotcode.*` and `hotcode` command:
+
+| code | meaning | nodes |
+|---|---|---|
+| 0 | success, including "nothing to deploy" (read `status`) | as reported |
+| 1 | unexpected error | unknown: read the log |
+| 2 | usage: bad flag, missing or unreadable key or file | nothing |
+| 3 | node unreachable (network, TLS, cookie, epmd, 502/503/504) | nothing; safe to retry |
+| 4 | refused (signatures, audience, expiry, replay, base, requires, major bump, preflight) | nothing ran |
+| 5 | a roll started and failed, or the request timed out (outcome unknown); `hotcode wait`: halted | rolled back where possible; read `rolled_back`, `needs_attention` |
+| 6 | `hotcode wait` only: time ran out, the spread is still going | as reported |
+
+`mix hotcode.check` exits 0, or 16 when a rule found something (Credo's codes).
+
+`--json` prints one JSON line, the last line of stdout. Under `mix`, Mix may print lines before it:
+read `tail -n 1`. Retry only after 3. After 5, run `hotcode status` before anything else.
+
+## The toolchain image and the `hotcode` command
+
+`hotcode` is an escript that signs, pushes, rolls back, reports status and waits, without your
+project. Build the CI image from Hotcode's repository, one tag per OTP and Elixir pair:
+
+```sh
+docker build -f docker/Dockerfile --build-arg ELIXIR=1.20 --build-arg OTP=29 -t hotcode-ci .
+```
+
+or copy the command into your own builder image from a published tag (check that the tag for your
+pair exists before you rely on it):
+
+```dockerfile
+COPY --from=ghcr.io/OWNER/hotcode-ci:otp29-elixir1.20 /usr/local/bin/hotcode /usr/local/bin/hotcode
+```
+
+Pin the image by version tag or digest: it runs in jobs that hold the key.
+
+## Static checks job (every pull request)
+
+```yaml
+- run: mix deps.get && mix compile --warnings-as-errors
+- run: mix hotcode.check --strict
+```
+
+Add a "needs a release" gate: if the diff touches `lib/*/application.ex`, `config/`, `priv/`,
+`assets/`, `rel/`, `mix.lock` (NIF or `.app` changes), the Dockerfile or the toolchain pins, the
+change goes out as a normal release, not a hot deploy.
+
+## GitHub Actions: one signer
+
+```yaml
+name: hot-deploy
+on: workflow_dispatch
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production            # holds HOTCODE_KEY; required reviewers go here
+    container:
+      image: ghcr.io/OWNER/hotcode-ci:VERSION-otp29-elixir1.20   # the release's exact pair
+      options: --user root
+    steps:
+      - uses: actions/checkout@v7      # node24 checked on 2026-12-04: check again
+      - uses: tailscale/github-action@v4   # skip if the endpoint is reachable otherwise
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+      # dependency code runs here: no key in this step
+      - run: |
+          mix local.hex --force && mix local.rebar --force
+          mix deps.get && mix compile
+        env: { MIX_ENV: prod }
+      - run: |
+          set +e
+          mix hotcode.deploy "$TARGET" --key env:HOTCODE_KEY --dry-run --json > plan.txt
+          code=$?
+          tail -n 1 plan.txt
+          exit $code
+        env: { MIX_ENV: prod, TARGET: "https://app-1.tailnet.ts.net:4747", HOTCODE_KEY: "${{ secrets.HOTCODE_KEY }}" }
+      - run: |
+          set +e
+          mix hotcode.deploy "$TARGET" --key env:HOTCODE_KEY --json > out.txt
+          code=$?
+          tail -n 1 out.txt > result.json
+          exit $code
+        env: { MIX_ENV: prod, TARGET: "https://app-1.tailnet.ts.net:4747", HOTCODE_KEY: "${{ secrets.HOTCODE_KEY }}" }
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: deploy-result, path: result.json }
+```
+
+## GitHub Actions: CI builds, a person signs second (`threshold: 2`)
+
+```yaml
+      - run: mix hotcode.build "$TARGET" --out patch.hcp --key env:HOTCODE_KEY --ttl-minutes 60 --json
+        env: { MIX_ENV: prod, TARGET: "...", HOTCODE_KEY: "${{ secrets.HOTCODE_KEY }}" }
+      - run: hotcode describe patch.hcp          # the log records what is authorized
+      - run: hotcode sign patch.hcp --key env:HOTCODE_KEY --yes
+        env: { HOTCODE_KEY: "${{ secrets.HOTCODE_KEY }}" }
+      - uses: actions/upload-artifact@v7
+        with: { name: patch, path: patch.hcp }
+```
+
+The person downloads `patch.hcp`, reads `hotcode describe patch.hcp`, signs with their own key
+(`hotcode sign patch.hcp --key me.key`, it shows what it authorizes and asks), and pushes
+(`hotcode push patch.hcp TARGET --key me.key`). The envelope expires: build with `--ttl-minutes`
+long enough for review.
+
+## Branching on the result
+
+```bash
+set +e
+hotcode push patch.hcp "$TARGET" --key env:HOTCODE_KEY --json > result.json
+code=$?
+set -e
+case $code in
+  0) jq -r .status result.json ;;
+  3) echo "unreachable, nothing changed: retry later"; exit 1 ;;
+  4) echo "refused, nothing changed:"; jq -r .error.message result.json; exit 1 ;;
+  5) echo "ROLL FAILED or outcome unknown: run hotcode status"; jq .error.detail result.json; exit 1 ;;
+  *) exit "$code" ;;
+esac
+```
+
+## Independent nodes: a serial loop
+
+```bash
+set -e
+hotcode sign patch.hcp --key env:HOTCODE_KEY --yes
+done_nodes=()
+for t in $TARGETS; do                         # canary first
+  set +e
+  hotcode push patch.hcp "$t" --key env:HOTCODE_KEY --json > r.json; code=$?
+  set -e
+  if [ $code -ne 0 ]; then
+    echo "failed on $t ($code)"
+    for d in "${done_nodes[@]}"; do hotcode rollback "$d" --key env:HOTCODE_KEY --json || true; done
+    exit 1
+  fi
+  hotcode status "$t" --key env:HOTCODE_KEY --json
+  done_nodes+=("$t")
+done
+```
+
+A rollback is signed like a deploy: with `threshold: 2` it needs two signatures
+(`mix hotcode.rollback TARGET --out rb.hcp`, `hotcode sign`, then `--file rb.hcp`). Prepare that
+path before the first deploy.
+
+## A large cluster: canaries, then wait
+
+```bash
+mix hotcode.build "$TARGET" --out r.hcp --version "$GITHUB_SHA" --ttl-minutes 240 \
+  --rollout-canary 2 --rollout-soak 10m --rollout-success 0.99 \
+  --rollout-max-unavailable 10% --rollout-halt-failures 3 --auto-rollback-after 15m --json
+hotcode sign r.hcp --key env:HOTCODE_KEY --yes --json
+hotcode push r.hcp "$TARGET" --canary 2 --json
+hotcode wait "$TARGET" --timeout 180m --interval 15s --json    # 0 done, 5 halted, 6 still going
+```
+
+## Argo CD
+
+A hot deploy is an action, not a state. Run it as a `PostSync` hook `Job` with `backoffLimit: 0`
+(never retry automatically), from a builder image that already has the app compiled (so the key is
+not present while dependencies compile), the key from a Kubernetes Secret as an env var, and the
+node's CA mounted for `--cacert`. Argo CD must not compile code. The manifests in Hotcode's
+`docs/guides/ci.md` were written from the documentation of those systems and not run on them.

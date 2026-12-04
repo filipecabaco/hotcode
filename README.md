@@ -126,6 +126,8 @@ Elixir 1.17 or later, OTP 26 to 29. Not on Hex yet, so use a path or git depende
 
 [Getting started](docs/guides/getting-started.md) has each step with the full configuration.
 
+To have a coding agent do the adoption, give it the skill in `skills/hotcode/` ([guide](docs/guides/agent-skill.md)).
+
 ## Documentation
 
 | guide | contents |
@@ -145,6 +147,7 @@ Elixir 1.17 or later, OTP 26 to 29. Not on Hex yet, so use a path or git depende
 | [Credo rules](docs/guides/static-analysis.md) | `mix hotcode.check` and the eleven rules |
 | [Operations](docs/guides/operations.md) | configuration, commands, audit, telemetry, hooks, runbook |
 | [Troubleshooting](docs/guides/troubleshooting.md) | every refusal and failure, and what to do |
+| [Using Hotcode with a coding agent](docs/guides/agent-skill.md) | the agent skill, its audit script, how to install and prompt it |
 | [Security policy](SECURITY.md) | reporting a vulnerability, what has been reviewed |
 | [Changelog](CHANGELOG.md), [Contributing](CONTRIBUTING.md) | |
 

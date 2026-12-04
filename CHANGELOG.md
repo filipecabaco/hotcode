@@ -11,6 +11,10 @@ and not yet run against a production fleet.
 
 ### Added
 
+- An agent skill in `skills/hotcode/` ([guide](docs/guides/agent-skill.md)): instructions for a
+  coding agent adopting Hotcode in a project (deployment-shape triage, audit, classification,
+  configuration, conversions, tests, CI, first deploy, rollout), references, and
+  `scripts/audit.exs`, a read-only scan of a project for hot-deploy hazards and deployment clues.
 - Rolling out to a large cluster (`convergence: [mode: :spread]`,
   [guide](docs/guides/epidemic-rollout.md)): the signed statement may carry a rollout policy
   (`"rollout"`, `--rollout-canary`, `--rollout-soak`, `--rollout-success`,

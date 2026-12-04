@@ -74,7 +74,7 @@ defmodule Hotcode.MixProject do
         "Changelog" => @source_url <> "/blob/main/CHANGELOG.md"
       },
       files:
-        ~w(lib docs/guides examples/README.md mix.exs README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md LICENSE)
+        ~w(lib docs/guides skills examples/README.md mix.exs README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md LICENSE)
     ]
   end
 
@@ -105,6 +105,10 @@ defmodule Hotcode.MixProject do
         "docs/guides/testing.md": [title: "Testing your hot deploys", filename: "testing"],
         "docs/guides/operations.md": [filename: "operations"],
         "docs/guides/troubleshooting.md": [filename: "troubleshooting"],
+        "docs/guides/agent-skill.md": [
+          title: "Using Hotcode with a coding agent",
+          filename: "agent-skill"
+        ],
         "examples/README.md": [title: "Examples", filename: "examples"],
         "CONTRIBUTING.md": [title: "Contributing", filename: "contributing"],
         "CHANGELOG.md": [title: "Changelog", filename: "changelog"],

@@ -1,0 +1,81 @@
+# Refusals and failures: what the agent does
+
+Every refusal names its reason. Find it in the command's output (`error.message`,
+`error.detail` with `--json`), in `{:error, reason}` from the API, or in `store_dir/audit.log`.
+The full list is in Hotcode's `docs/guides/troubleshooting.md`. This page says what you, the
+agent, do about each, and what you must not do.
+
+Never respond to a refusal by weakening trust: no `--force`, no `unsafe_allow_unsigned`, no
+`insecure_http`, no lower `threshold`, no wider `allowed_prefixes` than the code needs, no
+`allow_app_restart` for the main application. If the only way forward is one of those, stop and
+ask the human.
+
+## First checks
+
+```
+mix hotcode.status TARGET --key K          # version, history, accepting
+mix hotcode.deploy TARGET --key K --dry-run
+```
+
+## Refused, nothing ran (exit 4)
+
+| reason | do |
+|---|---|
+| `{:not_configured, _}` | the node lacks `trusted_keys`, `audience` or `allowed_prefixes`: fix `config/runtime.exs` and ship it as a normal release |
+| `{:insufficient_signatures, %{valid: n, required: m}}` | the human's co-signer must sign; check each public key is in `trusted_keys` |
+| `{:wrong_audience, name}` | wrong target or wrong environment: stop and confirm the target with the human |
+| `:expired` | rebuild; ask for `--ttl-minutes` if review takes longer than 15 minutes |
+| `{:replayed_or_stale, seq}` | this envelope (or a newer one) was already applied: rebuild |
+| `{:base_mismatch, modules}` | the node runs other code than the patch was built against: someone deployed, or nodes differ. Rebuild against the node as it is now; on a fleet, find the odd node |
+| `{:policy_denied, modules}` | the patch touches modules outside `allowed_prefixes`. If they are yours (a missed `MyAppWeb`), propose adding the prefix to the human; if they are a dependency's or OTP's, do not widen the policy: ship with a release |
+| `{:requires_not_applied, names}` | a required release is not live on some node: deploy it first |
+| `:locked`, `{:locked_out, ms}` | a kill switch or the failure lockout: report to the human, do not unlock yourself |
+| HTTP 401 with no detail | key not trusted, wrong URL, or no `--key`: check, do not retry in a loop (each refusal counts toward the lockout) |
+
+## Analyzer blocks (`{:blocked, findings}`)
+
+| code | do |
+|---|---|
+| `:otp_mismatch` | rebuild with the node's exact OTP (read `hotcode describe` and `mix hotcode.status`) |
+| `:application_callback` | the patch changes a module with the `Application` behaviour: move that change to a normal release, or move the logic out of the Application module first (in a release) |
+| `:nif`, `:on_load` (replacing) | NIF and `@on_load` changes go out as a release, or as a new module beside the old one |
+| `:major_bump` | a dependency's major, `0.x` minor, downgrade or non-semver change: show the human the changelog; only they decide `--accept-major APP` |
+| `:no_rollback_binary` | the node's beams on disk differ from what is loaded (a dev node deploying from its own `_build`): deploy from another build directory, or restart the node onto a known release |
+| `:self_upgrade` | Hotcode itself changed: upgrade it with a normal release |
+| `:unloadable` | usually an OTP mismatch |
+
+Warnings to read and report, not to silence: `:elixir_mismatch`, `:build_env` (not
+`MIX_ENV=prod`), `:removed_exports` (check job args, messages in flight and config MFAs for the
+removed functions), `:protocol_impl_not_shipped`, `:supervisor`, `:dependency_bump`.
+
+A signed `--force` overrides any block. Never add it. Only the human may, after reading why.
+
+## Deploy-time failures
+
+| reason | do |
+|---|---|
+| `{:lingering_old_code, %{mod => pids}}` | processes still run displaced code of `mod`. Find them (`Process.info(pid, :current_stacktrace)` on the node, read-only), usually a local loop or a long task. Fix the loop (`__MODULE__.loop`), or wait for the task to end and retry |
+| `{:migration_failed, info}` with `loaded: false` | the `upgrade/2` or `downgrade/2` chain failed on a copy: fix the step (`info.message` names module, function and step), add a test with the failing state shape |
+| `{:migration_failed, info}` with `loaded: true` | a plain `code_change/3` failed after load and the deploy was undone; same fix |
+| `{:cannot_roll_back, {:no_step, :downgrade, n}}` | add `downgrade(n, _)` |
+| `{:unsupported_transition, old, new}` | the module became `Hotcode.Versioned` in a hot deploy: ship the `use Hotcode.Versioned` change as a normal release first |
+| `{:table_migration_failed, info}` | fix the table's step; check writers the deploy does not suspend |
+| `{:suspend_failed, pid, _}` | a process did not answer `:sys.suspend` in time (blocked in a call, or two processes calling each other). Nothing changed. Retry at a quieter time; check that `carriers` does not list request-handling processes |
+| `{:vetoed_by_hook, hook, reason}` | your `before_deploy/1` said no: report the reason, retry when it clears |
+| `{:app_restart_refused, app, _}` | the signers or the operator did not allow the restart: that is the intended state; ship with a release |
+| `{:crashed, %{code_restored: false}}` or `node_locked` | the node locked itself. Stop. Tell the human to follow the runbook (`docs/guides/operations.md#runbook`) |
+| exit 5 on a roll | read `rolled_back` and `needs_attention`. A node under `needs_attention` may still finish: look at it (`hotcode status`) before any further action |
+
+## After the deploy
+
+| symptom | cause and fix |
+|---|---|
+| `KeyError` on a new field right after a deploy | that process kept the old shape: a plain map (use `Hotcode.Versioned`), a library process outside `allowed_prefixes` (add it to `carriers`), a hosted behaviour (add `hosts:`), or a Phoenix channel/LiveView assign (read with a default) |
+| `:badfun` after the second deploy | a stored closure (`hazards.md#closure_kept`) |
+| telemetry metrics stop | a telemetry handler attached with a closure was detached |
+| a new connector/plugin is not found | a registry built from `Application.spec(app, :modules)` (`hazards.md#module_registry`) |
+| a changed template still shows old assets | assets in `priv/static` are not shipped |
+| a node runs old code after a restart | `store_dir` unset, not writable, or on an ephemeral disk; or the release moved past the patch (`no_longer_fits_this_release`) |
+| "N modules not shipped" at build | dependency beams that differ only by build path (harmless), or your own namespace missing from `allowed_prefixes` (`MyAppWeb`): read the module names |
+| "nothing to deploy" though code changed | built with another `MIX_ENV`, or every change is outside `allowed_prefixes` |
+| callers crash for a few milliseconds during a swap | add a bounded retry for idempotent calls (`conversion-templates.md`) |
