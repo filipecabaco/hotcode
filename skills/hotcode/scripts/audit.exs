@@ -113,7 +113,7 @@ defmodule HotcodeAudit do
        false},
     phoenix_process:
       {:info, "Phoenix channel or LiveView",
-       "only struct migration reaches these processes; their code_change is not run, so new assigns must be read with defaults",
+       "a deploy runs the module's code_change/3 on the socket; without one a new assign is not added: use Hotcode.Versioned, vsn: N, gen_server: false, or read new assigns with defaults",
        false},
     module_registry:
       {:warn, "module list read from the .app file",

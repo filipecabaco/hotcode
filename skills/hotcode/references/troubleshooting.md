@@ -54,11 +54,11 @@ A signed `--force` overrides any block. Never add it. Only the human may, after 
 
 | reason | do |
 |---|---|
-| `{:lingering_old_code, %{mod => pids}}` | processes still run displaced code of `mod`. Find them (`Process.info(pid, :current_stacktrace)` on the node, read-only), usually a local loop or a long task. Fix the loop (`__MODULE__.loop`), or wait for the task to end and retry |
+| `{:lingering_old_code, %{mod => pids}}` | processes still run displaced code of `mod`. Find them (`Process.info(pid, :current_stacktrace)` on the node, read-only), usually a local loop or a long task. Fix the loop (`__MODULE__.loop`). For a task that ends by itself, retry with `--wait-for-old-code 2m` (or propose `config :hotcode, wait_for_old_code:`, or a `before_deploy/1` drain with `Hotcode.Drain`: `docs/guides/operations.md#draining-long-running-work`) |
 | `{:migration_failed, info}` with `loaded: false` | the `upgrade/2` or `downgrade/2` chain failed on a copy: fix the step (`info.message` names module, function and step), add a test with the failing state shape |
 | `{:migration_failed, info}` with `loaded: true` | a plain `code_change/3` failed after load and the deploy was undone; same fix |
 | `{:cannot_roll_back, {:no_step, :downgrade, n}}` | add `downgrade(n, _)` |
-| `{:unsupported_transition, old, new}` | the module became `Hotcode.Versioned` in a hot deploy: ship the `use Hotcode.Versioned` change as a normal release first |
+| `{:unsupported_transition, old, new}` | the module became `Hotcode.Versioned` at `vsn: 2` or higher in a hot deploy: deploy it at `vsn: 1` first (state kept), then change the state in `vsn: 2` |
 | `{:table_migration_failed, info}` | fix the table's step; check writers the deploy does not suspend |
 | `{:suspend_failed, pid, _}` | a process did not answer `:sys.suspend` in time (blocked in a call, or two processes calling each other). Nothing changed. Retry at a quieter time; check that `carriers` does not list request-handling processes |
 | `{:vetoed_by_hook, hook, reason}` | your `before_deploy/1` said no: report the reason, retry when it clears |
@@ -75,7 +75,7 @@ A signed `--force` overrides any block. Never add it. Only the human may, after 
 | telemetry metrics stop | a telemetry handler attached with a closure was detached |
 | a new connector/plugin is not found | a registry built from `Application.spec(app, :modules)` (`hazards.md#module_registry`) |
 | a changed template still shows old assets | assets in `priv/static` are not shipped |
-| a node runs old code after a restart | `store_dir` unset, not writable, or on an ephemeral disk; or the release moved past the patch (`no_longer_fits_this_release`) |
+| a node runs old code after a restart | `store_dir` unset, not writable, or on an ephemeral disk (propose `store_fetch` or baking the patch into the next image: `docs/guides/operations.md#ephemeral-disks-and-immutable-images`); or the release moved past the patch (`no_longer_fits_this_release`) |
 | "N modules not shipped" at build | dependency beams that differ only by build path (harmless), or your own namespace missing from `allowed_prefixes` (`MyAppWeb`): read the module names |
 | "nothing to deploy" though code changed | built with another `MIX_ENV`, or every change is outside `allowed_prefixes` |
 | callers crash for a few milliseconds during a swap | add a bounded retry for idempotent calls (`conversion-templates.md`) |

@@ -12,7 +12,7 @@ through the same steps a careful person would, in order, and stops where a human
 | `references/hazards.md` | every hot-deploy hazard: how to find it, why it breaks, the fix, whether it stays restart-only |
 | `references/deploy-shapes.md` | systemd, Docker on ECS, Kubernetes, Fly.io, independent nodes, Erlang clusters, desktop and CLI: what works and what is missing |
 | `references/conversion-templates.md` | before and after code: `Hotcode.Versioned`, `Hotcode.Table`, `Hotcode.Swap`, closures, supervisors, hooks |
-| `references/ci-recipes.md` | toolchain pins, exit codes, GitHub Actions, the serial loop for independent nodes, Argo CD |
+| `references/ci-recipes.md` | toolchain pins, exit codes, GitHub Actions, the fleet push for independent nodes, building against a saved manifest, Argo CD |
 | `references/troubleshooting.md` | each refusal and failure, and what the agent does about it |
 | `scripts/audit.exs` | a read-only scan of a project |
 
@@ -89,5 +89,4 @@ It will not:
 * claim a hot deploy works without tests and a `--dry-run` against a real node.
 
 The skill states Hotcode's limits as they are, including where Hotcode has no feature yet (a
-fan-out command for nodes that are not an Erlang cluster, a client-side pull flow for desktop
-apps, shipping files in `priv/`).
+client-side pull flow for desktop apps, shipping files in `priv/`).

@@ -35,7 +35,11 @@ defmodule Hotcode.Rollout do
 
   Options: `:scope` (`:cluster` default, or
   `:local`), `:health` (`fn node -> :ok | {:error, term}`), `:settle` (ms to wait
-  before the health check, default `config :hotcode, settle: 0`).
+  before the health check, default `config :hotcode, settle: 0`), `:wait_for_old_code` (ms,
+  default `config :hotcode, wait_for_old_code: 0`, at most 10 minutes): before the preflight,
+  every target waits up to that long for the processes that still run the old version of a
+  module the patch replaces to end (`Hotcode.Drain`); whatever still lingers after it is refused
+  by the preflight as `:lingering_old_code`, as without the option.
   """
 
   # a deploy that restarts applications can take minutes; configurable per fleet
@@ -131,6 +135,8 @@ defmodule Hotcode.Rollout do
     deploy_opts = Keyword.take(opts, [:force])
     target = target(binary)
 
+    drain(nodes, binary, opts)
+
     # Nothing is touched until EVERY node has said it would accept the patch. Otherwise the
     # nodes before a refusing one would run the new code for a while and then be put back.
     case preflight(nodes, binary) do
@@ -193,6 +199,27 @@ defmodule Hotcode.Rollout do
     {:ok, Hotcode.JSON.decode!(json)}
   rescue
     _ -> :error
+  end
+
+  # Waits on every node at once; the result is not used: the preflight that follows refuses what
+  # still lingers, with the same reason as without a wait. A peer on an older Hotcode has no
+  # `Hotcode.Drain` and does not wait.
+  defp drain(nodes, binary, opts) do
+    ms = Keyword.get_lazy(opts, :wait_for_old_code, &default_wait/0)
+
+    if is_integer(ms) and ms > 0 do
+      ms = min(ms, Hotcode.Drain.max_wait_ms())
+      :erpc.multicall(nodes, Hotcode.Drain, :await_envelope, [binary, ms], ms + 5_000)
+    end
+
+    :ok
+  end
+
+  defp default_wait do
+    case Application.get_env(:hotcode, :wait_for_old_code, 0) do
+      ms when is_integer(ms) and ms >= 0 -> ms
+      _ -> 0
+    end
   end
 
   # A dry run on each node: it verifies the signatures, base, requirements and policy exactly

@@ -9,7 +9,8 @@ if Code.ensure_loaded?(Plug.Router) do
         POST /promote                   body = signed promote (Hotcode.Spread.promote/1)
         POST /resume                    body = signed resume (Hotcode.Spread.resume/1)
         POST /plan[?scope=local]        body = signed envelope; dry run
-        POST /deploy[?scope=local]      body = signed envelope
+        POST /deploy[?scope=local]      body = signed envelope; `&wait_for_old_code=MS` waits
+                                        for processes on displaced code first (`Hotcode.Drain`)
         POST /rollback[?scope=local]
 
     Two independent checks guard every deploy:
@@ -139,7 +140,18 @@ if Code.ensure_loaded?(Plug.Router) do
 
     defp opts(conn) do
       q = Plug.Conn.fetch_query_params(conn).query_params
+      scope_opts(q) ++ wait_opts(q)
+    end
 
+    # `?wait_for_old_code=MS`: see `Hotcode.Drain` (capped at its maximum)
+    defp wait_opts(q) do
+      case Integer.parse(q["wait_for_old_code"] || "") do
+        {ms, ""} when ms >= 0 -> [wait_for_old_code: min(ms, Hotcode.Drain.max_wait_ms())]
+        _ -> []
+      end
+    end
+
+    defp scope_opts(q) do
       case q["scope"] do
         "local" ->
           [scope: :local]

@@ -112,6 +112,50 @@ defmodule Hotcode.TransportTest do
     end
   end
 
+  describe "over HTTP to an IPv6 address" do
+    setup do
+      reset()
+      trust!()
+      port = Hotcode.E2E.free_port()
+
+      case Hotcode.serve(port: port, ip: {0, 0, 0, 0, 0, 0, 0, 1}) do
+        {:ok, pid} ->
+          on_exit(fn ->
+            for {id, ^pid, _, _} <- Supervisor.which_children(Hotcode.Supervisor) do
+              Supervisor.terminate_child(Hotcode.Supervisor, id)
+              Supervisor.delete_child(Hotcode.Supervisor, id)
+            end
+
+            reset()
+            untrust!()
+          end)
+
+          {:ok, url: "http://[::1]:#{port}"}
+
+        other ->
+          flunk("no IPv6 loopback listener: #{inspect(other)}")
+      end
+    end
+
+    test "the client reaches an IPv6-only listener", %{url: url} do
+      c = Client.new(url, key: priv(:alice))
+      assert {:ok, %{"nodes" => _}} = Client.status(c)
+
+      assert {:ok, %{"ok" => true}} =
+               Client.deploy(c, signed(:v2, %{@session => nil}), scope: :local)
+
+      assert Loader.status().version == "2"
+    end
+
+    test "a fleet target given as an IPv6 literal, with a region", %{url: url} do
+      {:ok, [t]} = Hotcode.Fleet.parse_targets(url <> "=v6")
+      assert t.region == "v6"
+
+      assert {:ok, %{counts: %{deployed: 1}}} =
+               Hotcode.Fleet.run(signed(:v2, %{@session => nil}), [t], ctx: [key: priv(:alice)])
+    end
+  end
+
   describe "over Erlang distribution (a real peer node)" do
     @describetag :cluster
 

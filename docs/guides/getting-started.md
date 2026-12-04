@@ -33,8 +33,10 @@ Hotcode is not on Hex yet. Until it is, use a path or git dependency, for exampl
 `{:hotcode, "~> 0.1"}` below; `mix igniter.install hotcode` applies once it is published.
 
 **With [Igniter](https://hex.pm/packages/igniter):** one command adds the dependency and writes the
-node's configuration (`audience`, `allowed_prefixes` from your module prefix, `store_dir`,
-`threshold`) to `config/runtime.exs`, steps 1 and 3 below:
+node's configuration (`audience`, `allowed_prefixes`, `store_dir`, `threshold`) to
+`config/runtime.exs`, steps 1 and 3 below. `allowed_prefixes` gets your module prefix, `MyAppWeb`
+for a Phoenix application (`lib/my_app_web.ex` or a `:phoenix` dependency), and every other
+top-level namespace defined under `lib/`; the installer prints the list. Check it:
 
 ```
 mix igniter.install hotcode --audience production
@@ -83,7 +85,8 @@ what you give to the node.
 config :hotcode,
   trusted_keys: [%{name: "alice", public: "QwsIC7hunlG7OYwKtkI7..."}],
   audience: "prod",
-  allowed_prefixes: ["MyApp"],
+  # every top-level namespace you ship: a Phoenix app needs both, "MyApp" does not match "MyAppWeb"
+  allowed_prefixes: ["MyApp", "MyAppWeb"],
   store_dir: "/var/lib/my_app/hotcode",
   # the server listens on loopback unless you give it an address, and plain HTTP is refused off
   # loopback: bind the interface the deploy tool reaches, with a certificate
@@ -98,7 +101,7 @@ config :hotcode,
 |---|---|
 | `trusted_keys` | the public keys that may sign. **Required.** |
 | `audience` | the environment's name; every signed patch must carry it, so a patch signed for staging is useless against production. **Required.** |
-| `allowed_prefixes` | which modules a patch may touch. `"MyApp"` matches `MyApp` and `MyApp.*`. OTP, the Elixir standard library and Hotcode are always refused. **Required.** |
+| `allowed_prefixes` | which modules a patch may touch. `"MyApp"` matches `MyApp` and `MyApp.*`, not `MyAppWeb`: list every top-level namespace you ship (`MyAppWeb` for Phoenix controllers, LiveViews and channels). A changed module that no prefix matches is left out of the patch (*not shipped*). OTP, the Elixir standard library and Hotcode are always refused. **Required.** |
 | `store_dir` | where applied patches, the replay counter and the audit log live. Without it a restart loses patches. Recommended. |
 | `server` | the HTTP endpoint. Plain HTTP is refused off loopback, so use `tls:` for anything reachable. |
 
@@ -183,6 +186,47 @@ it, so a first signer cannot trick a second one. The patch expires after 15 minu
 
 Either way, whether code is *accepted* is decided by the signatures inside the patch, never
 by the transport.
+
+The HTTP endpoint starts when the `Bandit` module can be loaded and trust is configured.
+Hotcode does not start `:bandit` or `:plug` itself: keep them ordinary dependencies of your
+application (a release that lists `bandit: :load` loads the module without starting its
+application).
+
+### Reaching the node
+
+The server listens on loopback (`127.0.0.1`) unless `server: [ip: ...]` says otherwise, and
+serves plain HTTP only on a loopback address (`127.x.x.x` or `::1`). Anything else needs `tls:`.
+Ways to reach it from the machine that deploys:
+
+* **SSH tunnel.** Keep the default loopback listener, no certificate needed:
+  `ssh -N -L 4747:127.0.0.1:4747 deploy@host`, then deploy to `http://127.0.0.1:4747`.
+* **`fly proxy`.** `fly proxy 4747:4747 -a my-app` forwards a local port to one Machine's
+  private address (`--select` picks which Machine), so the server must listen there
+  (`ip: {0, 0, 0, 0, 0, 0, 0, 0}` on Fly's IPv6 network) and, being off loopback, needs `tls:`.
+  The client checks the certificate's name: issue it for `localhost`, deploy to
+  `https://localhost:4747` and trust it with `--cacert`. One proxy per Machine.
+* **A tunnel sidecar** (Cloudflare Tunnel, Tailscale Funnel, ngrok) running on the same host:
+  point it at `http://127.0.0.1:4747`, so the node keeps a loopback listener and TLS ends at
+  the tunnel; deploy to the tunnel's `https://` hostname. Put the hostname behind the tunnel's
+  access control as well if it offers one that a command-line client can pass (Cloudflare
+  Access service tokens need headers the `hotcode` client does not send: use an IP allow-list,
+  or Tailscale, instead).
+* **A reverse proxy** (nginx, Caddy, a load balancer). On the same host, forward to
+  `http://127.0.0.1:4747`; on another host, forward HTTPS to the node's TLS listener (plain HTTP
+  to a non-loopback address is refused unless `insecure_http: true`). Forward the path unchanged
+  (the client signs `/deploy`, `/plan`, ...; a path prefix on the proxy must be stripped before
+  the node sees it), pass the `x-hotcode-*` headers through, allow request bodies up to 64 MB,
+  and route to one node: each node issues its own challenge, so a load balancer that sends the
+  challenge and the signed request to two different nodes gets a `401`. Deploy to each node by
+  its own address.
+* **Tailscale or a VPN**: bind the tailnet address with `tls:`. See
+  [Deploying from CI](ci.md#tailscale).
+
+**IPv6.** The server listens on an IPv6 address given as an 8-tuple (`{0, 0, 0, 0, 0, 0, 0, 1}`,
+`{0, 0, 0, 0, 0, 0, 0, 0}`), without an `:inet6` option: checked on OTP 27, 28 and 29 (not on
+26). The `hotcode` client and `mix hotcode.*` tasks try IPv6 first, then IPv4 (their own `:httpc`
+profile with `ipfamily: :inet6fb4`), so an IPv6 literal such as `http://[::1]:4747`, or a name
+that resolves only to IPv6, works as well as an IPv4 address.
 
 ## Releases and development nodes
 

@@ -44,22 +44,23 @@ fill this table for the project and show it to the human.
 | shape | fit | notes |
 |---|---|---|
 | Mix release, VM + systemd | good | `store_dir` via `StateDirectory=`, outside the release dir; loopback server + SSH tunnel works without TLS |
-| Mix release in Docker on ECS/Fargate | fair | ephemeral disk (EFS or accept losing patches on task restart); hard part is a network path from CI |
+| Mix release in Docker on ECS/Fargate | fair | ephemeral disk (EFS, `store_fetch` from a bucket, or accept losing patches on task restart); hard part is a network path from CI; `hotcode push --targets-cmd` over the tasks |
 | Mix release on Kubernetes | fair | `store_dir` on a PVC (StatefulSet) or accept loss; ClusterIP + port-forward or Tailscale; ask about immutable-image policy |
-| Fly.io, always on, with a volume | good | `store_dir` on the volume; reach 4747 over the private (IPv6) network |
+| Fly.io, always on, with a volume | good | `store_dir` on the volume; reach 4747 over the private (IPv6) network or through `fly proxy` |
 | Scale to zero, serverless, ephemeral only | not a fit | a stopped machine restarts on the image |
 | Immutable image by policy | not a fit unless the human accepts patches that last until the next image | |
 | Desktop / CLI / library | not a fit | stop |
 | One node | good | `mix hotcode.deploy` |
-| Independent nodes (no Erlang distribution) | fair | CI pushes the same envelope to each node in turn; no built-in fan-out or automatic undo |
+| Independent nodes (no Erlang distribution) | good | `hotcode push patch.hcp --targets FILE`: canary, soak, bounded parallelism, health checks, signed undo of the nodes done; no `applied?/1` gate |
 | Erlang cluster, one region, tens of nodes | good | serial roll with health checks and automatic undo |
 | Erlang cluster, many regions or hundreds of nodes | good, more setup | canaries then `mode: :spread` with a signed rollout policy |
 
 Ask the human, and write down the answers:
 
 1. **Transport**: how will the deploy command reach each node? HTTPS on `server:` (TLS needed off
-   loopback), loopback HTTP through an SSH or `fly proxy` tunnel, or Erlang distribution (needs
-   the cookie, which is full trust). Prefer HTTPS or a tunnel.
+   loopback), loopback HTTP through an SSH tunnel or a same-host tunnel sidecar, HTTPS through
+   `fly proxy`, or Erlang distribution (needs the cookie, which is full trust). Prefer HTTPS or a
+   tunnel. The `hotcode` client reaches IPv4 and IPv6 addresses.
 2. **Keys**: who signs, how many signers (recommend `threshold: 2` for production: CI plus a
    person, or two people), where private keys live (laptops, the CI secret store, never a server),
    where the node reads public keys from (an env var or secret read in `config/runtime.exs`).
@@ -106,7 +107,7 @@ The hazards, each detailed in `references/hazards.md` (detection, cause, fix):
 | `priv/` (static assets, templates, migrations), `.app` | never in a patch | release | restart-only |
 | process dictionary, `Agent` | never migrated | move into GenServer state | hot after the move |
 | GenStage, Broadway, `gen_event`, Postgrex replication, Ranch/ThousandIsland handlers, `gen_statem` | found under the library's module: no `code_change`, no struct migration | `hosts:` entry; `code_change/4` by hand for `gen_statem` | hot, partly untested |
-| Phoenix channels and LiveViews | only struct migration runs; their `code_change` is not called; Cowboy transport state is not reachable | read new assigns with defaults; Bandit: `carriers: [Bandit.DelegatingHandler]` | hot |
+| Phoenix channels and LiveViews | their `code_change/3` runs on the socket (Phoenix forwards it); a new assign is not added without one; Cowboy transport state is not reachable | `use Hotcode.Versioned, vsn: N, gen_server: false` when assigns change, or read new assigns with defaults; Bandit: `carriers: [Bandit.DelegatingHandler]` | hot |
 | `terminate/2` closing sockets | a swap's client is dropped | check `Hotcode.Swap.swapping?/0` | hot |
 | registry from `Application.spec(app, :modules)` | new modules missing | rebuild from `:code.all_loaded()` in `after_deploy/1` | hot |
 | `:erpc`, `:rpc`, `gen_rpc`, `{name, node}` calls, PubSub payloads | mixed releases during a roll | three releases: readers, gated writers, cleanup | hot, sequenced |
@@ -118,10 +119,10 @@ Before you change any code, print a table with one row per stateful module or pr
 ```
 | module / process | kind | state | verdict | change needed |
 |---|---|---|---|---|
-| MyApp.Cart | GenServer | plain map | needs conversion | use Hotcode.Versioned, vsn: 1 (release first) |
+| MyApp.Cart | GenServer | plain map | needs conversion | use Hotcode.Versioned, vsn: 1 (hot, state kept) |
 | MyApp.Feed.Listener | spawn_link accept loop | socket | needs conversion | GenServer acceptor or __MODULE__.accept |
 | MyApp.Application | Application | - | restart-only | move ETS owner out |
-| MyAppWeb.RoomChannel | Phoenix channel | assigns | hot-deployable | read new assigns with defaults |
+| MyAppWeb.RoomChannel | Phoenix channel | assigns | hot-deployable | `use Hotcode.Versioned, vsn: 1, gen_server: false` before assigns change |
 ```
 
 Verdicts: **hot-deployable** (works as is), **needs conversion** (say which template), or
@@ -145,7 +146,9 @@ Dependencies (Hotcode is not on Hex yet; pin a commit):
 With Igniter in the project, `mix hotcode.install --audience prod --threshold 2` (once `:hotcode`
 is a dependency; `mix igniter.install hotcode` once it is on Hex) writes the node config to
 `config/runtime.exs` and adds Credo and the rules. It derives `allowed_prefixes` from the app
-prefix and adds `MyAppWeb` only when `lib/my_app_web.ex` exists. Check the result.
+prefix, adds `MyAppWeb` for a Phoenix app (`lib/my_app_web.ex` or a `:phoenix` dependency) and
+every other top-level namespace defined under `lib/`, and prints the list. Path dependencies are
+not added. Check the result.
 
 `config/runtime.exs`, inside the production branch, failing loudly when a key is missing:
 
@@ -198,10 +201,12 @@ Templates with before and after code: `references/conversion-templates.md`. Rule
 * **`use Hotcode.Versioned, vsn: N`** for state that changes meaning, and for plain maps.
   `upgrade(k, state)` takes vk to vk+1; `downgrade(k, state)` takes vk to vk-1 and lives in the
   newer module. Bump `vsn` only when the state changes. Keep every old step. Steps must be pure.
-  It replaces `use GenServer` (and calls it without options); with `use GenServer, restart: ...`
-  use the manual form (`@behaviour Hotcode.Versioned`, `@vsn`, a delegating `code_change/3`).
-  Introducing it on a running module must ship as a normal release: a hot deploy is refused with
-  `{:unsupported_transition, _, _}`.
+  It replaces `use GenServer` and passes other options to it
+  (`use Hotcode.Versioned, vsn: 1, restart: :temporary`). On a Phoenix channel or LiveView use
+  `gen_server: false`: only `code_change/3` is generated, and Phoenix forwards it with the socket.
+  Introducing it on a running module can be a hot deploy if it starts at `vsn: 1`: the live state
+  is taken as version 1 and kept. Change the state in the next release (`vsn: 2`). Starting at
+  `vsn: 2` or higher from an unversioned module is refused with `{:unsupported_transition, _, _}`.
 * **`use Hotcode.Table, vsn: N, name: :t`** for ETS rows that change shape or must survive their
   owner: `:public` only, `create/0` in the owner, `adopt/3` for an existing table.
 * **`Hotcode.Swap.child(sup, id)`** to replace a static child keeping state and sockets; every
@@ -211,8 +216,9 @@ Templates with before and after code: `references/conversion-templates.md`. Rule
   `MyApp.Supervisor` module. Add a child in one deploy and use it in the next.
 * **Hooks**: `Hotcode.Hook.before_deploy/1` to veto (jobs running, a drain in progress),
   `after_deploy/1` to re-put `persistent_term`, rebuild registries, flush caches.
-* Every conversion that changes how a process is built (new `@vsn`, new owner, new supervisor)
-  ships in a normal release before the first hot deploy that relies on it.
+* Every conversion that changes how a process is built (new owner, new supervisor) ships in a
+  normal release before the first hot deploy that relies on it. Adopting
+  `use Hotcode.Versioned, vsn: 1` is the exception: it can be hot, with no state change.
 
 Make small, separate changes per module so the human can review each.
 
@@ -243,10 +249,11 @@ end
 * `with_load/3` plus `assert_no_lost_messages/2` for processes that take traffic.
 * `Hotcode.Test.Cluster.start/2` for mixed-version tests on real `:peer` nodes (needs `epmd`; tag
   them and exclude the tag where distribution cannot start).
-* `mix hotcode.check --strict` runs the eleven Credo rules (exit 16 on a finding). They miss:
-  closures built in another module or kept in opts and child specs, logger filters, accept loops,
-  `@derive`, Application-callback modules, process dictionary state, `.app` module registries.
-  The audit script covers those as leads.
+* `mix hotcode.check --strict` runs the seventeen Credo rules (exit 16 on a finding). They miss:
+  closures built in another module or passed through `Keyword.get(opts, :x, fn ...)` defaults,
+  option names outside HC0012's `keys:` list, `sni_fun`/`verify_fun` set through variables,
+  Francis `ws`/`sse` handlers, changes to `use Application` modules, `.app` module registries,
+  `:protected` tables. The audit script covers those as leads.
 * The tests do not cover a whole-release diff, signatures or the cluster: STEP 7 does.
 
 ## STEP 6: build, release, CI
@@ -281,18 +288,21 @@ Details and full workflow files: `references/ci-recipes.md`.
 4. Rehearse the undo: `mix hotcode.rollback TARGET --key K` (same signers as a deploy). With
    `threshold: 2`: `--out rb.hcp`, `hotcode sign`, `--file rb.hcp`. Confirm the old version.
 5. Restart the staging node and confirm the patch is re-applied from `store_dir` (or, on an
-   ephemeral disk, that the team accepts it is not).
+   ephemeral disk, from `store_fetch`, or that the team accepts it is not).
 6. Deploy the same change twice in a row (two releases) to flush out `:badfun` and lingering code.
 7. Only then propose production, with the human present.
 
 ## STEP 8: rollout strategy
 
 * **One node**: `mix hotcode.deploy TARGET`, dry run first.
-* **Independent nodes** (no distribution): Hotcode has no fan-out. Build once against one node
-  (all nodes must run the same release), sign once, then push to each node in turn from CI,
-  canary first, stop on any non-zero exit, check `hotcode status` between nodes, roll back the
-  nodes already done on failure. Use `--ttl-minutes` long enough for the loop.
-  `Hotcode.Cluster.applied?/1`, convergence, deadman and spread do not exist here: say so.
+* **Independent nodes** (no distribution): build once against one node or against the manifest
+  saved with the release (`mix hotcode.build --manifest manifest.json`; all nodes must run the
+  same release), sign once, then `hotcode push patch.hcp --targets targets.txt --canary 1
+  --soak 5m --max-parallel N --health-url ... --json`: it surveys every node, deploys the canary,
+  soaks, rolls the rest region by region, and on failure rolls back the nodes it changed (signed
+  by the same keys, or `--rollback-file`). A rerun skips nodes already on the release. Use
+  `--ttl-minutes` long enough for the whole fleet. `Hotcode.Cluster.applied?/1`, convergence,
+  deadman and spread do not exist here: say so.
 * **Erlang cluster, small**: `mix hotcode.deploy` rolls node by node (preflight on every node,
   health check after each, undo on failure). Set `health_check` and `settle`. Add
   `expected_nodes`. `convergence: [mode: :report]` (default) reports drift; `:converge` pulls
@@ -306,7 +316,9 @@ Details and full workflow files: `references/ci-recipes.md`.
 * **Mixed versions**: a change to anything nodes send each other takes three releases (readers;
   writers gated by `applied?/1`, built with `--requires r1 --version r2`; cleanup). Roll back only
   the newest release.
-* **Migrations**: hot deploys run no Ecto migrations. Run them first, backward compatible.
+* **Migrations**: hot deploys run no Ecto migrations, and a patch does not carry
+  `priv/repo/migrations`. Expand first (a release, or `mix ecto.migrate` from CI), deploy hot,
+  contract in a later release (`docs/guides/limits.md#database-migrations`).
 
 ## Final report and rules of conduct
 

@@ -105,6 +105,25 @@ defmodule Hotcode.InstallTest do
     assert text =~ "threshold: 2"
   end
 
+  test "a Phoenix dependency adds MyAppWeb, and other namespaces under lib/ are listed" do
+    text =
+      project(%{
+        "lib/my_app_database/repo.ex" => "defmodule MyAppDatabase.Repo do\nend\n",
+        "lib/mix/tasks/my_app.seed.ex" => "defmodule Mix.Tasks.MyApp.Seed do\nend\n"
+      })
+      |> Igniter.Project.Deps.add_dep({:phoenix, "~> 1.8"})
+      |> install()
+      |> runtime()
+
+    assert text =~ ~s|allowed_prefixes: ["MyApp", "MyAppWeb", "MyAppDatabase"]|
+  end
+
+  test "the notice names the prefixes and says MyApp does not match MyAppWeb" do
+    igniter = project() |> install()
+    assert Enum.any?(igniter.notices, &(&1 =~ ~s|allowed_prefixes: ["MyApp"]|))
+    assert Enum.any?(igniter.notices, &(&1 =~ ~s|"MyApp" does not match "MyAppWeb"|))
+  end
+
   test "installing twice changes nothing the second time" do
     once = project() |> install() |> apply_igniter!()
     assert_unchanged(install(once), "config/runtime.exs")

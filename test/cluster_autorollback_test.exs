@@ -286,6 +286,8 @@ defmodule Hotcode.ClusterAutoRollbackTest do
       # d is back: every node that has "2" can be reached, and it is undone on all three
       mesh([a, b, c, d])
       wait_until(fn -> vsn(a) == "1" and vsn(b) == "1" and vsn(d) == "1" end)
+      # the audit event is written just after the undo: wait for it rather than race it
+      wait_until(fn -> auto_events(dir, [a, b, c, d]) != [] end)
       assert [_] = auto_events(dir, [a, b, c, d])
     end
 

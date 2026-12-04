@@ -299,8 +299,9 @@ handlers changes in both at once:
 config :hotcode, carriers: [Bandit.DelegatingHandler]
 ```
 
-(A **LiveView** needs none of this: it runs your code, so it is found by inspecting its state
-whenever a struct changes.) Hotcode's own HTTP endpoint is also a Bandit server; its processes are never treated as deploy
+(A **LiveView** or channel needs none of this: it runs your code, so it is found by inspecting
+its state whenever a struct changes, and its `code_change/3` runs when its own module changes,
+see [State migration](state-migration.md#phoenix-channels-and-liveviews).) Hotcode's own HTTP endpoint is also a Bandit server; its processes are never treated as deploy
 targets, whatever `carriers` says.
 
 ### If it goes wrong

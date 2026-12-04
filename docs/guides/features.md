@@ -61,7 +61,7 @@ versions it runs on, what it does not do, and how it is tested.
 
 | feature | guide |
 |---|---|
-| eleven Credo rules for hot-deploy mistakes (`@on_load`, NIFs, closures kept in state, missing migration steps, local receive loops, compile-time env, a `terminate` that closes a swapped socket and others) | [Credo rules](static-analysis.md) |
+| seventeen Credo rules for hot-deploy mistakes (`@on_load`, NIFs, closures kept in state or in options, missing migration steps, local receive and accept loops, compile-time env, a `terminate` that closes a swapped socket and others) | [Credo rules](static-analysis.md) |
 | `mix hotcode.check` runs them with no configuration; `mix hotcode.credo.install` adds them to `.credo.exs` | [Credo rules](static-analysis.md) |
 | an Igniter installer: `mix igniter.install hotcode` (or `mix hotcode.install`) | [Getting started](getting-started.md) |
 | `use Hotcode.Test`: build the next version in a test, deploy it under live processes, and assert the same pid, migrated state, rollback, a second deploy, ETS rows, no lost messages, and mixed-version `:peer` clusters | [Testing your hot deploys](testing.md) |

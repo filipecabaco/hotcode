@@ -122,7 +122,10 @@ if Code.ensure_loaded?(Credo.Check) do
     defp holds_closure(list) when is_list(list), do: first(list)
     defp holds_closure(_), do: nil
 
-    defp external_capture?({{:., _, [_mod, _fun]}, _, args}) when is_list(args) do
+    # `&(&1.field)` and `&(&1.fun(&2))` are anonymous functions, not external captures
+    defp external_capture?({{:., _, [{:&, _, _}, _fun]}, _, _}), do: false
+
+    defp external_capture?({{:., _, [_mod, _fun]}, _, args}) when is_list(args) and args != [] do
       args |> Enum.with_index(1) |> Enum.all?(fn {a, i} -> match?({:&, _, [^i]}, a) end)
     end
 

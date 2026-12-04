@@ -34,14 +34,25 @@ defmodule Hotcode.Client do
   def manifest(%{transport: :http} = c), do: http(c, :get, "/manifest")
   def manifest(%{transport: :node} = c), do: rpc(c, Hotcode.Manifest, :local, [])
 
-  def status(%{transport: :http} = c), do: http(c, :get, "/status")
-  def status(%{transport: :node} = c), do: rpc(c, Hotcode.Rollout, :status_cluster, [])
+  @doc """
+  The deploy history of the node and its peers (`Hotcode.Rollout.status_cluster/1`).
+  `scope: :local` asks for the node that answers only.
+  """
+  def status(client, opts \\ [])
+  def status(%{transport: :http} = c, opts), do: http(c, :get, "/status" <> query(opts))
+
+  def status(%{transport: :node} = c, opts),
+    do: rpc(c, Hotcode.Rollout, :status_cluster, [Keyword.take(opts, [:scope])])
 
   def plan(%{transport: :http} = c, envelope), do: http(c, :post, "/plan", envelope)
 
   def plan(%{transport: :node} = c, envelope),
     do: c |> rpc(Hotcode.Loader, :plan_binary, [envelope]) |> unwrap()
 
+  @doc """
+  Sends a signed envelope to be rolled out. Options: `scope: :local | :canary` (with `:canary`,
+  `:canary_region`), and `wait_for_old_code: ms` (see `Hotcode.Drain`).
+  """
   def deploy(client, envelope, opts \\ [])
 
   def deploy(%{transport: :http} = c, envelope, opts),
@@ -53,7 +64,7 @@ defmodule Hotcode.Client do
       |> rpc(
         Hotcode.Rollout,
         :deploy_cluster,
-        [envelope, Keyword.take(opts, [:scope, :canary, :canary_region])],
+        [envelope, Keyword.take(opts, [:scope, :canary, :canary_region, :wait_for_old_code])],
         @roll_ms
       )
       |> unwrap()
@@ -90,20 +101,24 @@ defmodule Hotcode.Client do
         @roll_ms
       )
 
+  # `?scope=local`, `?scope=canary&canary=N&canary_region=R`, and `wait_for_old_code=MS` with any
+  # of them. The query is part of what the request signs.
   defp query(opts) do
-    case opts[:scope] do
-      :local ->
-        "?scope=local"
+    scope =
+      case opts[:scope] do
+        :local ->
+          [scope: "local"]
 
-      :canary ->
-        "?" <>
-          URI.encode_query(
-            [scope: "canary", canary: opts[:canary], canary_region: opts[:canary_region]]
-            |> Enum.reject(fn {_, v} -> is_nil(v) end)
-          )
+        :canary ->
+          [scope: "canary", canary: opts[:canary], canary_region: opts[:canary_region]]
 
-      _ ->
-        ""
+        _ ->
+          []
+      end
+
+    case Enum.reject(scope ++ [wait_for_old_code: opts[:wait_for_old_code]], &is_nil(elem(&1, 1))) do
+      [] -> ""
+      params -> "?" <> URI.encode_query(params)
     end
   end
 
@@ -126,10 +141,9 @@ defmodule Hotcode.Client do
   end
 
   defp http(c, method, path, body \\ "", timeout \\ @call_ms) do
-    {:ok, _} = Application.ensure_all_started(:inets)
-    {:ok, _} = Application.ensure_all_started(:ssl)
+    profile = profile()
     # each request is signed over a fresh challenge issued by this very node
-    with {:ok, %{"nonce" => nonce}} <- challenge(c) do
+    with {:ok, %{"nonce" => nonce}} <- challenge(c, profile) do
       {fp, sig, len, sha} = Hotcode.Trust.sign_request(c.key, nonce, method, path, body)
 
       headers = [
@@ -140,16 +154,49 @@ defmodule Hotcode.Client do
         {~c"x-hotcode-body-sha256", String.to_charlist(sha)}
       ]
 
-      send_signed(c, method, path, body, headers, timeout)
+      send_signed(c, method, path, body, headers, timeout, profile)
     end
   end
 
-  defp challenge(c) do
+  @doc false
+  # Our own `:httpc` profile, so that its options never change the application's default one:
+  # IPv6 first, then IPv4 (`:inet6fb4`), so an IPv6-only address (`http://[fdaa::1]:4747`, a name
+  # with only an AAAA record) is reachable as well as an IPv4 one.
+  def profile do
+    {:ok, _} = Application.ensure_all_started(:inets)
+    {:ok, _} = Application.ensure_all_started(:ssl)
+
+    case :inets.start(:httpc, profile: :hotcode) do
+      {:ok, _} -> :ok
+      {:error, {:already_started, _}} -> :ok
+    end
+
+    :ok = :httpc.set_options([ipfamily: :inet6fb4], :hotcode)
+    :hotcode
+  end
+
+  @doc false
+  # `:httpc` writes the Host header of an IPv6 literal without its brackets (`::1:4747`), which
+  # servers reject (400): give it explicitly
+  def host_header(url) do
+    case URI.parse(url) do
+      %URI{host: host, port: port} when is_binary(host) ->
+        if String.contains?(host, ":"),
+          do: [{~c"host", String.to_charlist("[#{host}]:#{port}")}],
+          else: []
+
+      _ ->
+        []
+    end
+  end
+
+  defp challenge(c, profile) do
     case :httpc.request(
            :get,
-           {String.to_charlist(c.target <> "/challenge"), []},
+           {String.to_charlist(c.target <> "/challenge"), host_header(c.target)},
            http_opts(c),
-           []
+           [],
+           profile
          ) do
       {:ok, {{_, 200, _}, _, resp}} -> {:ok, Hotcode.JSON.decode!(to_string(resp))}
       {:ok, {{_, status, _}, _, _}} -> {:error, {status, :no_challenge}}
@@ -157,15 +204,17 @@ defmodule Hotcode.Client do
     end
   end
 
-  defp send_signed(c, method, path, body, headers, timeout) do
+  defp send_signed(c, method, path, body, headers, timeout, profile) do
     url = String.to_charlist(c.target <> path)
+
+    headers = host_header(c.target) ++ headers
 
     request =
       if method == :get,
         do: {url, headers},
         else: {url, headers, ~c"application/octet-stream", body}
 
-    case :httpc.request(method, request, http_opts(c, timeout), []) do
+    case :httpc.request(method, request, http_opts(c, timeout), [], profile) do
       {:ok, {{_, status, _}, _, resp}} when status < 300 ->
         {:ok, Hotcode.JSON.decode!(to_string(resp))}
 

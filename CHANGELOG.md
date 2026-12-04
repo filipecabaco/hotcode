@@ -11,6 +11,33 @@ and not yet run against a production fleet.
 
 ### Added
 
+- Fleets that are not an Erlang cluster (`Hotcode.Fleet`, [guide](docs/guides/ci.md#a-fleet-that-is-not-an-erlang-cluster)):
+  `hotcode push patch.hcp --targets FILE|-` (or `--target URL[=REGION]`, `--targets-cmd CMD`)
+  surveys every node (status and dry run; nodes already on the release are skipped, so a rerun
+  resumes), deploys `--canary N` nodes, checks them (the node's status and `--health-url`),
+  waits `--soak`, then the rest region by region, `--max-parallel` at a time, and past
+  `--max-failures` halts and rolls back the nodes it changed with a rollback signed by the same
+  keys (or `--rollback-file`, or `--no-rollback`). One JSON entry per target; the exit codes keep
+  their meaning (3 or 4: nothing changed anywhere, 5: a target failed after something changed).
+  `hotcode status --targets` reports every node. The per-node calls go through
+  `Hotcode.Fleet.Transport` (`Hotcode.Fleet.HTTP` by default); `Hotcode.Client.status/2` takes
+  `scope: :local`.
+- Building without reaching a node: `mix hotcode.manifest --out manifest.json [--release DIR]`
+  saves what a build or an assembled release contains (`Hotcode.Manifest.from_build/2`: module
+  MD5s and code digests, application versions, OTP and Elixir, `MIX_ENV`, release, audience,
+  `allowed_prefixes`), `mix hotcode.build --manifest manifest.json` builds against it, and
+  `hotcode describe manifest.json` summarizes it. The node still checks the patch's base, OTP,
+  audience, policy and signatures itself: a stale manifest can only make it refuse.
+- `store_fetch: {m, f, a}`: a node without a durable disk is handed, at boot, the signed
+  envelopes it should run (`Hotcode.Store.fetch_dir/1` for a directory), each verified and
+  re-applied like a stored patch, in `seq` order, merged with `store_dir`. Operations guide:
+  "Ephemeral disks and immutable images".
+- Waiting for old code: `--wait-for-old-code 60s` on `push`, `deploy` and the fleet push
+  (`?wait_for_old_code=MS`, `Hotcode.Rollout` option `:wait_for_old_code`,
+  `config :hotcode, wait_for_old_code:`) re-checks the processes still on a displaced version
+  for up to that long before the preflight refuses `:lingering_old_code`. `Hotcode.Drain`
+  (`wait_for_old_code/3`, `lingering/1`, `await_children/3`, `await_envelope/2`) for
+  `before_deploy/1` hooks that drain a `Task.Supervisor` or Oban queues first.
 - An agent skill in `skills/hotcode/` ([guide](docs/guides/agent-skill.md)): instructions for a
   coding agent adopting Hotcode in a project (deployment-shape triage, audit, classification,
   configuration, conversions, tests, CI, first deploy, rollout), references, and
@@ -140,6 +167,34 @@ and not yet run against a production fleet.
   `:gen_statem` `terminate` that closes a socket or port, or stops a listener, without calling
   `Hotcode.Swap.swapping?/0`. During a swap it would close the connection handed to the
   replacement process. There are now eleven rules.
+- Credo rules `HC0012` to `HC0017`: `ClosureInOptions` (an `fn` or local capture in a child spec,
+  `start: {M, F, [fn]}`, or a long-kept option: `configure:`, `after_connect:`, `measurement:`,
+  `tag_values:`, `keep:`, `drop:`, `sni_fun:`, `verify_fun:`), `LoggerLocalFilter` (`:logger`
+  filters and handler configs with closures), `LocalAcceptLoop` (an `accept`/`recv` loop that
+  calls itself locally), `DeriveOutsidePrefix` (`@derive` of a standard-library protocol),
+  `ProcessDictionaryState` (`Process.put` in a GenServer callback) and
+  `ApplicationStartSideEffects` (tables, terms and handlers set up in `Application.start/2`).
+  There are now seventeen rules. `&(&1.field)` is now seen as an anonymous function by
+  `HC0003` and `HC0005` too.
+- Phoenix channels and LiveViews get their `code_change/3`: a deploy that changes a channel or
+  LiveView module (found by the initial call Phoenix sets, `{Mod, :join, 3}` or
+  `{Mod, :mount, 3}`, and the module's `@behaviour`) runs `:sys.change_code` on its processes,
+  which Phoenix forwards to the module with the socket as the state, and the rollback pre-flight
+  of a `Hotcode.Versioned` channel or LiveView reads that socket. No configuration. Before, these
+  processes were only suspended and struct-migrated.
+- `use Hotcode.Versioned` passes its other options to `use GenServer` (`restart:`, `shutdown:`,
+  `id:`), and `gen_server: false` generates only `code_change/3` (for a Phoenix channel or
+  LiveView).
+- `use Hotcode.Versioned, vsn: 1` can be added to a running module in a hot deploy: the state of
+  the unversioned release is taken as version 1 and kept, both ways. Going from an unversioned
+  release straight to `vsn: 2` or higher is still refused (`{:unsupported_transition, old, new}`),
+  now with a message saying to ship `vsn: 1` first.
+- `mix hotcode.install` adds `MyAppWeb` to `allowed_prefixes` for a `:phoenix` dependency too,
+  and every other top-level namespace defined under `lib/`; its notice prints the list.
+- Guides: reaching the node through SSH tunnels, `fly proxy`, tunnel sidecars, reverse proxies,
+  and IPv6 (getting started); the application's own `priv/` and Ecto migrations with hot deploys
+  (limits); where Hotcode does not fit; `persistent_term`, `Agent` and memory during a migration
+  (state migration).
 - Support for Elixir 1.17 and OTP 26. The test matrix runs eight pairs from Elixir 1.17 / OTP 26
   to Elixir 1.20 / OTP 29 (`.github/workflows/ci.yml`; locally `scripts/matrix.exs`). Hotcode
   reads JSON with the built-in `JSON` module from Elixir 1.18, and with the optional `jason` on

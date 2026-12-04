@@ -153,9 +153,7 @@ end
 ```
 
 Deploying it moves every live session from 2 to 3: a client at `count=3` is at `cents=300`, and
-its next `inc` answers `v3 cents=400`. This needs the release being upgraded to declare its
-version already. A plain GenServer (steps 1 and 2) has none, and Hotcode does not guess a
-transition from it, so put `use Hotcode.Versioned, vsn: 1` in your next ordinary release. The
+its next `inc` answers `v3 cents=400`. A plain GenServer (steps 1 and 2) declares no version. A release that adds `use Hotcode.Versioned, vsn: 1` to it is accepted and keeps the state; a first release that jumps straight to `vsn: 2` or higher is refused before loading, because Hotcode does not guess a transition from an unversioned module. The
 rules for version steps are in [State migration](state-migration.md).
 
 ## Step 6: roll back

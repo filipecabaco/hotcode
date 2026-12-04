@@ -9,7 +9,8 @@ if Code.ensure_loaded?(Igniter) do
     (or, when `:hotcode` is already a dependency, `mix hotcode.install`). It
 
     * adds `config :hotcode` to `config/runtime.exs` for `:prod`: the `audience` (`--audience`,
-      default `"prod"`), `allowed_prefixes` (your application's module prefix), `store_dir`
+      default `"prod"`), `allowed_prefixes` (your application's module prefix, plus `MyAppWeb`
+      for a Phoenix application and every other top-level namespace defined under `lib/`), `store_dir`
       (`--store-dir`, default `/var/lib/<app>/hotcode`) and `threshold: 1`;
     * adds Credo to your dev and test dependencies and the Hotcode rules to `.credo.exs`
       (`--no-credo` to skip), see `mix hotcode.check`;
@@ -47,7 +48,7 @@ if Code.ensure_loaded?(Igniter) do
       prefix = igniter |> Igniter.Project.Module.module_name_prefix() |> inspect()
       store_dir = opts[:store_dir] || "/var/lib/#{app}/hotcode"
 
-      prefixes = [prefix] ++ web_prefix(igniter, app, prefix)
+      {igniter, prefixes} = prefixes(igniter, app, prefix)
 
       igniter
       |> configure_node(opts[:audience], prefixes, store_dir, opts[:threshold])
@@ -61,6 +62,9 @@ if Code.ensure_loaded?(Igniter) do
 
       then add `trusted_keys: [%{name: "alice", public: "..."}]` to the `config :hotcode` in
       config/runtime.exs (the command prints the line). See the getting-started guide.
+
+      allowed_prefixes: #{inspect(prefixes)}. A patch ships only modules under these names
+      ("#{prefix}" does not match "#{prefix}Web"): add any namespace you ship that is not listed.
       """)
     end
 
@@ -81,9 +85,43 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
-    # a Phoenix application keeps its web modules under `MyAppWeb`, which `MyApp` does not match
-    defp web_prefix(igniter, app, prefix) do
-      if Igniter.exists?(igniter, "lib/#{app}_web.ex"), do: [prefix <> "Web"], else: []
+    # `MyApp` does not match `MyAppWeb`: a Phoenix application keeps its web modules there, and
+    # an application may define other top-level namespaces under lib/ (`MyAppDatabase`)
+    defp prefixes(igniter, app, prefix) do
+      web =
+        if Igniter.exists?(igniter, "lib/#{app}_web.ex") or Deps.has_dep?(igniter, :phoenix),
+          do: [prefix <> "Web"],
+          else: []
+
+      {igniter, found} = lib_namespaces(igniter)
+      {igniter, Enum.uniq([prefix | web] ++ Enum.sort(found))}
+    end
+
+    # The first segment of every `defmodule` under lib/, except Elixir's own namespaces (a
+    # `Mix.Tasks.*` task must not open `Mix` to patches).
+    defp lib_namespaces(igniter) do
+      igniter = Igniter.include_glob(igniter, "lib/**/*.ex")
+
+      found =
+        for source <- Rewrite.sources(igniter.rewrite),
+            String.starts_with?(source.path, "lib/"),
+            [_, name] <-
+              Regex.scan(~r/^\s*defmodule\s+([A-Z]\w*)/m, Rewrite.Source.get(source, :content)),
+            not elixir_namespace?(name),
+            uniq: true,
+            do: name
+
+      {igniter, found}
+    end
+
+    defp elixir_namespace?(name) do
+      mod = Module.concat([name])
+
+      Code.ensure_loaded?(mod) and
+        match?(
+          {:ok, app} when app in [:elixir, :mix, :iex, :logger, :ex_unit, :eex],
+          :application.get_application(mod)
+        )
     end
 
     # `JSON` is in Elixir from 1.18; before that Hotcode uses Jason (an optional dependency)

@@ -1,7 +1,12 @@
 defmodule Mix.Tasks.Hotcode.Push do
-  @shortdoc "Uploads a signed patch envelope to a running node/cluster"
+  @shortdoc "Uploads a signed patch envelope to a running node/cluster, or to a fleet"
   @moduledoc """
       mix hotcode.push patch.hcp TARGET [--key FILE] [--dry-run] [--local] [--cookie C] [--json]
+        [--wait-for-old-code 60s]
+      mix hotcode.push patch.hcp --targets FILE|- | --target URL ... | --targets-cmd CMD
+        --key FILE [--max-parallel N] [--canary N] [--soak 5m] [--max-failures N]
+        [--health-url URL] [--health-timeout 30s] [--region-order R1,R2]
+        [--rollback-file F | --no-rollback] [--wait-for-old-code 60s] [--dry-run] [--json]
 
   `TARGET` is `https://host:4747` (needs `--key` to sign the request) or a node
   name (`app@10.0.0.5`, cookie). Whatever the transport, the node decides by the
@@ -12,6 +17,32 @@ defmodule Mix.Tasks.Hotcode.Push do
   name; N per region when a region is named). The nodes then spread it themselves; follow it with
   `hotcode status --spread` or wait for it with `hotcode wait`. Without the flags the default
   comes from the policy's `canary` field only when one of them is given.
+
+  `--wait-for-old-code 60s` (1 s to 10 minutes): before refusing a deploy because a process still
+  runs the old version of a module the patch replaces (`:lingering_old_code`), each node waits up
+  to that long for it to end. See `Hotcode.Drain`.
+
+  ## A fleet that is not an Erlang cluster
+
+  With `--targets FILE` (one `https://host:4747[=REGION]` per line; `-` reads standard input),
+  `--target URL[=REGION]` (repeatable) or `--targets-cmd CMD` (a shell command that prints the
+  list, such as one that lists ECS tasks or Fly machines), the envelope goes to each node on its
+  own (`scope: local`), see `Hotcode.Fleet`: every target is surveyed (status and dry run) first
+  and the ones already on the release are skipped, then `--canary N` targets (default 1, here
+  NOT the spread's canaries) are deployed and checked, `--soak` passes, and the rest follow
+  region by region, `--max-parallel` at a time (default 1). Each target is checked after its
+  deploy: its status must list the release, and `--health-url` (where `{host}` is the target's
+  host; a `health=URL` field in the file overrides it) must answer 2xx within
+  `--health-timeout`. More than `--max-failures` failed targets (default 0; a canary failure
+  always) halts the push and rolls back the targets it changed with a rollback signed by the same
+  `--key`s, or `--rollback-file F` (pre-signed: needed when one key is below the threshold), or
+  nothing with `--no-rollback`. `--dry-run` surveys only.
+
+  The result (`--json`) lists every target with its `status`: `deployed`, `skipped`, `planned`,
+  `failed`, `unknown` (the request timed out: may still finish, not rolled back),
+  `not_started`, `rolled_back`, `rollback_failed`. Exit codes: 0 every target is on the release
+  (or skipped); 3 or 4 nothing was changed anywhere (every failure unreachable, or refused); 5 a
+  target failed after the push had changed something (read `targets` and `needs_attention`).
 
   `--key` takes a file, or `env:NAME` to read the key from an environment variable.
   `--json` prints the result as one JSON line, the last line of stdout (human text goes to
@@ -28,43 +59,94 @@ defmodule Mix.Tasks.Hotcode.Push do
     dry_run: :boolean,
     local: :boolean,
     canary: :integer,
-    canary_region: :string
+    canary_region: :string,
+    wait_for_old_code: :string,
+    targets: :string,
+    target: [:string, :keep],
+    targets_cmd: :string,
+    max_parallel: :integer,
+    soak: :string,
+    max_failures: :integer,
+    health_url: :string,
+    health_timeout: :string,
+    region_order: :string,
+    rollback_file: :string,
+    rollback: :boolean
+  ]
+
+  @fleet_flags [
+    :max_parallel,
+    :soak,
+    :max_failures,
+    :health_url,
+    :health_timeout,
+    :region_order,
+    :rollback_file,
+    :rollback
   ]
 
   @impl true
   def run(argv) do
-    {opts, [file, target]} = Hotcode.CLI.parse(argv, @switches, 2)
+    {opts, args} = Hotcode.CLI.parse(argv, @switches, [1, 2])
+    fleet? = Enum.any?([:targets, :target, :targets_cmd], &Keyword.has_key?(opts, &1))
 
-    envelope =
-      case File.read(file) do
-        {:ok, bin} -> bin
-        {:error, r} -> Hotcode.CLI.fail(:usage, "cannot read #{file}: #{:file.format_error(r)}")
-      end
+    case {args, fleet?} do
+      {[file], true} ->
+        fleet(read!(file), opts)
 
-    push(envelope, target, opts)
+      {[file, target], false} ->
+        if Enum.any?(@fleet_flags, &Keyword.has_key?(opts, &1)),
+          do:
+            Hotcode.CLI.fail(
+              :usage,
+              "--max-parallel, --soak, --max-failures, --health-url, --region-order and the rollback flags go with --targets/--target"
+            )
+
+        push(read!(file), target, opts)
+
+      {[_, _], true} ->
+        Hotcode.CLI.fail(:usage, "give either TARGET or --targets/--target/--targets-cmd")
+
+      {[_], false} ->
+        Hotcode.CLI.fail(:usage, "expected TARGET, or --targets/--target/--targets-cmd")
+    end
+  end
+
+  defp read!(file) do
+    case File.read(file) do
+      {:ok, bin} -> bin
+      {:error, r} -> Hotcode.CLI.fail(:usage, "cannot read #{file}: #{:file.format_error(r)}")
+    end
   end
 
   # --canary / --canary-region: only the canaries of a release that spreads itself
   @doc false
   def scope_opts(opts) do
-    cond do
-      opts[:local] && (opts[:canary] || opts[:canary_region]) ->
-        Hotcode.CLI.fail(:usage, "--local and --canary/--canary-region exclude each other")
+    scope =
+      cond do
+        opts[:local] && (opts[:canary] || opts[:canary_region]) ->
+          Hotcode.CLI.fail(:usage, "--local and --canary/--canary-region exclude each other")
 
-      opts[:local] ->
-        [scope: :local]
+        opts[:local] ->
+          [scope: :local]
 
-      opts[:canary] || opts[:canary_region] ->
-        [scope: :canary, canary: opts[:canary], canary_region: opts[:canary_region]]
-        |> Enum.reject(fn {_, v} -> is_nil(v) end)
+        opts[:canary] || opts[:canary_region] ->
+          [scope: :canary, canary: opts[:canary], canary_region: opts[:canary_region]]
+          |> Enum.reject(fn {_, v} -> is_nil(v) end)
 
-      true ->
-        []
+        true ->
+          []
+      end
+
+    case Hotcode.CLI.wait_opt(opts) do
+      nil -> scope
+      ms -> scope ++ [wait_for_old_code: ms]
     end
   end
 
   @doc false
   def push(envelope, target, opts) do
+    deploy_opts = scope_opts(opts)
     client = Hotcode.CLI.client(target, opts)
 
     plan =
@@ -80,7 +162,7 @@ defmodule Mix.Tasks.Hotcode.Push do
     if opts[:dry_run] do
       Hotcode.CLI.ok(%{status: :planned, plan: plan})
     else
-      case Hotcode.Client.deploy(client, envelope, scope_opts(opts)) do
+      case Hotcode.Client.deploy(client, envelope, deploy_opts) do
         {:ok, result} ->
           Hotcode.CLI.say("deployed: #{Hotcode.CLI.show(result)}")
           Hotcode.CLI.ok(%{status: :deployed, plan: plan, result: result})
@@ -88,6 +170,129 @@ defmodule Mix.Tasks.Hotcode.Push do
         {:error, reason} ->
           Hotcode.CLI.fail_reason("deploy refused", reason)
       end
+    end
+  end
+
+  # -- fleet ---------------------------------------------------------------------------------
+
+  @doc false
+  def fleet(envelope, opts) do
+    if opts[:local] || opts[:canary_region] || opts[:cookie],
+      do:
+        Hotcode.CLI.fail(
+          :usage,
+          "--local, --canary-region and --cookie do not apply to a fleet push (each target is deployed alone, over http(s))"
+        )
+
+    targets = targets!(opts)
+    keys = Hotcode.CLI.keys(opts)
+
+    if keys == [],
+      do: Hotcode.CLI.fail(:usage, "--key is required: it signs every request to every target")
+
+    rollback =
+      cond do
+        opts[:rollback_file] && opts[:rollback] == false ->
+          Hotcode.CLI.fail(:usage, "--rollback-file and --no-rollback exclude each other")
+
+        opts[:rollback_file] ->
+          {:envelope, read!(opts[:rollback_file])}
+
+        opts[:rollback] == false ->
+          :none
+
+        true ->
+          {:keys, keys}
+      end
+
+    if (opts[:max_parallel] || 1) < 1, do: Hotcode.CLI.fail(:usage, "--max-parallel: 1 or more")
+    if (opts[:max_failures] || 0) < 0, do: Hotcode.CLI.fail(:usage, "--max-failures: 0 or more")
+    if (opts[:canary] || 0) < 0, do: Hotcode.CLI.fail(:usage, "--canary: 0 or more")
+
+    run_opts =
+      [
+        max_parallel: opts[:max_parallel],
+        canary: opts[:canary],
+        soak_ms: Hotcode.CLI.duration_opt(opts, :soak, 0),
+        max_failures: opts[:max_failures],
+        health_url: opts[:health_url],
+        health_timeout_ms: Hotcode.CLI.duration_opt(opts, :health_timeout, 1_000),
+        region_order: String.split(opts[:region_order] || "", ",", trim: true),
+        rollback: rollback,
+        dry_run: opts[:dry_run] || false,
+        wait_for_old_code: Hotcode.CLI.wait_opt(opts),
+        ctx: [key: hd(keys), cacertfile: opts[:cacert] || System.get_env("HOTCODE_CACERT")],
+        log: log_fun()
+      ]
+      |> Enum.reject(fn {_, v} -> is_nil(v) end)
+
+    case Hotcode.Fleet.run(envelope, targets, run_opts) do
+      {:ok, report} ->
+        Hotcode.CLI.say(summary(report))
+        Hotcode.CLI.ok(report)
+
+      {:error, :usage, %{message: why}} ->
+        Hotcode.CLI.fail(:usage, why)
+
+      {:error, kind, report} ->
+        Hotcode.CLI.fail(kind, "fleet push: " <> summary(report), report)
+    end
+  end
+
+  # progress lines come from the per-target tasks too, which do not know about --json: decide here
+  defp log_fun do
+    device = if Hotcode.CLI.json?(), do: :stderr, else: :stdio
+    fn line -> IO.puts(device, line) end
+  end
+
+  @doc false
+  def summary(report) do
+    counts =
+      report.counts
+      |> Enum.sort()
+      |> Enum.map_join(", ", fn {status, n} -> "#{n} #{status}" end)
+
+    halted = if report.halted, do: " (halted: #{inspect(report.halted)})", else: ""
+
+    attention =
+      if report.needs_attention == [],
+        do: "",
+        else: "; NEEDS ATTENTION: " <> Enum.join(report.needs_attention, ", ")
+
+    "release #{report.release}: #{report.status}#{halted}: #{counts}#{attention}"
+  end
+
+  @doc false
+  def targets!(opts) do
+    lines =
+      [
+        opts[:targets] && from_file(opts[:targets]),
+        opts[:targets_cmd] && from_cmd(opts[:targets_cmd])
+        | Keyword.get_values(opts, :target)
+      ]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.join("\n")
+
+    case Hotcode.Fleet.parse_targets(lines) do
+      {:ok, []} -> Hotcode.CLI.fail(:usage, "the target list is empty")
+      {:ok, targets} -> targets
+      {:error, why} -> Hotcode.CLI.fail(:usage, "targets: " <> why)
+    end
+  end
+
+  defp from_file("-") do
+    case IO.read(:stdio, :eof) do
+      text when is_binary(text) -> text
+      _ -> ""
+    end
+  end
+
+  defp from_file(path), do: read!(path)
+
+  defp from_cmd(cmd) do
+    case System.cmd("sh", ["-c", cmd]) do
+      {out, 0} -> out
+      {_, code} -> Hotcode.CLI.fail(:usage, "--targets-cmd exited with #{code}")
     end
   end
 end

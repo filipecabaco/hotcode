@@ -24,6 +24,12 @@ defmodule Hotcode.Credo do
   | `Hotcode.Credo.Check.HostedBehaviour` | `use GenStage`, `use Broadway`, `gen_event` | unless the host is listed in `config :hotcode, :hosts`, their `code_change/3` is not run and their structs are not migrated |
   | `Hotcode.Credo.Check.VersionedChain` | a `use Hotcode.Versioned` module with a missing `upgrade/2` or `downgrade/2` step | a missing step aborts the deploy, or the rollback |
   | `Hotcode.Credo.Check.TerminateClosesSockets` | a GenServer or `:gen_statem` `terminate` that closes a socket or port, or stops a listener, without checking `Hotcode.Swap.swapping?/0` | during a `Hotcode.Swap` it closes the connection handed to the replacement process |
+  | `Hotcode.Credo.Check.ClosureInOptions` | an `fn` or local capture in a child spec (`{Task, fn}`, `start: {M, :f, [fn]}`) or in a long-kept option (`configure:`, `after_connect:`, `measurement:`, `tag_values:`, `keep:`, `drop:`, `sni_fun:`, `verify_fun:`) | the supervisor, pool, reporter or `:ssl` keeps it, and it fails with `:badfun` once a second deploy has replaced the module |
+  | `Hotcode.Credo.Check.LoggerLocalFilter` | `:logger.add_primary_filter`, `add_handler_filter`, `add_handler` and config updates with an `fn` or local capture | `:logger` removes the filter after the second deploy, and the events it dropped or rewrote go through |
+  | `Hotcode.Credo.Check.LocalAcceptLoop` | a function that waits in `accept` or `recv` and calls itself locally | the loop never moves to new code, and blocks the next deploy as lingering code |
+  | `Hotcode.Credo.Check.DeriveOutsidePrefix` | `@derive` of a standard-library protocol | like HC0007: a new or changed derived implementation is not shipped by a patch |
+  | `Hotcode.Credo.Check.ProcessDictionaryState` | `Process.put` in a GenServer's `init/1` or `handle_*` | state kept there is not migrated by `code_change/3` or struct migration |
+  | `Hotcode.Credo.Check.ApplicationStartSideEffects` | `:ets.new`, `:persistent_term.put`, telemetry or logger handlers in `Application.start/2` | `start/2` does not run again on a hot deploy, so a patch cannot change that setup |
 
   The checks read source, so they are hints: each one says what it saw and why. Silence one
   with `# credo:disable-for-next-line Hotcode.Credo.Check.NoNif` when you know better.
@@ -42,7 +48,13 @@ defmodule Hotcode.Credo do
       {Hotcode.Credo.Check.ProtocolImplOutsidePrefix, []},
       {Hotcode.Credo.Check.HostedBehaviour, []},
       {Hotcode.Credo.Check.VersionedChain, []},
-      {Hotcode.Credo.Check.TerminateClosesSockets, []}
+      {Hotcode.Credo.Check.TerminateClosesSockets, []},
+      {Hotcode.Credo.Check.ClosureInOptions, []},
+      {Hotcode.Credo.Check.LoggerLocalFilter, []},
+      {Hotcode.Credo.Check.LocalAcceptLoop, []},
+      {Hotcode.Credo.Check.DeriveOutsidePrefix, []},
+      {Hotcode.Credo.Check.ProcessDictionaryState, []},
+      {Hotcode.Credo.Check.ApplicationStartSideEffects, []}
     ]
   end
 end

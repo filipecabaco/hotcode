@@ -15,6 +15,8 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `allowed_prefixes` | `[]` | module prefixes a patch may touch. `"MyApp"` matches `MyApp` and `MyApp.*`; a trailing `*` is a plain string prefix |
 | `threshold` | `1` | distinct signers required for a deploy or a rollback |
 | `store_dir` | none | persist patches, the replay counter, the revoked set and the audit log |
+| `store_fetch` | none | `{m, f, a}` returning `{:ok, [signed_envelope]}`, called at boot: the envelopes this node should run, verified and re-applied like stored ones. For nodes without a durable disk; see [Ephemeral disks and immutable images](#ephemeral-disks-and-immutable-images) |
+| `wait_for_old_code` | `0` | ms a deploy waits, before its preflight, for processes that still run the old version of a module it replaces (at most 10 minutes); a caller's `--wait-for-old-code` overrides it. See [Draining long-running work](#draining-long-running-work) |
 | `server` | none | `[port: 4747, ip: {127,0,0,1}, tls: [certfile: "...", keyfile: "..."]]` |
 | `allow_app_restart` | `[]` | applications that may be restarted in place (the signers must also ask) |
 | `retain_state` | `[]` | supervisor child ids whose state survives a spec change |
@@ -47,15 +49,18 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 |---|---|
 | `mix hotcode.gen_key NAME` | create an Ed25519 key pair (private key `0600`, never overwritten) |
 | `mix hotcode.build TARGET --out FILE` | diff your build against the live node and write an unsigned envelope. Options: `--restart-app APP` (repeatable), `--accept-major APP` (repeatable), `--requires VERSION` (repeatable), `--force`, `--ttl-minutes N`, `--version V`, `--auto-rollback-after D`, the `--rollout-*` flags and `--require-promote` ([Rolling out to a large cluster](epidemic-rollout.md#the-signed-policy)), `--cacert PEM`, `--json` |
+| `mix hotcode.build --manifest FILE --out FILE` | the same, against a manifest saved at release time instead of a live node ([Building without reaching the node](ci.md#building-without-reaching-the-node)) |
+| `mix hotcode.manifest --out FILE` | save the manifest of a build or of an assembled release (`--release DIR`), for `build --manifest` |
 | `mix hotcode.sign FILE --key K` | show what it authorizes, ask, add a signature. `--yes` skips the question |
-| `mix hotcode.push FILE TARGET` | upload. `--dry-run` plans only; `--local` limits to the node that answers; `--canary N` / `--canary-region R` to the canaries of a release with a rollout policy |
+| `mix hotcode.push FILE TARGET` | upload. `--dry-run` plans only; `--local` limits to the node that answers; `--canary N` / `--canary-region R` to the canaries of a release with a rollout policy; `--wait-for-old-code 60s` waits for processes on displaced code before refusing |
+| `mix hotcode.push FILE --targets LIST` | the same envelope to each node of a fleet that is not an Erlang cluster: canary, soak, bounded parallelism, health checks, undo on failure ([Fleets without distribution](ci.md#a-fleet-that-is-not-an-erlang-cluster)) |
 | `mix hotcode.deploy TARGET --key K` | build, sign and push in one step, for single-signer setups |
 | `mix hotcode.rollback TARGET --key K` | signed rollback. For a two-person rollback use `--out FILE`, `mix hotcode.sign`, then `--file FILE` |
-| `mix hotcode.status TARGET --key K` | version, history and whether the node is accepting deploys. `--spread`: the spread of a release as that node sees the cluster |
+| `mix hotcode.status TARGET --key K` | version, history and whether the node is accepting deploys. `--spread`: the spread of a release as that node sees the cluster. `--targets LIST`: each node of a fleet, one line each |
 | `mix hotcode.wait TARGET` | wait for a spread to finish (`--done`, default) or halt (`--halted`), `--timeout 30m`, `--interval 5s`: exit 0, 5 halted, 6 still going |
 | `mix hotcode.resume TARGET --key K` | the signed resume of a HALTED spread (before its undo started); refused as `:undone` after it |
 | `mix hotcode.promote TARGET --key K` | the signed promote of a release built with `--require-promote` (two signers: `--out`, `mix hotcode.sign`, `--file`) |
-| `mix hotcode.describe FILE` | what an envelope authorizes (audience, versions, modules, patch sha256, signatures), without signing or sending |
+| `mix hotcode.describe FILE` | what an envelope authorizes (audience, versions, modules, patch sha256, signatures), without signing or sending; for a manifest, where it comes from and what it lists |
 | `mix hotcode.check` | the Hotcode Credo rules on your code, no configuration needed ([Credo rules](static-analysis.md)) |
 | `mix hotcode.credo.install` | add the rules to your `.credo.exs` |
 | `mix hotcode.install` | with Igniter (`mix igniter.install hotcode`): the node's configuration, Credo, the rules |
@@ -147,6 +152,99 @@ what the deploy did to the supervision tree and which application was restarted,
 the move to the connected clients. Hooks also run when stored patches are re-applied at boot,
 before your application has started: check that what a hook uses is running.
 
+## Draining long-running work
+
+A process that still runs the previous version of a module (a plain `spawn` loop, a `Task` in
+the middle of a long job, a stream, a worker that calls a local function in a loop) makes the
+next deploy of that module refuse with `{:lingering_old_code, %{module => [pid]}}`: purging that
+version would kill it, and Hotcode never kills it. Nothing changes; the refusal names the
+modules and the processes.
+
+When those processes end by themselves, ask the deploy to wait for them instead of refusing at
+once:
+
+```
+hotcode push patch.hcp https://app-1:4747 --key env:HOTCODE_KEY --wait-for-old-code 2m
+```
+
+(also `mix hotcode.deploy --wait-for-old-code`, and the fleet push). Before its preflight, every
+node the deploy targets re-checks those modules every 250 ms until no process runs their old
+code, or the time is up (at most 10 minutes); whatever still lingers then is refused as before.
+The wait happens outside the loader, so status requests are answered meanwhile.
+`config :hotcode, wait_for_old_code: 60_000` makes it the node's default for every deploy that
+does not ask for a time itself.
+
+For work that does not end by itself in time, drain it in a `before_deploy/1` hook: stop taking
+new work, wait for what runs, then check the code (`Hotcode.Drain`). The hook runs inside the
+loader, before the preflight's own check, and also for the dry run of a roll, so keep the wait
+bounded.
+
+```elixir
+defmodule MyApp.HotHooks do
+  @behaviour Hotcode.Hook
+
+  # Tasks started with Task.Supervisor.start_child(MyApp.JobSup, ...)
+  @impl true
+  def before_deploy(%{changed: changed, removed: removed}) do
+    if Enum.any?(changed ++ removed, &(&1 in [MyApp.Jobs, MyApp.Jobs.Import])) do
+      MyApp.Jobs.pause_intake()
+
+      result =
+        with :ok <- Hotcode.Drain.await_children(MyApp.JobSup, 120_000),
+             do: Hotcode.Drain.wait_for_old_code(changed ++ removed, 10_000)
+
+      # a veto is followed by no after_deploy/1: take work again here
+      if result != :ok, do: MyApp.Jobs.resume_intake()
+      result
+    else
+      :ok
+    end
+  end
+
+  @impl true
+  def after_deploy(_report), do: MyApp.Jobs.resume_intake()
+end
+```
+
+`pause_intake/0` and `resume_intake/0` are yours (a flag the code that starts jobs reads). An
+`{:error, _}` from the hook vetoes the deploy (`{:vetoed_by_hook, hook, reason}`) and nothing
+changes. A deploy that fails after the hook (a health check) also runs no `after_deploy/1`:
+`after_rollback/1` is the place to take work again in that case.
+
+With Oban, pause the queues whose workers the patch changes, on this node only, and wait until
+nothing of theirs runs here. Check the function names against your Oban version
+(`Oban.pause_queue/2`, `Oban.check_queue/2` and `Oban.resume_queue/2` with `local_only: true`
+exist in Oban 2.x):
+
+```elixir
+def before_deploy(%{changed: changed}) do
+  if MyApp.Workers.Export in changed do
+    :ok = Oban.pause_queue(queue: :exports, local_only: true)
+    wait_idle(:exports, System.monotonic_time(:millisecond) + 120_000)
+  else
+    :ok
+  end
+end
+
+defp wait_idle(queue, deadline) do
+  cond do
+    Oban.check_queue(queue: queue).running == [] ->
+      :ok
+
+    System.monotonic_time(:millisecond) > deadline ->
+      {:error, {:queue_busy, queue}}
+
+    true ->
+      Process.sleep(500)
+      wait_idle(queue, deadline)
+  end
+end
+
+def after_deploy(_report), do: Oban.resume_queue(queue: :exports, local_only: true)
+```
+
+A job that runs for hours is better split into steps than waited for.
+
 ## Clusters
 
 `mix hotcode.deploy` against any node rolls across that node and its peers that run Hotcode,
@@ -174,6 +272,28 @@ node 1: deploy ─▶ settle ─▶ health check ✓ ─▶ node 2: deploy ─�
 * `--local` deploys only to the node that answers, which works as a canary.
 * For hundreds of nodes, let them spread the release themselves: `mode: :spread` and a signed
   rollout policy ([Rolling out to a large cluster](epidemic-rollout.md)).
+
+## Fleets that are not an Erlang cluster
+
+Independent releases behind a load balancer, ECS tasks, Fly machines without clustering: no node
+knows the others, so the roll above does not exist. The command does it from outside:
+
+```
+hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY \
+  --canary 1 --soak 5m --max-parallel 4 --max-failures 0 \
+  --health-url "https://{host}/healthz" --json
+```
+
+Every target is surveyed first (status and a dry run; a target already on the release is
+skipped, so running the same command again resumes), then the canaries are deployed and checked,
+the soak passes, and the rest follow region by region, a bounded number at a time. Each node
+verifies the envelope itself, as for a single push, and runs its own `health_check`. Past
+`--max-failures` the push stops and rolls back the nodes it changed with a signed rollback (the
+same keys, or `--rollback-file` for a rollback signed in advance by the threshold). There is no
+`Hotcode.Cluster.applied?/1` and no convergence between such nodes: a message format change needs
+its readers deployed everywhere before any writer. The target list, the flags, the exit codes
+and recipes for Fly.io, ECS and an SSH tunnel are in
+[Deploying from CI](ci.md#a-fleet-that-is-not-an-erlang-cluster).
 
 ## Dependency bumps
 
@@ -230,6 +350,74 @@ version: resolve dependencies once, not separately on each machine that builds.
 * **After a rolling restart.** Patches in `store_dir` are re-verified and re-applied before
   your application starts. When you ship a new release that already contains a patch, the
   stored patch becomes a no-op; when the release has moved past it, it is discarded.
+
+## Ephemeral disks and immutable images
+
+A hot patch lives in memory, and in `store_dir` if there is one. What survives a restart:
+
+| the node restarts... | `store_dir` on a durable disk | no durable disk | no disk, `store_fetch` |
+|---|---|---|---|
+| on the same image | patches re-verified and re-applied at boot | **lost**: the node runs the image's code | re-fetched, re-verified, re-applied at boot |
+| on a new image that contains the patches | stored patches are no-ops | nothing to do | fetched patches are no-ops |
+| on a new image that moved past them | discarded (`no_longer_fits_this_release`) | nothing to do | discarded, as stored ones |
+
+A container replaced by its scheduler (an ECS task after a health failure, a pod rescheduled, a
+Fly machine without a volume) is "the same image, no durable disk": it comes back on the image's
+code and nothing tells it that it is behind. Three ways to handle it, from simplest:
+
+1. **Bake each patch into the next image, soon.** Merge every hot change to the branch the image
+   is built from, build and roll the image out as usual; until then, accept that a replaced
+   container runs the older code for a while. The new image contains the patch, so the stored or
+   fetched copies become no-ops: drop them from the store and the bucket after that rollout. If
+   later patches are built with `--requires`, declare in the image the releases it contains, so
+   that a fresh node counts them as live: for example a file written at image build and read in
+   `config/runtime.exs`:
+
+   ```elixir
+   config :hotcode, releases: "/app/HOTCODE_RELEASES" |> File.read!() |> String.split()
+   ```
+
+   (`echo "$PATCH_VERSIONS" > /app/HOTCODE_RELEASES` in the Dockerfile, with the `--version`
+   names of the hot patches the image now contains).
+2. **Fetch the patches at boot.** Upload every signed envelope you push (the same bytes) to a
+   bucket or a shared volume, and give the node a function that returns them:
+
+   ```elixir
+   config :hotcode, store_fetch: {MyApp.Patches, :fetch, []}
+
+   defmodule MyApp.Patches do
+     # runs at boot, before your application: start what it needs itself
+     def fetch do
+       {:ok, _} = Application.ensure_all_started([:inets, :ssl])
+       base = System.fetch_env!("HOTCODE_PATCHES_URL")
+
+       # `index` lists the envelope files, one per line; their order does not matter
+       with {:ok, index} <- get(base <> "/index") do
+         {:ok, for(name <- String.split(index), {:ok, bin} <- [get(base <> "/" <> name)], do: bin)}
+       end
+     end
+
+     defp get(url) do
+       case :httpc.request(:get, {String.to_charlist(url), []}, [], body_format: :binary) do
+         {:ok, {{_, 200, _}, _, body}} -> {:ok, body}
+         other -> {:error, other}
+       end
+     end
+   end
+   ```
+
+   or, for a mounted directory, `store_fetch: {Hotcode.Store, :fetch_dir, ["/mnt/patches"]}`.
+   Every envelope is verified at boot exactly like a stored one (signatures against the node's
+   `trusted_keys`, audience, patch hash, module policy, increasing `seq`, the `base` fit), so the
+   bucket needs no more trust than `store_dir`: whoever writes there can withhold or delete
+   patches, not run unsigned code. Remove an envelope from the bucket when you roll it back: a
+   fresh container does not know it was undone. With `store_dir` also set, fetched envelopes that
+   apply are written there.
+3. **Give the node a durable `store_dir`**: a volume (Fly), EFS (ECS), a PersistentVolume
+   (Kubernetes StatefulSet), `StateDirectory=` (systemd).
+
+A policy of immutable images (no code may run that the image does not contain) rules out hot
+patches as such: say so to whoever owns the policy rather than working around it.
 * **Releasing Hotcode itself.** A patch cannot replace Hotcode's own modules (they are
   refused). Upgrade the library with a normal rolling deploy.
 

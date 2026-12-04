@@ -57,7 +57,9 @@ euros and now holds cents, that is level 2.
   structs in its assigns, and is found by inspecting its state. A Phoenix channel is the same:
   it runs `Phoenix.Channel.Server` but reports `{MyAppWeb.RoomChannel, :join, 3}` (checked on a
   running node by `examples/pulse`). Nothing is suspended unless the
-  state really holds the struct, so processes that call each other are not frozen together;
+  state really holds the struct, so processes that call each other are not frozen together. A
+  channel or LiveView whose *own* module changed also gets its `code_change/3`, see
+  [Phoenix channels and LiveViews](#phoenix-channels-and-liveviews);
 * processes of modules you list in `config :hotcode, carriers: [...]`: for code **outside**
   `allowed_prefixes` that holds your structs, for example Bandit.DelegatingHandler holding a
   WebSocket handler's state;
@@ -109,6 +111,34 @@ Rules the macro enforces:
   loader calls them once more on a copy, outside the process, and throws the result away.
 * **Only forward jumps and explicit downgrades.** Deploying an older version over a newer one
   by plain deploy is refused; use rollback.
+
+GenServer options go through the macro: `use Hotcode.Versioned, vsn: 2, restart: :temporary,
+shutdown: 10_000` (any option other than `vsn:` and `gen_server:` is given to `use GenServer`).
+`gen_server: false` leaves `use GenServer` out and only generates `code_change/3`, for a module
+whose process a library runs: a Phoenix channel or LiveView, see below.
+
+### Adopting it on a module that is already running
+
+A module without `Hotcode.Versioned` has no state version: its `@vsn` is the compiler's MD5 of
+the module. Adding `use Hotcode.Versioned, vsn: 1` to it can be a hot deploy: the running state
+is taken as version 1 and kept as it is, and rolling that release back leaves the state alone
+too. So the first versioned release must not change the state; change it in the next one:
+
+```elixir
+# release A, hot: the state is whatever the unversioned module kept
+use Hotcode.Versioned, vsn: 1
+
+# release B, hot: the first real step
+use Hotcode.Versioned, vsn: 2
+def upgrade(1, s), do: Map.put(s, :history, [])
+def downgrade(2, s), do: Map.delete(s, :history)
+```
+
+Going from an unversioned module straight to `vsn: 2` or higher is refused before anything is
+loaded, with `{:unsupported_transition, old, 2}` and the message *"MyApp.Cart cannot go straight
+to vsn 2: the running code is not a `use Hotcode.Versioned` release, so the shape of its state is
+unknown. Deploy it as vsn: 1 first..."*: nothing says which `upgrade/2` step the live state
+needs. A beam without attributes (its old version unknown) is refused the same way.
 
 Every migration failure carries a `message` next to its `reason`, naming the module, the
 function and the step, and `mix hotcode.deploy` prints it in full. `examples/pulse` shows two
@@ -195,6 +225,55 @@ their structs migrated, but no
 no module of yours to migrate. A host process busy for more than 5 seconds is only
 struct-migrated (its user module is unknown), with a warning.
 
+## Phoenix channels and LiveViews
+
+A channel process runs `Phoenix.Channel.Server` and a LiveView process runs
+`Phoenix.LiveView.Channel`, two `gen_server`s of Phoenix's, and Phoenix sets their initial call
+to your module: `{MyAppWeb.RoomChannel, :join, 3}`, `{MyAppWeb.PageLive, :mount, 3}`. When a
+deploy changes that module (its `@behaviour` says `Phoenix.Channel` or `Phoenix.LiveView`), the
+loader suspends those processes, migrates the structs in their state, and runs
+`:sys.change_code/4`. Both Phoenix servers forward that to your module's `code_change/3`, with the
+**socket** as the state. No `hosts:` entry is needed. Without a `code_change/3` in your module
+only the structs change: a new assign is not added to the sockets already open.
+
+To migrate assigns, use `Hotcode.Versioned` with `gen_server: false` (`use Phoenix.Channel` or
+`use Phoenix.LiveView` already set up the process):
+
+```elixir
+defmodule MyAppWeb.RoomChannel do
+  use MyAppWeb, :channel
+  use Hotcode.Versioned, vsn: 2, gen_server: false
+
+  def upgrade(1, socket), do: %{socket | assigns: Map.put(socket.assigns, :history, [])}
+  def downgrade(2, socket), do: %{socket | assigns: Map.delete(socket.assigns, :history)}
+
+  # join/3, handle_in/3, ...
+end
+```
+
+The rollback pre-flight reads the socket out of the process, as for any `Hotcode.Versioned`
+process, and refuses a release without its `downgrade/2` before it is loaded. Adopt it at
+`vsn: 1` first, as above. A `code_change/3` written by hand works too; in a LiveView it must
+return `{:ok, socket}`, since `Phoenix.LiveView.Channel` matches on that (an `{:error, _}` shows up
+as a failed migration with a `badmatch` in the reason, and the deploy is reverted).
+
+Where `Versioned` is more than you need, read a new assign with a default
+(`Map.get(socket.assigns, :theme, :light)`) or keep the data in a struct whose new field has a
+default (level 1).
+
+Limits:
+
+* A **LiveComponent** runs inside its LiveView's process, and `Phoenix.LiveView.Channel` keeps
+  its assigns beside the socket, not in it: no `code_change/3` reaches them. Structs in them are
+  migrated; read new component assigns with defaults.
+* A channel or LiveView whose own module did not change, but that holds a changed struct, gets
+  struct migration only.
+* The transport process of a websocket (where `UserSocket` assigns live) is not a channel: on
+  Bandit list Bandit.DelegatingHandler in `carriers`; on Cowboy it is not reached.
+* Checked against the Phoenix 1.8 and LiveView 1.2 sources (`Phoenix.Channel.Server.code_change/3`,
+  `Phoenix.LiveView.Channel.code_change/3`). Hotcode's tests run stand-ins with the same initial
+  call, state shape and forwarding, not Phoenix itself.
+
 ## Habits that make upgrades safe
 
 * **Expand, then contract.** Release N adds the new field and reads both shapes; release N+1
@@ -270,6 +349,26 @@ rows. A table you already have is registered with `Hotcode.Table.adopt(table, My
   *lingering* and blocks the next deploy until it exits.
 * `Agent` and `Task` processes, which overwrite their initial call with the user's function
   and are skipped on purpose.
+* The assigns of a LiveComponent, and the assigns of a channel or LiveView without a
+  `code_change/3` beyond their structs (see
+  [Phoenix channels and LiveViews](#phoenix-channels-and-liveviews)).
+
+What to do instead:
+
+* **`:persistent_term`**: version the key when the value's shape changes (`{MyApp.Limits, 2}`),
+  so old and new code read different terms, and write the new one in an `after_deploy/1` hook
+  (see [Hooks](operations.md#hooks)). Erase the old key in a later release.
+* **`Agent`**: convert it to a GenServer (`use Hotcode.Versioned, vsn: 1`, adopted hot as
+  above) before its state changes shape.
+
+**Memory during a migration.** Struct migration and `code_change/3` run inside the process and
+build the new state while the old one is still referenced, so for a moment the process heap holds
+both. A process with a `max_heap_size` (`Process.flag(:max_heap_size, ...)`, or `+hmax` for every
+process) set to kill near its limit can be killed in the middle of its migration: its state is
+then lost (its supervisor restarts it fresh), and the deploy is undone or carries on depending on
+the moment it died. The checks on copies (before loading) run in a
+separate process, which receives a copy of the state. Leave headroom for twice the largest state,
+or raise the limit for the duration of the deploy.
 
 ## Hooks for what only you know
 

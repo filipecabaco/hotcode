@@ -24,6 +24,18 @@ defmodule Hotcode.Hosted do
   `code_change/3` calls it (GenStage does). Without a user state (`{Host, mod_key}`, or a
   function returning only the module), the rollback pre-flight of a `Hotcode.Versioned` user
   module is skipped; `code_change/3` and struct migration still run.
+
+  ## Phoenix channels and LiveViews
+
+  These need no entry. A channel process runs `Phoenix.Channel.Server` and a LiveView process
+  runs `Phoenix.LiveView.Channel`, but Phoenix sets their initial call to the user module:
+  `{MyAppWeb.RoomChannel, :join, 3}` and `{MyAppWeb.PageLive, :mount, 3}`. A process with
+  such an initial call, whose module is in the patch and declares `@behaviour Phoenix.Channel`
+  (for `:join`) or `@behaviour Phoenix.LiveView` (for `:mount`), is handled as hosted: suspended,
+  struct-migrated, then `:sys.change_code` runs, which both Phoenix servers forward to the user
+  module's `code_change/3` with the socket as the state. The rollback pre-flight of a
+  `Hotcode.Versioned` channel or LiveView reads that socket. A LiveComponent runs inside its
+  LiveView's process and has no `code_change/3` of its own.
   """
 
   require Logger
@@ -37,11 +49,13 @@ defmodule Hotcode.Hosted do
   def merge(chosen, changed, own?) do
     hosts = hosts()
 
-    if hosts == %{} or changed == [] do
+    if changed == [] do
       chosen
     else
       taken = for {pid, _, kind} <- chosen, kind != :carrier, into: MapSet.new(), do: pid
-      hosted = find(hosts, MapSet.new(changed), taken, own?)
+      hosted = if hosts == %{}, do: [], else: find(hosts, MapSet.new(changed), taken, own?)
+      taken = MapSet.union(taken, MapSet.new(hosted, &elem(&1, 0)))
+      hosted = hosted ++ phoenix(changed, taken, own?)
       hosted_pids = MapSet.new(hosted, &elem(&1, 0))
 
       Enum.reject(chosen, fn {pid, _, kind} ->
@@ -53,8 +67,14 @@ defmodule Hotcode.Hosted do
   @doc false
   # The state of `mod` inside the hosted process `pid`, for the rollback pre-flight.
   def user_state(pid, mod, timeout \\ 5_000) do
-    with {:ok, reader} <- reader_for(pid, hosts()),
-         {:ok, state} <- get_state(pid, timeout) do
+    case reader_for(pid, hosts()) do
+      {:ok, reader} -> host_user_state(pid, mod, reader, timeout)
+      :error -> phoenix_socket(pid, mod, timeout)
+    end
+  end
+
+  defp host_user_state(pid, mod, reader, timeout) do
+    with {:ok, state} <- get_state(pid, timeout) do
       case for({^mod, user_state} <- read(reader, state), do: user_state) do
         [:unknown | _] -> :unknown
         [user_state | _] -> {:ok, user_state}
@@ -63,6 +83,53 @@ defmodule Hotcode.Hosted do
     else
       _ -> :unknown
     end
+  end
+
+  # The socket is what Phoenix hands to the user's code_change/3: the channel server's whole
+  # state (a `Phoenix.Socket`), or the `:socket` of the LiveView channel's state.
+  defp phoenix_socket(pid, mod, timeout) do
+    case get_state(pid, timeout) do
+      {:ok, %{channel: ^mod} = socket} -> {:ok, socket}
+      {:ok, %{socket: %{view: ^mod} = socket}} -> {:ok, socket}
+      _ -> :unknown
+    end
+  end
+
+  # Processes running a changed Phoenix channel or LiveView module (see the moduledoc). Found
+  # by their initial call and the module's behaviours, without reading their state, so a busy
+  # one is not missed. Only the modules of the patch are looked at, so this costs nothing when
+  # the patch has no channel and no LiveView.
+  defp phoenix(changed, taken, own?) do
+    funs = for mod <- changed, fun = phoenix_fun(mod), into: %{}, do: {mod, fun}
+
+    if funs == %{} do
+      []
+    else
+      for pid <- Process.list(),
+          pid != self(),
+          pid not in taken,
+          {:dictionary, dict} <- [Process.info(pid, :dictionary)],
+          not own?.(dict),
+          {mod, fun, 3} <- [dict[:"$initial_call"]],
+          is_atom(mod),
+          Map.get(funs, mod) == fun,
+          do: {pid, mod, :hosted}
+    end
+  end
+
+  # the initial-call function Phoenix gives the processes of `mod`, from the loaded code
+  defp phoenix_fun(mod) do
+    behaviours =
+      mod.module_info(:attributes) |> Keyword.get_values(:behaviour) |> List.flatten()
+
+    cond do
+      Phoenix.Channel in behaviours -> :join
+      Phoenix.LiveView in behaviours -> :mount
+      true -> nil
+    end
+  rescue
+    # not loaded: no process can be running it
+    _ -> nil
   end
 
   @doc false

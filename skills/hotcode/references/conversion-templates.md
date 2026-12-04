@@ -1,8 +1,9 @@
 # Conversion templates
 
 Before and after code for each conversion. Ship every conversion that changes how a process is
-built (a new `@vsn`, a new owner process, a new supervisor module) as a **normal release** first.
-Hot deploys come after.
+built (a new owner process, a new supervisor module) as a **normal release** first. Hot deploys
+come after. `use Hotcode.Versioned, vsn: 1` on a running module is the exception: it can be a hot
+deploy, as long as it does not change the state.
 
 ## Choose the level for a state change
 
@@ -26,7 +27,7 @@ defmodule MyApp.Cart do
 end
 ```
 
-After (first release, shipped with a restart):
+After (can be a hot deploy: the running state is taken as version 1 and kept as it is):
 
 ```elixir
 defmodule MyApp.Cart do
@@ -37,9 +38,10 @@ defmodule MyApp.Cart do
 end
 ```
 
-Why a restart first: a hot deploy that turns a running module without `Hotcode.Versioned` into one
-with it is refused before loading with `{:unsupported_transition, old, new}`: the old version is
-the module's MD5 list, not an integer.
+Start at `vsn: 1` and keep the state shape in that release. A hot deploy that turns a running
+module without `Hotcode.Versioned` straight into `vsn: 2` or higher is refused before loading with
+`{:unsupported_transition, old, new}` (the old version is the compiler's MD5, so no step can be
+chosen). Rolling `vsn: 1` back to the unversioned release leaves the state alone.
 
 Later release, when the state changes meaning:
 
@@ -69,8 +71,26 @@ Numbering rules:
   throws the result away. No process calls, no ETS writes, no `send`.
 * A downgrade can only keep what the old shape can hold. Say what it drops.
 
-A module whose `use GenServer` has options (`restart: :temporary`), or that must keep its own
-`use GenServer`:
+GenServer options go through `use Hotcode.Versioned`:
+
+```elixir
+use Hotcode.Versioned, vsn: 2, restart: :temporary, shutdown: 10_000
+```
+
+A Phoenix channel or LiveView (its process runs Phoenix's server, which forwards `code_change/3`
+with the socket as the state):
+
+```elixir
+defmodule MyAppWeb.RoomChannel do
+  use MyAppWeb, :channel
+  use Hotcode.Versioned, vsn: 2, gen_server: false
+
+  def upgrade(1, socket), do: %{socket | assigns: Map.put(socket.assigns, :history, [])}
+  def downgrade(2, socket), do: %{socket | assigns: Map.delete(socket.assigns, :history)}
+end
+```
+
+A module that must keep its own `use GenServer` and `code_change/3`:
 
 ```elixir
 defmodule MyApp.Session do

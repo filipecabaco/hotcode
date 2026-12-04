@@ -53,6 +53,8 @@ Terms used here:
 * Fix: move each side effect into a supervised process (an owner `GenServer`), or redo it in
   `Hotcode.Hook.after_deploy/1` when it must follow code changes (a registry, a cache warm).
 * Stays restart-only: anything that must change in `start/2` itself.
+* Credo `HC0017` finds `:ets.new`, `:persistent_term.put`, telemetry and logger handlers in
+  `start/2`.
 
 ## inline_root_supervisor
 
@@ -82,8 +84,10 @@ Terms used here:
   (`{MyApp.Mod, :fun, extra_args}` called with `apply/3`). `& &1` becomes `&Function.identity/1`.
   A closure used on the spot (`Enum.map(xs, fn ...)`, `Repo.transaction(fn ...)`) is fine.
 * Credo `HC0003` finds closures in a GenServer callback's returned state and in `:ets.insert`,
-  `:persistent_term.put`, `Process.put`, `send`, `GenServer.cast/call`. It does not see closures
-  created in another module, option defaults, child specs or library-held handlers.
+  `:persistent_term.put`, `Process.put`, `send`, `GenServer.cast/call`. `HC0012` finds them in
+  `{Task, fn}`/`{Agent, fn}` child specs, `start: {M, F, [fn]}`, and the options `configure:`,
+  `after_connect:`, `measurement:`, `tag_values:`, `keep:`, `drop:`, `sni_fun:`, `verify_fun:`.
+  Neither sees closures created in another module or `Keyword.get(opts, :x, fn ...)` defaults.
 * Test: `assert_survives_redeploy(pid, release, times: 2, probe: ...)` turns it into a failure.
 
 ## telemetry_closure
@@ -100,7 +104,8 @@ Terms used here:
   `Logger.add_translator(` with `fn` or `&local/2`. Also `sni_fun:`, `verify_fun:` in `:ssl`
   options held by a listener.
 * Why: same as telemetry: the filter is a fun kept by `:logger` for good.
-* Fix: `{&__MODULE__.filter/2, extra}`. Not found by any Credo rule.
+* Fix: `{&__MODULE__.filter/2, extra}`. Credo `HC0013` finds the `:logger` calls; `HC0012`
+  finds `sni_fun:`/`verify_fun:` closures.
 
 ## francis_handler_closure
 
@@ -122,7 +127,7 @@ Terms used here:
 * Fix: call `__MODULE__.loop(state)` (make it `def`), or turn the process into a `GenServer`.
   For a listener, use an acceptor `GenServer` that accepts with a short timeout and re-sends
   itself a message, so it keeps answering system messages.
-* Credo `HC0006` finds `receive` loops only, not accept loops.
+* Credo `HC0006` finds `receive` loops; `HC0014` finds accept and `recv` loops.
 
 ## plain_process
 
@@ -209,7 +214,8 @@ Terms used here:
   `allowed_prefixes`, and it only dispatches after the consolidated protocol is replaced, which
   no patch may do for the standard library. The build prints `warning: ... is NOT shipped` and
   reports `:protocol_impl_not_shipped`. For a dependency's protocol (`Jason.Encoder`) it ships
-  only if that dependency's prefix is allowed. Credo `HC0007` finds `defimpl`, not `@derive`.
+  only if that dependency's prefix is allowed. Credo `HC0007` finds `defimpl`, `HC0015` finds
+  `@derive` (standard-library protocols by default; add `Jason.Encoder` to its `protocols:`).
 * Fix: ship new or changed implementations with a release. A struct with `@derive Jason.Encoder`
   whose fields change needs a release too, unless `"Jason"` is in `allowed_prefixes`.
 
@@ -244,6 +250,7 @@ Terms used here:
 * Find: `Process.put(` in long-lived processes.
 * Why: struct migration and `code_change` never see the process dictionary.
 * Fix: keep long-lived data in the callback state.
+* Credo `HC0016` finds `Process.put` in a GenServer's `init/1` and `handle_*` callbacks.
 
 ## agent
 
@@ -278,14 +285,21 @@ Terms used here:
 ## phoenix_process
 
 * Find: `use Phoenix.Channel`, `use Phoenix.LiveView`, `use MyAppWeb, :live_view`, `:channel`.
-* Why: channel and LiveView processes are found through their state and suspended, and the
-  structs in their state are migrated (level 1). Hotcode does not run `:sys.change_code` on them
-  (checked in `Hotcode.Loader`: such processes are carriers), so a `code_change/3` or
-  `Hotcode.Versioned` on a channel or LiveView module does not run. Assigns are a plain map: a new
-  assign key is not added to live sockets.
-* Fix: read new assigns with a default (`socket.assigns[:new_key] || default`,
-  `Map.get(socket.assigns, :new_key, default)`), or keep the data in a struct whose new field has
-  a default. HEEx template changes apply on the next render.
+* Why: a deploy that changes a channel or LiveView module suspends its processes (found by
+  their initial call, `{Module, :join, 3}` or `{Module, :mount, 3}`, and the module's
+  `@behaviour Phoenix.Channel` or `Phoenix.LiveView`), migrates the structs in their state, then
+  runs `:sys.change_code`: Phoenix forwards it to the module's `code_change/3` with the socket.
+  Without a `code_change/3` nothing else changes: assigns are a plain map, so a new assign key is
+  not added to live sockets. A LiveComponent's assigns are kept beside the socket, so no
+  `code_change/3` reaches them (structs in them are migrated). A process only reached because it
+  holds a changed struct (its own module did not change) gets struct migration only.
+* Fix: `use Hotcode.Versioned, vsn: N, gen_server: false` in the channel or LiveView module, with
+  `upgrade/2` and `downgrade/2` taking and returning the socket
+  (`%{socket | assigns: Map.put(socket.assigns, :theme, :light)}`); adopt it at `vsn: 1` first.
+  Or read new assigns with a default (`Map.get(socket.assigns, :new_key, default)`). A LiveView
+  `code_change/3` must return `{:ok, socket}`: `Phoenix.LiveView.Channel` matches on it, so an
+  `{:error, _}` shows as a crash of the change (the deploy is still reverted). HEEx template
+  changes apply on the next render.
 * Cowboy: the transport process of a Cowboy websocket reports
   `{:cowboy_clear, :connection_process, 4}`; `carriers` match `{Module, :init, 1}` only, so state
   held at the transport level (UserSocket assigns, raw WebSock handlers) is not migrated on Cowboy.

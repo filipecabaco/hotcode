@@ -137,6 +137,8 @@ defmodule Hotcode.MixProject do
           Hotcode.Rollout,
           Hotcode.Cluster,
           Hotcode.Cluster.Members,
+          Hotcode.Fleet,
+          Hotcode.Drain,
           Hotcode.Cluster.Members.Backend,
           Hotcode.Cluster.Members.Local,
           Hotcode.Cluster.Members.Syn,
@@ -169,7 +171,13 @@ defmodule Hotcode.MixProject do
           Hotcode.Credo.Check.ProtocolImplOutsidePrefix,
           Hotcode.Credo.Check.SupervisorInitSideEffects,
           Hotcode.Credo.Check.TelemetryLocalHandler,
-          Hotcode.Credo.Check.TerminateClosesSockets
+          Hotcode.Credo.Check.TerminateClosesSockets,
+          Hotcode.Credo.Check.ClosureInOptions,
+          Hotcode.Credo.Check.LoggerLocalFilter,
+          Hotcode.Credo.Check.LocalAcceptLoop,
+          Hotcode.Credo.Check.DeriveOutsidePrefix,
+          Hotcode.Credo.Check.ProcessDictionaryState,
+          Hotcode.Credo.Check.ApplicationStartSideEffects
         ],
         "Restart-free replacement": [
           Hotcode.Holder,

@@ -70,18 +70,24 @@ defmodule Hotcode.CLI.Main do
     IO.puts("""
     hotcode #{@version}
 
-      hotcode describe ENVELOPE [--json]
+      hotcode describe ENVELOPE|MANIFEST.json [--json]
       hotcode sign ENVELOPE --key FILE|env:NAME [--yes] [--json]
-      hotcode push ENVELOPE TARGET [--key FILE|env:NAME] [--dry-run] [--local] [--cookie C|env:NAME] [--cacert PEM] [--json]
+      hotcode push ENVELOPE TARGET [--key FILE|env:NAME] [--dry-run] [--local] [--wait-for-old-code 60s] [--cookie C|env:NAME] [--cacert PEM] [--json]
+      hotcode push ENVELOPE --targets FILE|- | --target URL[=REGION] ... | --targets-cmd CMD --key FILE|env:NAME
+        [--canary N] [--soak 5m] [--max-parallel N] [--max-failures N] [--health-url URL] [--health-timeout 30s]
+        [--region-order R1,R2] [--rollback-file F | --no-rollback] [--wait-for-old-code 60s] [--dry-run] [--cacert PEM] [--json]
       hotcode rollback TARGET --key FILE|env:NAME [--local] [--cookie C|env:NAME] [--out F | --file F] [--json]
       hotcode status TARGET [--spread] [--key FILE|env:NAME] [--cookie C|env:NAME] [--cacert PEM] [--json]
+      hotcode status --targets FILE|- | --target URL ... | --targets-cmd CMD --key FILE|env:NAME [--json]
       hotcode wait TARGET [--done | --halted] [--timeout 30m] [--interval 5s] [--key ...] [--cookie ...] [--json]
       hotcode promote TARGET --key FILE|env:NAME [--version V] [--out F | --file F] [--cookie ...] [--json]
       hotcode resume TARGET --key FILE|env:NAME [--version V] [--out F | --file F] [--cookie ...] [--json]
       hotcode gen-key NAME [--dir DIR]
 
     TARGET is https://host:4747 or a node name (app@host). Building a patch runs in your
-    project: mix hotcode.build TARGET --out patch.hcp
+    project: mix hotcode.build TARGET --out patch.hcp (or --manifest manifest.json, saved with
+    mix hotcode.manifest when the release was built). --targets pushes to a fleet of nodes that
+    are not an Erlang cluster, one by one: canary, soak, health checks, undo on failure.
 
     --cacert PEM (or HOTCODE_CACERT) trusts a private CA for https; HOTCODE_COOKIE, HOTCODE_CLI_HOST
     configure distribution.

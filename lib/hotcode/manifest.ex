@@ -7,6 +7,19 @@ defmodule Hotcode.Manifest do
 
   The shape is JSON-friendly (string keys) so the same value works over HTTP and
   over distribution.
+
+  ## A manifest saved at build time
+
+  `from_build/2` (`mix hotcode.manifest --out manifest.json`) computes the same value from the
+  beams of a build or of an assembled release, without any node, so that CI can later build a
+  patch against it (`mix hotcode.build --manifest manifest.json`) without reaching production.
+
+  It is a convenience, not a trust anchor. The node never takes the manifest's word for
+  anything: it checks the patch's `base` (the MD5 of every module it replaces, which the build
+  copied from the manifest) against the code it runs, its own OTP release, its audience, its
+  `allowed_prefixes` and the signatures. A stale or wrong manifest can make the node refuse the
+  patch (`:base_mismatch`, `:otp_mismatch`, `:policy_denied`, `:wrong_audience`); it cannot make
+  it load anything it would not have loaded from a patch built against the live node.
   """
 
   def local do
@@ -87,6 +100,131 @@ defmodule Hotcode.Manifest do
       Hotcode.Hash.code(bin)
     else
       _ -> nil
+    end
+  end
+
+  @format 1
+
+  @doc """
+  A manifest of a build, computed from beams on disk: `dirs` is `[{app | :consolidated,
+  ebin_dir}]` as for `Hotcode.Patch.build/3` (consolidated protocols win over the beam of the
+  same name). Options: `:audience`, `:allowed_prefixes`, `:otp`, `:elixir` (default: this VM's),
+  `:mix_env`, `:release` (`%{"name" => _, "version" => _}`), `:built_at`.
+
+  Besides what `local/0` reports it carries `"source" => "build"`, `"format"`, `"mix_env"`,
+  `"built_at"` and `"release"`; `"node"` is `nil`. Each module entry has the MD5 the VM will
+  report once it is loaded and the code digest (`Hotcode.Hash.code/1`).
+  """
+  @spec from_build([{atom(), Path.t()}], keyword()) :: map()
+  def from_build(dirs, opts \\ []) do
+    {consolidated, regular} = Enum.split_with(dirs, fn {app, _} -> app == :consolidated end)
+
+    apps =
+      for {app, dir} <- regular,
+          vsn = app_vsn(app, dir),
+          into: %{},
+          do: {Atom.to_string(app), vsn}
+
+    # a module's application from the .app files of the build, else from this VM (the protocols
+    # of Elixir itself, consolidated in the build)
+    owner =
+      for {app, dir} <- regular,
+          mod <- app_modules(app, dir),
+          into: %{},
+          do: {Atom.to_string(mod), Atom.to_string(app)}
+
+    modules =
+      for {app, dir} <- regular ++ consolidated,
+          path <- Path.wildcard(Path.join(dir, "*.beam")),
+          into: %{} do
+        bin = File.read!(path)
+        {:ok, {mod, md5}} = :beam_lib.md5(bin)
+        name = Atom.to_string(mod)
+
+        app_name =
+          owner[name] || vm_owner(mod) || if(app != :consolidated, do: Atom.to_string(app))
+
+        {name, entry(md5, app_name, Hotcode.Hash.code(bin))}
+      end
+
+    %{
+      "format" => @format,
+      "source" => "build",
+      "node" => nil,
+      "audience" => opts[:audience],
+      "allowed_prefixes" => opts[:allowed_prefixes] || [],
+      "otp" => opts[:otp] || System.otp_release(),
+      "elixir" => opts[:elixir] || System.version(),
+      "mix_env" => opts[:mix_env],
+      "release" => opts[:release],
+      "built_at" => opts[:built_at] || DateTime.utc_now() |> DateTime.to_iso8601(),
+      "apps" => apps,
+      "modules" => modules
+    }
+  end
+
+  @doc """
+  Reads and checks a saved manifest (`from_build/2` or a node's `/manifest`): `{:ok, manifest}`
+  or `{:error, why}`. Only the shape is checked; the node checks everything that matters.
+  """
+  @spec read(Path.t()) :: {:ok, map()} | {:error, String.t()}
+  def read(path) do
+    with {:ok, text} <- File.read(path),
+         {:ok, %{"modules" => %{} = mods, "apps" => %{}} = m} <- Hotcode.JSON.decode(text),
+         true <- Enum.all?(mods, &valid_entry?/1) do
+      {:ok, m}
+    else
+      {:error, r} when is_atom(r) -> {:error, "cannot read #{path}: #{:file.format_error(r)}"}
+      _ -> {:error, "#{path} is not a Hotcode manifest (modules and apps expected)"}
+    end
+  end
+
+  defp valid_entry?({name, %{"md5" => md5}}) when is_binary(name) and is_binary(md5), do: true
+  defp valid_entry?(_), do: false
+
+  @doc false
+  # what `hotcode describe` prints about a manifest
+  def summary(m) do
+    %{
+      source: m["source"] || "node",
+      node: m["node"],
+      audience: m["audience"],
+      allowed_prefixes: m["allowed_prefixes"] || [],
+      otp: m["otp"],
+      elixir: m["elixir"],
+      mix_env: m["mix_env"],
+      release: m["release"],
+      built_at: m["built_at"],
+      apps: map_size(m["apps"]),
+      modules: map_size(m["modules"])
+    }
+  end
+
+  defp app_vsn(app, dir) do
+    case consult_app(app, dir) do
+      {:ok, props} -> props[:vsn] && to_string(props[:vsn])
+      _ -> nil
+    end
+  end
+
+  defp app_modules(app, dir) do
+    case consult_app(app, dir) do
+      {:ok, props} -> props[:modules] || []
+      _ -> []
+    end
+  end
+
+  defp consult_app(app, dir) do
+    case :file.consult(String.to_charlist(Path.join(dir, "#{app}.app"))) do
+      {:ok, [{:application, ^app, props}]} -> {:ok, props}
+      _ -> :error
+    end
+  end
+
+  defp vm_owner(mod) do
+    case :application.get_application(mod) do
+      {:ok, app} -> Atom.to_string(app)
+      :undefined -> nil
     end
   end
 end

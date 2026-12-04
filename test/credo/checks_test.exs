@@ -33,7 +33,13 @@ defmodule Hotcode.Credo.ChecksTest do
                ProtocolImplOutsidePrefix,
                HostedBehaviour,
                VersionedChain,
-               TerminateClosesSockets
+               TerminateClosesSockets,
+               Hotcode.Credo.Check.ClosureInOptions,
+               Hotcode.Credo.Check.LoggerLocalFilter,
+               Hotcode.Credo.Check.LocalAcceptLoop,
+               Hotcode.Credo.Check.DeriveOutsidePrefix,
+               Hotcode.Credo.Check.ProcessDictionaryState,
+               Hotcode.Credo.Check.ApplicationStartSideEffects
              ]
 
       for m <- mods, do: assert(m.__info__(:attributes)[:behaviour] |> Enum.member?(Credo.Check))

@@ -4,7 +4,7 @@ A hot deploy is three steps, and only the first needs your code:
 
 | step | command | needs |
 |---|---|---|
-| **build** a patch against what the node runs | `mix hotcode.build TARGET --out patch.hcp` | your project, its deps, the **same OTP and Elixir** as production, and a route to the node (it asks the node what it runs, with a request signed by a trusted key) |
+| **build** a patch against what the node runs | `mix hotcode.build TARGET --out patch.hcp` | your project, its deps, the **same OTP and Elixir** as production, and a route to the node (it asks the node what it runs, with a request signed by a trusted key), or a manifest saved when the release was built ([Building without reaching the node](#building-without-reaching-the-node)) |
 | **sign** it | `hotcode sign patch.hcp --key env:HOTCODE_KEY --yes` | the patch and a private key |
 | **push** it | `hotcode push patch.hcp TARGET --key env:HOTCODE_KEY` | the signed patch and a route to the node |
 
@@ -129,6 +129,40 @@ then `https://app-1.your-tailnet.ts.net:4747` (or its `100.x` address) is the ta
 the node still serves `https`: the loopback-only rule for plain HTTP does not know about your
 tailnet.)
 
+## Building without reaching the node
+
+A job that builds patches often has no route to production, and should not need one. Save the
+manifest where the release is built, then build against the file:
+
+```bash
+# in the release build (the same step, the same image, the same MIX_ENV)
+MIX_ENV=prod mix release
+MIX_ENV=prod mix hotcode.manifest --release _build/prod/rel/my_app --out manifest.json
+# keep manifest.json with the release (an artifact, the image, the bucket of the release)
+
+# later, in the job that builds a patch: no route to any node
+MIX_ENV=prod mix hotcode.build --manifest manifest.json --out patch.hcp --json
+hotcode describe manifest.json        # what it describes: audience, OTP/Elixir, release, counts
+```
+
+The manifest lists every module the release contains with its MD5 and code digest and its
+application, the application versions, the OTP and Elixir versions, `MIX_ENV`, the release
+name and version, and the `audience` and `allowed_prefixes` (from `--audience` and
+`--allowed-prefix`, else from `config :hotcode`, else from `config/runtime.exs` when it can be
+read on the build machine; without an audience the task exits 2). `--release DIR` reads the
+assembled release, the exact code the node boots; without it the task reads `_build/MIX_ENV`,
+which also has the dependencies a release leaves out.
+
+**Trust.** The manifest is a convenience for the build, never an input the node believes. The
+patch carries `base`, the MD5 of every module it replaces, copied from the manifest; the node
+compares it with the code it runs, and checks its own OTP release, its audience, its
+`allowed_prefixes` and the signatures, exactly as for a patch built against the live node. A
+stale manifest (a hot patch deployed since, a node on another release) or a wrong one makes the
+node refuse the patch (`:base_mismatch`, `:otp_mismatch`, `:wrong_audience`, exit 4), nothing
+loaded; it cannot make the node load something else. After a hot deploy, the release's manifest
+no longer describes the nodes: build the next patch against a node, or bake the patch into the
+next release and save its manifest.
+
 ## Exit codes and `--json`
 
 Every command, `mix hotcode.*` or `hotcode`, exits with a code that says what happened
@@ -223,6 +257,137 @@ release built with `--require-promote` waits after its canaries passed until som
 After exit 5 without an undo (`detail.undone` false), a person who has fixed the cause can let the
 release go on with `hotcode resume TARGET --key ...` (same signing options) and run `hotcode wait`
 again; once the undo started, resume is refused (exit 4, `:undone`).
+
+## A fleet that is not an Erlang cluster
+
+Independent nodes (N releases behind a load balancer, ECS tasks, Fly machines without
+clustering, boxes behind SSH) get the same signed envelope one by one from the job:
+
+```bash
+hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY \
+  --canary 1 --soak 5m --max-parallel 4 --max-failures 0 \
+  --health-url "https://{host}/healthz" --wait-for-old-code 60s --json > fleet.json
+```
+
+`targets.txt` has one node's Hotcode endpoint per line, optionally with a region after `=`, and
+optional `region=` and `health=URL` fields; `#` starts a comment:
+
+```
+https://10.0.1.5:4747=eu-west
+https://10.0.1.6:4747=eu-west
+https://10.0.2.7:4747 region=us-east health=https://10.0.2.7/healthz
+```
+
+`--targets -` reads the list from standard input, `--targets-cmd CMD` from a command's output
+(see the recipes below), `--target URL[=REGION]` (repeatable) from the command line; they
+combine. What happens:
+
+1. **Survey.** Each target is asked its status and a dry run, `--max-parallel` at a time. One
+   already on the release (in its history) is `skipped`: running the same command again after an
+   interruption resumes. A target that refuses the plan or does not answer counts as a failure;
+   more than `--max-failures` and nothing is deployed anywhere (exit 4, or 3 when every failure
+   is "unreachable").
+2. **Canaries.** The first `--canary N` targets (default 1) are deployed and checked: the node's
+   status must list the release and accept deploys, and the health URL (`{host}` is replaced by
+   the target's host) must answer 2xx within `--health-timeout` (default 30 s). Then `--soak`
+   passes and they are checked again. Any canary failure halts the push. (This `--canary` picks
+   targets from the list; it is not the spread's canary of a cluster.)
+3. **The rest**, region by region (order of first appearance, or `--region-order eu,us`): a
+   region is finished before the next starts, at most `--max-parallel` targets at a time. When the
+   failures exceed `--max-failures` (default 0), no new target starts.
+4. **Undo.** On a halt, every target this push changed is rolled back, newest first, with a
+   rollback signed by the same `--key`s. When one key is below the threshold, sign a rollback in
+   advance and pass it: `mix hotcode.rollback https://node-1:4747 --key a.key --out rb.hcp`,
+   `hotcode sign rb.hcp --key b.key`, then `--rollback-file rb.hcp` (the nodes share the
+   audience, and a rollback names only the version it undoes; mind its expiry). `--no-rollback`
+   leaves the done targets on the release. A target whose request timed out is `unknown`: it may
+   still finish, so it is not rolled back blindly and is listed under `needs_attention`. A target
+   whose own `health_check` failed has already undone its deploy itself.
+
+The JSON (`--json`, last line of stdout) has `status` (`deployed`, `no_changes`, `planned`,
+`failed`, `halted`), `halted` (why), `counts`, `needs_attention` and `targets`, one entry per
+target with its `status`: `deployed`, `skipped`, `planned`, `failed`, `unknown`, `not_started`,
+`rolled_back`, `rollback_failed`, and `kind` and `reason` for a failure. The exit code is `0`
+when every target is on the release (or skipped), `3` or `4` when the push changed nothing
+anywhere, `5` when a target failed after something was changed (halted and rolled back, or
+finished with failures within `--max-failures`): read `targets` and `needs_attention`.
+
+An envelope applied and then rolled back on a node cannot be applied there again (replay
+protection): after a halt, build a new patch. After a halt with `--no-rollback`, or a job that
+died, the same command resumes. Build with `--ttl-minutes` long enough for the whole fleet:
+a target the envelope reaches after it expired refuses it, which halts the push.
+
+`hotcode status --targets targets.txt --key env:HOTCODE_KEY --json` prints each node's version
+and history, and exits 3 if any of them did not answer.
+
+Each node is independent: there is no `Hotcode.Cluster.applied?/1`, no convergence and no
+deadman between them. A change to a message or storage format that another node reads needs
+its readers on every node before any writer (three releases, as in
+[Clusters and mixed versions](clusters.md#the-mixed-cluster-and-why-the-receiver-cannot-translate)).
+
+### Fly.io machines
+
+Without clustering, each machine is its own node. From a runner on the app's private network
+(WireGuard, `fly wireguard create`), each machine is reachable at `MACHINE_ID.vm.APP.internal`,
+an IPv6 address; the `hotcode` client tries IPv6 first, then IPv4. Bind the server on the IPv6
+wildcard with TLS (`server: [ip: {0, 0, 0, 0, 0, 0, 0, 0}, port: 4747, tls: [...]]`) and a
+certificate valid for those names (`*.vm.APP.internal` from a private CA, `--cacert` on the
+client). List the started machines and their regions:
+
+```bash
+fly machines list -a my-app --json \
+  | jq -r '.[] | select(.state == "started") | "https://\(.id).vm.my-app.internal:4747=\(.region)"' \
+  > targets.txt
+
+hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY --cacert ca.pem \
+  --region-order ams,iad --json
+```
+
+Without a route to the private network, open one `fly proxy` per machine
+(`fly proxy 14747:4747 MACHINE_ID.vm.my-app.internal -a my-app &`) and list
+`https://localhost:14747=REGION` and so on, with a certificate valid for `localhost`.
+
+A stopped machine (`auto_stop_machines`) restarts on the image: see
+[Ephemeral disks and immutable images](operations.md#ephemeral-disks-and-immutable-images).
+
+### ECS tasks
+
+A self-hosted runner inside the VPC (or a VPN, or Tailscale) reaches each task's private
+address. List the running tasks of a service with the AWS CLI:
+
+```bash
+list_tasks() {
+  arns=$(aws ecs list-tasks --cluster prod --service-name my-app --desired-status RUNNING \
+    --query 'taskArns[]' --output text)
+  aws ecs describe-tasks --cluster prod --tasks $arns \
+    --query 'tasks[].[containers[0].networkInterfaces[0].privateIpv4Address, availabilityZone]' \
+    --output text | awk '{print "https://" $1 ":4747=" $2}'
+}
+list_tasks > targets.txt
+hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY --cacert ca.pem --json
+```
+
+The certificate the node serves must be valid for the address you use (an IP SAN, or a private
+DNS name per task). A task replaced later boots the image: use `store_fetch` or bake the patch
+into the next image.
+
+### Boxes behind SSH
+
+With the server on loopback (plain HTTP allowed there, no certificate), open one tunnel per box
+and push through the local ports:
+
+```bash
+i=0; : > targets.txt
+for host in app-1 app-2 app-3; do
+  port=$((14747 + i)); i=$((i + 1))
+  ssh -f -N -o ExitOnForwardFailure=yes -L "$port:127.0.0.1:4747" "deploy@$host"
+  echo "http://127.0.0.1:$port" >> targets.txt
+done
+hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY --json
+```
+
+The status and `--health-url` checks run from the job, so a health URL must be reachable from
+there too (another forwarded port, or leave it out and rely on each node's own `health_check`).
 
 ## GitHub Actions
 

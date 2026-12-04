@@ -1,13 +1,20 @@
 defmodule Mix.Tasks.Hotcode.Build do
-  @shortdoc "Builds an unsigned patch envelope against a live node"
+  @shortdoc "Builds an unsigned patch envelope against a live node or a saved manifest"
   @moduledoc """
       mix hotcode.build TARGET --out patch.hcp [--key FILE] [--force] [--ttl-minutes 15]
         [--requires VERSION] [--auto-rollback-after 120s [--auto-rollback-attempts N]] [--json]
+      mix hotcode.build --manifest manifest.json --out patch.hcp [--audience NAME] [...]
 
   Compiles, asks the node what it runs, and writes the smallest patch as an
   envelope bound to that node's audience, its current code (`base`) and a
   15-minute validity window. It carries no signatures yet: pass it around with
   `mix hotcode.sign` until `threshold` people have signed, then `mix hotcode.push`.
+
+  `--manifest FILE` builds against a manifest saved when the release was built
+  (`mix hotcode.manifest`) instead of asking a node, so the build needs no route to production.
+  The audience comes from the manifest (`--audience` overrides it). The node still checks the
+  patch against what it actually runs: if the manifest does not describe it (another release,
+  a patch deployed since), the deploy is refused (`:base_mismatch`), nothing is loaded.
 
   `--restart-app my_app` (repeatable) records that the signers accept restarting that
   application IN PLACE (never the node) so changes to its `Application.start/2`,
@@ -53,6 +60,8 @@ defmodule Mix.Tasks.Hotcode.Build do
 
   @switches [
               out: :string,
+              manifest: :string,
+              audience: :string,
               key: [:string, :keep],
               cookie: :string,
               cacert: :string,
@@ -68,7 +77,16 @@ defmodule Mix.Tasks.Hotcode.Build do
 
   @impl true
   def run(argv) do
-    {opts, [target]} = Hotcode.CLI.parse(argv, @switches, 1)
+    {opts, args} = Hotcode.CLI.parse(argv, @switches, [0, 1])
+
+    target =
+      case {args, opts[:manifest]} do
+        {[target], nil} -> target
+        {[], file} when is_binary(file) -> nil
+        {[_], _} -> Hotcode.CLI.fail(:usage, "give either TARGET or --manifest FILE, not both")
+        {[], nil} -> Hotcode.CLI.fail(:usage, "expected TARGET or --manifest FILE")
+      end
+
     out = opts[:out] || Hotcode.CLI.fail(:usage, "--out is required")
     # a bad policy is a usage error before anything is compiled or contacted
     Hotcode.CLI.auto_rollback_opt(opts)
@@ -112,12 +130,9 @@ defmodule Mix.Tasks.Hotcode.Build do
 
   @doc false
   def build(target, opts) do
-    client = Hotcode.CLI.client(target, opts)
-
-    with {:ok, remote} <- Hotcode.Client.manifest(client),
+    with {:ok, remote} <- remote_manifest(target, opts),
          audience when is_binary(audience) <-
-           remote["audience"] ||
-             Hotcode.CLI.fail(:refused, "the node has no :audience configured"),
+           opts[:audience] || remote["audience"] || no_audience(target),
          {:ok, bundle, summary} <-
            Hotcode.Patch.build(remote, Hotcode.CLI.compile_dirs(), Keyword.take(opts, [:version])) do
       envelope =
@@ -140,4 +155,28 @@ defmodule Mix.Tasks.Hotcode.Build do
       {:error, reason} -> Hotcode.CLI.fail_reason("hotcode", reason)
     end
   end
+
+  defp remote_manifest(nil, opts) do
+    case Hotcode.Manifest.read(opts[:manifest]) do
+      {:ok, m} ->
+        if m["otp"] && m["otp"] != System.otp_release(),
+          do:
+            Hotcode.CLI.say(
+              "warning: the manifest is of OTP #{m["otp"]}, this build runs OTP #{System.otp_release()}: the node will refuse the patch (:otp_mismatch)"
+            )
+
+        {:ok, m}
+
+      {:error, why} ->
+        Hotcode.CLI.fail(:usage, why)
+    end
+  end
+
+  defp remote_manifest(target, opts),
+    do: target |> Hotcode.CLI.client(opts) |> Hotcode.Client.manifest()
+
+  defp no_audience(nil),
+    do: Hotcode.CLI.fail(:usage, "the manifest names no audience: pass --audience NAME")
+
+  defp no_audience(_), do: Hotcode.CLI.fail(:refused, "the node has no :audience configured")
 end

@@ -151,29 +151,39 @@ case $code in
 esac
 ```
 
-## Independent nodes: a serial loop
+## Independent nodes: `push --targets`
 
 ```bash
-set -e
 hotcode sign patch.hcp --key env:HOTCODE_KEY --yes
-done_nodes=()
-for t in $TARGETS; do                         # canary first
-  set +e
-  hotcode push patch.hcp "$t" --key env:HOTCODE_KEY --json > r.json; code=$?
-  set -e
-  if [ $code -ne 0 ]; then
-    echo "failed on $t ($code)"
-    for d in "${done_nodes[@]}"; do hotcode rollback "$d" --key env:HOTCODE_KEY --json || true; done
-    exit 1
-  fi
-  hotcode status "$t" --key env:HOTCODE_KEY --json
-  done_nodes+=("$t")
-done
+set +e
+hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY \
+  --canary 1 --soak 5m --max-parallel 4 --max-failures 0 \
+  --health-url "https://{host}/healthz" --json > fleet.json
+code=$?
+set -e
+case $code in
+  0) jq -r '.counts' fleet.json ;;                                   # every node on the release
+  3|4) echo "nothing changed:"; jq -r .error.message fleet.json; exit 1 ;;
+  5) echo "HALTED or failures:"; jq '.error.detail | {halted, needs_attention, counts}' fleet.json; exit 1 ;;
+  *) exit "$code" ;;
+esac
 ```
 
-A rollback is signed like a deploy: with `threshold: 2` it needs two signatures
-(`mix hotcode.rollback TARGET --out rb.hcp`, `hotcode sign`, then `--file rb.hcp`). Prepare that
-path before the first deploy.
+`targets.txt`: one `https://host:4747[=REGION]` per line (`#` comments, optional `region=` and
+`health=URL` fields). `--targets-cmd CMD` reads the list from a command, `--target URL` adds one.
+A rerun skips nodes already on the release. On a halt the nodes it changed are rolled back with a
+rollback signed by the same keys; with `threshold: 2` prepare one in advance
+(`mix hotcode.rollback https://node-1:4747 --key a.key --out rb.hcp`, `hotcode sign rb.hcp`) and
+pass `--rollback-file rb.hcp`. `hotcode status --targets targets.txt --key ... --json` shows every
+node. Recipes for Fly.io machines (their `.internal` IPv6 names over WireGuard), ECS tasks
+(`aws ecs list-tasks` + `describe-tasks` as `--targets-cmd`) and boxes behind SSH (one `ssh -L`
+per box): Hotcode's `docs/guides/ci.md#a-fleet-that-is-not-an-erlang-cluster`.
+
+## Building without reaching production
+
+Save the manifest with the release, build patches against it: `mix hotcode.manifest --release
+_build/prod/rel/APP --out manifest.json` in the release job, `mix hotcode.build --manifest
+manifest.json --out patch.hcp` later (`docs/guides/ci.md#building-without-reaching-the-node`).
 
 ## A large cluster: canaries, then wait
 

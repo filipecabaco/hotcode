@@ -144,7 +144,7 @@ To have a coding agent do the adoption, give it the skill in `skills/hotcode/` (
 | [Security](docs/guides/security.md) | threat model, what a signature binds, key management |
 | [Deploying from CI](docs/guides/ci.md) | the toolchain image, exit codes, GitHub Actions, Argo |
 | [Testing your hot deploys](docs/guides/testing.md) | `use Hotcode.Test` and its assertions |
-| [Credo rules](docs/guides/static-analysis.md) | `mix hotcode.check` and the eleven rules |
+| [Credo rules](docs/guides/static-analysis.md) | `mix hotcode.check` and the seventeen rules |
 | [Operations](docs/guides/operations.md) | configuration, commands, audit, telemetry, hooks, runbook |
 | [Troubleshooting](docs/guides/troubleshooting.md) | every refusal and failure, and what to do |
 | [Using Hotcode with a coding agent](docs/guides/agent-skill.md) | the agent skill, its audit script, how to install and prompt it |

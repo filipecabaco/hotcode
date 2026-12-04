@@ -22,7 +22,7 @@ mix hotcode.check
 mix hotcode.check --strict --format json lib/
 ```
 
-`mix hotcode.check` runs the eleven rules and nothing else, with your own `.credo.exs` (files,
+`mix hotcode.check` runs the seventeen rules and nothing else, with your own `.credo.exs` (files,
 `--strict`, `--format`, paths and every other Credo option apply). Add `--all` to run your own
 Credo checks too. Exit status is Credo's: 0 when clean, 16 when a rule found something, so a CI
 step fails by itself.
@@ -184,6 +184,93 @@ sockets have already been handed to the replacement process, the old process's `
 still runs, and any process can close a socket: the client is dropped and the swap returns
 `{:error, {:closed_in_terminate, ports}}`. Skip the close when `swapping?/0` is true. Only the
 body of `terminate` is read; a close inside a helper it calls is not seen.
+
+### `HC0012` `Hotcode.Credo.Check.ClosureInOptions`
+
+```elixir
+children = [{Task, fn -> warm_cache() end}]                              # flagged
+{Postgrex, configure: fn opts -> Keyword.put(opts, :password, secret()) end}   # flagged
+summary("phoenix.endpoint.stop.duration", tag_values: &tags/1)            # flagged
+```
+
+The same mistake as `HC0003`, in options that a library keeps: a child spec is kept by its
+supervisor and used again at every restart, a pool keeps `configure:` and `after_connect:`, a
+`Telemetry.Metrics` reporter keeps `measurement:`, `tag_values:`, `keep:` and `drop:`, `:ssl`
+keeps `sni_fun:` and `verify_fun:`. After the second deploy that replaces the module, the next
+restart, connection or metric event fails with `:badfun`. Flagged: `{Task, fn}` and
+`{Agent, fn}`, `start: {M, :f, [fn ...]}`, and a closure under one of the option names in
+`keys:` (the list above). Use `&MyApp.Cache.warm/0`, `{MyApp.Repo, :configure, []}` or
+`&MyApp.Telemetry.tags/1`.
+
+### `HC0013` `Hotcode.Credo.Check.LoggerLocalFilter`
+
+```elixir
+:logger.add_primary_filter(:health, {&drop_health/2, []})   # flagged
+```
+
+`:logger` keeps its filters for the life of the node. A filter that is an `fn` or a local
+capture fails with `:badfun` once a second deploy has replaced the module, and `:logger` then
+removes it: what it dropped or redacted is logged from then on. Flagged in
+`:logger.add_primary_filter`, `add_handler_filter`, `add_handler` and the
+`set_`/`update_` config functions. Use `{&MyApp.LogFilters.drop_health/2, []}`.
+
+### `HC0014` `Hotcode.Credo.Check.LocalAcceptLoop`
+
+```elixir
+defp accept_loop(listen) do
+  {:ok, socket} = :gen_tcp.accept(listen)
+  serve(socket)
+  accept_loop(listen)        # flagged
+end
+```
+
+`HC0006` for loops that wait in `:gen_tcp.accept`, `:ssl.transport_accept`, `:socket.accept` or
+a `recv` instead of `receive`. The loop stays on the code it started on, is not a `gen_server`
+so it cannot be suspended, and blocks the next deploy as lingering code. Call
+`__MODULE__.accept_loop(listen)`, or let ThousandIsland or Ranch own the loop. A recursive
+`recv` that reads one body and returns is fine: disable the check on that line.
+
+### `HC0015` `Hotcode.Credo.Check.DeriveOutsidePrefix`
+
+```elixir
+@derive {Inspect, except: [:secret]}   # flagged
+defstruct [:id, :name, :secret]
+```
+
+`@derive` writes the `defimpl` for you, so it has the limit of `HC0007`: a new or changed
+derived implementation (a new struct, a changed `only:`/`except:`) is not shipped by a patch.
+The protocols checked are the same as `HC0007`'s; add `Jason.Encoder` to `protocols:` when
+`Jason` is not in your `allowed_prefixes`. The line is flagged even when nothing about it
+changes, since the rule cannot know what a patch will carry.
+
+### `HC0016` `Hotcode.Credo.Check.ProcessDictionaryState`
+
+```elixir
+def init(_opts) do
+  Process.put(:config, %Config{})   # flagged
+  {:ok, %{}}
+end
+```
+
+`code_change/3`, `Hotcode.Versioned` and struct migration see the state a GenServer's callbacks
+return, not its process dictionary. A release that changes what is stored there leaves the old
+value under the new code. Flagged in `init/1` and the `handle_*` callbacks of a module that
+uses `GenServer` or `Hotcode.Versioned`. OTP's own keys (`:"$callers"`) are ignored.
+
+### `HC0017` `Hotcode.Credo.Check.ApplicationStartSideEffects`
+
+```elixir
+def start(_type, _args) do
+  :ets.new(:rates, [:named_table, :public])   # flagged
+  Supervisor.start_link(children(), strategy: :one_for_one)
+end
+```
+
+`Application.start/2` runs at boot only: a hot deploy does not run it again, so a patch cannot
+change a table, a `:persistent_term`, a telemetry handler or a logger filter set up there, and a
+patch that changes the application module is refused (`:application_callback`). Do the setup in
+a supervised process (`use Hotcode.Table` for a table whose layout changes) or in an
+`after_deploy/1` hook.
 
 ## A demonstration
 

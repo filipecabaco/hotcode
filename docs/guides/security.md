@@ -75,7 +75,7 @@ config :hotcode,
   ],
   threshold: 2,
   audience: "prod",
-  allowed_prefixes: ["MyApp", "Jason"],                   # a patch may touch these, nothing else
+  allowed_prefixes: ["MyApp", "MyAppWeb", "Jason"],       # a patch may touch these, nothing else
   store_dir: "/var/lib/my_app/hotcode"
 ```
 
@@ -338,6 +338,13 @@ and every failure produces an identical `401`.
 
 Plain HTTP is refused off loopback. The client always verifies TLS certificates (trust a
 private CA with `--cacert ca.pem` or `HOTCODE_CACERT`, or `cacertfile:` in `Hotcode.Client.new/2`).
+
+A tunnel or reverse proxy in front of the node changes none of this: the signature covers the
+method, the path, the body's hash and a challenge only the node can issue, so a proxy can read
+a request but cannot alter or replay it. What it does change is who sees the traffic in clear:
+with TLS ending at the proxy (a Cloudflare tunnel, a load balancer), the proxy's operator sees the
+patch. Keep the proxy-to-node hop on the same host (loopback) or on TLS. Setups:
+[Reaching the node](getting-started.md#reaching-the-node).
 
 ## Brakes
 

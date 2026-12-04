@@ -70,7 +70,7 @@ defmodule Hotcode.CLI do
   def fail_reason(what, reason),
     do: fail(classify(reason), "#{what}: #{show_failure(reason)}", reason)
 
-  @doc "OptionParser that fails with the usage code instead of raising."
+  @doc "OptionParser that fails with the usage code instead of raising. `arity`: a count or a list."
   def parse(argv, switches, arity) do
     {opts, args} =
       try do
@@ -83,8 +83,12 @@ defmodule Hotcode.CLI do
 
     init(opts)
 
-    if length(args) != arity,
-      do: fail(:usage, "expected #{arity} argument(s), got #{length(args)}: #{inspect(args)}")
+    if length(args) not in List.wrap(arity),
+      do:
+        fail(
+          :usage,
+          "expected #{Enum.join(List.wrap(arity), " or ")} argument(s), got #{length(args)}: #{inspect(args)}"
+        )
 
     {opts, args}
   end
@@ -406,6 +410,38 @@ defmodule Hotcode.CLI do
 
       nil ->
         {:error, "a whole number of seconds or minutes, like 120s or 5m (got #{inspect(text)})"}
+    end
+  end
+
+  @doc """
+  `--wait-for-old-code DURATION` (`30s`, `2m`; from 1 s to 10 minutes) as milliseconds, or `nil`.
+  See `Hotcode.Drain`.
+  """
+  def wait_opt(opts) do
+    case opts[:wait_for_old_code] do
+      nil ->
+        nil
+
+      text ->
+        case parse_duration(text, 1_000) do
+          {:ok, ms} when ms <= 600_000 -> ms
+          {:ok, _} -> fail(:usage, "--wait-for-old-code: at most 10m")
+          {:error, msg} -> fail(:usage, "--wait-for-old-code: " <> msg)
+        end
+    end
+  end
+
+  @doc "A duration flag (`90s`, `2m`) as milliseconds, at least `floor_ms`; `nil` when absent."
+  def duration_opt(opts, key, floor_ms) do
+    case opts[key] do
+      nil ->
+        nil
+
+      text ->
+        case parse_duration(text, floor_ms) do
+          {:ok, ms} -> ms
+          {:error, msg} -> fail(:usage, "--#{String.replace(to_string(key), "_", "-")}: " <> msg)
+        end
     end
   end
 

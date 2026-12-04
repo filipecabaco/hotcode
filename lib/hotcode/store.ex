@@ -29,6 +29,32 @@ defmodule Hotcode.Store do
 
   Writing here can still *delete* patches (a downgrade to the release's code) or
   fill the disk. Protect the directory with file permissions.
+
+  ## Nodes without a durable disk: `store_fetch`
+
+  A container on an ephemeral disk (ECS/Fargate, a Kubernetes pod without a volume, a Fly
+  machine without one) loses `store_dir` when it is replaced, and boots the image's code. With
+
+      config :hotcode, store_fetch: {MyApp.Patches, :fetch, []}
+
+  the node asks that function at boot, before your application starts, for the signed envelopes
+  it should be running, and re-applies them like stored ones. The function returns
+  `{:ok, [envelope_binary]}` (or a plain list); `{:error, _}` or a crash is logged and nothing is
+  fetched. `fetch_dir/1` is a ready-made one for a directory (a mounted volume, an image layer):
+  `store_fetch: {Hotcode.Store, :fetch_dir, ["/mnt/patches"]}`.
+
+  A fetched envelope gets exactly the checks of a stored one: full verification against the
+  trusted keys and policy (signatures, audience, patch hash, module policy; expiry skipped),
+  strictly increasing `seq` (they are replayed in `seq` order, merged with whatever `store_dir`
+  holds; a `seq` already in `store_dir` is taken from there), and the `base` fit. Whoever
+  controls the fetched list can therefore withhold or reorder patches, never run code the
+  signers did not sign. The list must name what should be live: an envelope that was rolled back
+  must be removed from it (a node with a durable `store_dir` remembers its own rollbacks; a fresh
+  container does not). With `store_dir` set as well, fetched envelopes that apply are written
+  there, so a peer can pull them (`convergence`).
+
+  The function runs before your application (and maybe before `:inets`/`:ssl`) has started:
+  start what it needs itself (`Application.ensure_all_started(:inets)`).
   """
 
   require Logger
@@ -227,17 +253,20 @@ defmodule Hotcode.Store do
     :ok
   end
 
-  @doc "Re-applies stored patches. Called by the application at boot; never raises."
+  @doc """
+  Re-applies stored patches, and the envelopes `store_fetch` returns. Called by the application
+  at boot; never raises.
+  """
   def reapply do
     cond do
-      not enabled?() ->
+      not enabled?() and fetch_hook() == nil ->
         :ok
 
       Hotcode.Guard.check() == {:error, :locked} ->
         Logger.warning("hotcode: node is locked; not replaying stored patches")
 
       true ->
-        do_reapply(files(), 0, revoked())
+        do_reapply(sources(), 0, revoked())
     end
 
     :ok
@@ -247,10 +276,104 @@ defmodule Hotcode.Store do
       :ok
   end
 
+  @doc """
+  A `store_fetch` function for a directory: the `*.hcp` files in `dir`, in file-name order (the
+  replay order is the statements' `seq` anyway). `{:ok, []}` when the directory does not exist.
+  """
+  @spec fetch_dir(Path.t()) :: {:ok, [binary()]}
+  def fetch_dir(dir) do
+    case File.ls(dir) do
+      {:ok, names} ->
+        {:ok,
+         for(
+           name <- Enum.sort(names),
+           Path.extname(name) == ".hcp",
+           {:ok, bin} <- [File.read(Path.join(dir, name))],
+           do: bin
+         )}
+
+      {:error, _} ->
+        {:ok, []}
+    end
+  end
+
+  defp fetch_hook do
+    case Application.get_env(:hotcode, :store_fetch) do
+      {m, f, a} when is_atom(m) and is_atom(f) and is_list(a) -> {m, f, a}
+      _ -> nil
+    end
+  end
+
+  # What to replay: the files of store_dir, as before, plus what `store_fetch` returns. Without a
+  # fetch the order is the files' (unchanged); with one, everything is ordered by the statements'
+  # seq (an unreadable one last, where its verification fails), and a seq that store_dir already
+  # holds is taken from store_dir.
+  defp sources do
+    local = if enabled?(), do: Enum.map(files(), &{:file, &1}), else: []
+
+    case fetch_hook() && fetched() do
+      nil ->
+        local
+
+      [] ->
+        local
+
+      fetched ->
+        have = local |> Enum.map(&seq_of/1) |> MapSet.new()
+        new = Enum.reject(fetched, &MapSet.member?(have, seq_of(&1)))
+        Enum.sort_by(local ++ new, &(seq_of(&1) || :infinity))
+    end
+  end
+
+  defp fetched do
+    {m, f, a} = fetch_hook()
+
+    case apply(m, f, a) do
+      {:ok, list} when is_list(list) -> to_sources(list)
+      list when is_list(list) -> to_sources(list)
+      other -> fetch_failed(other)
+    end
+  rescue
+    e -> fetch_failed(Exception.message(e))
+  catch
+    kind, reason -> fetch_failed({kind, reason})
+  end
+
+  defp to_sources(list) do
+    for {bin, i} <- Enum.with_index(list, 1), is_binary(bin), do: {:fetched, i, bin}
+  end
+
+  defp fetch_failed(why) do
+    Logger.error("hotcode: store_fetch failed (#{inspect(why, limit: 6)}); nothing fetched")
+    Hotcode.Audit.record(:rejected, %{store_fetch: inspect(why, limit: 6)})
+    []
+  end
+
+  defp seq_of({:file, path}) do
+    case label(path) do
+      {:ok, %{seq: seq}} -> seq
+      _ -> nil
+    end
+  end
+
+  defp seq_of({:fetched, _, bin}) do
+    with {:ok, %{statement: statement}} <- Hotcode.Envelope.unpack(bin),
+         {:ok, %{"seq" => seq}} when is_integer(seq) <- Hotcode.JSON.decode(statement) do
+      seq
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp name({:file, path}), do: Path.basename(path)
+  defp name({:fetched, i, _}), do: "fetched ##{i}"
+
   defp do_reapply([], _prev_seq, _revoked), do: :ok
 
-  defp do_reapply([file | rest] = all, prev_seq, revoked) do
-    with {:ok, bundle, force, seq, base, restart_apps, accept_major, signed} <- load(file),
+  defp do_reapply([source | rest] = all, prev_seq, revoked) do
+    with {:ok, bundle, force, seq, base, restart_apps, accept_major, signed} <- load(source),
          # rolled back since: forget it, but keep replaying anything that is still valid
          {:revoked, false} <- {:revoked, MapSet.member?(revoked, seq)},
          true <- seq > prev_seq or {:error, {:out_of_order, seq, prev_seq}},
@@ -269,31 +392,48 @@ defmodule Hotcode.Store do
              auto_rollback: signed[:auto_rollback],
              rollout: signed[:rollout]
            ) do
-      Logger.info("hotcode: re-applied stored patch #{bundle.version}")
+      Logger.info("hotcode: re-applied #{label_of(source)} patch #{bundle.version}")
+      keep(source)
       do_reapply(rest, seq, revoked)
     else
       {:revoked, true} ->
-        Logger.info("hotcode: stored patch #{Path.basename(file)} was rolled back; dropping it")
-        File.rm(file)
+        Logger.info(
+          "hotcode: #{label_of(source)} patch #{name(source)} was rolled back; dropping it"
+        )
+
+        with {:file, file} <- source, do: File.rm(file)
         do_reapply(rest, prev_seq, revoked)
 
       true ->
-        discard(all, file, :no_longer_fits_this_release)
+        discard(all, source, :no_longer_fits_this_release)
 
       {:error, reason} ->
-        discard(all, file, reason)
+        discard(all, source, reason)
     end
   end
 
+  defp label_of({:file, _}), do: "stored"
+  defp label_of({:fetched, _, _}), do: "fetched"
+
+  # a fetched envelope that applied is kept in store_dir too (when there is one), where peers
+  # converging forward can pull it and where its rollback can be remembered
+  defp keep({:fetched, _, bin}), do: if(enabled?(), do: write("hcp", bin), else: :ok)
+  defp keep(_), do: :ok
+
   # -> {:ok, bundle, force, seq, base}  where base: %{module_name => md5 | nil}
-  defp load(file) do
+  defp load({:fetched, _, envelope}) do
+    case Hotcode.Trust.verify(envelope, mode: :stored) do
+      {:ok, bundle, ctx} -> loaded(bundle, ctx)
+      {:error, reason} -> {:error, {:verification_failed, reason}}
+    end
+  end
+
+  defp load({:file, file}) do
     case Path.extname(file) do
       ".hcp" ->
         with {:ok, envelope} <- File.read(file),
              {:ok, bundle, ctx} <- Hotcode.Trust.verify(envelope, mode: :stored) do
-          {:ok, bundle, ctx.force, ctx.seq, ctx.statement["base"] || %{},
-           existing_atoms(ctx.restart_apps), ctx.accept_major,
-           %{requires: ctx.requires, auto_rollback: ctx.auto_rollback, rollout: ctx.rollout}}
+          loaded(bundle, ctx)
         else
           {:error, reason} -> {:error, {:verification_failed, reason}}
         end
@@ -301,6 +441,12 @@ defmodule Hotcode.Store do
       ".patch" ->
         load_legacy(file)
     end
+  end
+
+  defp loaded(bundle, ctx) do
+    {:ok, bundle, ctx.force, ctx.seq, ctx.statement["base"] || %{},
+     existing_atoms(ctx.restart_apps), ctx.accept_major,
+     %{requires: ctx.requires, auto_rollback: ctx.auto_rollback, rollout: ctx.rollout}}
   end
 
   defp load_legacy(file) do
@@ -330,20 +476,22 @@ defmodule Hotcode.Store do
   # verified statement, so creating an atom for an application name is safe here
   defp existing_atoms(names), do: Enum.map(names, &String.to_atom/1)
 
-  defp discard(all, file, reason) do
+  defp discard(all, source, reason) do
     Logger.error(
-      "hotcode: stored patch #{Path.basename(file)} rejected (#{inspect(reason, limit: 6)}); discarding it and later patches"
+      "hotcode: #{label_of(source)} patch #{name(source)} rejected (#{inspect(reason, limit: 6)}); discarding it and later patches"
     )
 
     Hotcode.Audit.record(:rejected, %{
-      stored_patch: Path.basename(file),
+      stored_patch: name(source),
       reason: inspect(reason, limit: 6)
     })
 
     # kept, renamed, as evidence (and so one failure at boot does not destroy every patch for
-    # good): they no longer match the *.hcp pattern, so nothing replays them
+    # good): they no longer match the *.hcp pattern, so nothing replays them. A fetched one is
+    # not ours to rename: it is skipped, with every later one.
     stamp = System.os_time(:second)
-    Enum.each(all, &File.rename(&1, "#{&1}.rejected-#{stamp}"))
+    for {:file, file} <- all, do: File.rename(file, "#{file}.rejected-#{stamp}")
+    :ok
   end
 
   # A patch fits while every module it touches is still at the statement's `base`,

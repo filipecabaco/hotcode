@@ -64,7 +64,10 @@ if Code.ensure_loaded?(Credo.Check) do
     defp local_fun?({:&, _, [expr]}) when not is_integer(expr), do: not external?(expr)
     defp local_fun?(_), do: false
 
-    defp external?({{:., _, [_mod, _fun]}, _, args}) when is_list(args),
+    # `&(&1.field)` is an anonymous function, not an external capture
+    defp external?({{:., _, [{:&, _, _}, _fun]}, _, _}), do: false
+
+    defp external?({{:., _, [_mod, _fun]}, _, args}) when is_list(args) and args != [],
       do: args |> Enum.with_index(1) |> Enum.all?(fn {a, i} -> match?({:&, _, [^i]}, a) end)
 
     defp external?(_), do: false

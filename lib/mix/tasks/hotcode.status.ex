@@ -2,11 +2,16 @@ defmodule Mix.Tasks.Hotcode.Status do
   @shortdoc "Shows the hot-deploy history of each node"
   @moduledoc """
       mix hotcode.status TARGET --key FILE [--cookie C] [--spread] [--json]
+      mix hotcode.status --targets FILE|- | --target URL ... | --targets-cmd CMD --key FILE [--json]
 
   `--spread` shows, instead of every node's history, the spread of a release as that one node
   sees the cluster (`Hotcode.Spread.status/0`, one call however large the cluster): its phase,
   the count of nodes per role and per region, the canaries' health, failures, whether it halted,
   and a rough time left.
+
+  With a target list (as for `mix hotcode.push --targets`, see `Hotcode.Fleet`), each node of a
+  fleet that is not an Erlang cluster is asked on its own: one line per node with its version
+  and history (`targets` in the JSON). Exit 3 when any of them could not be reached.
 
   Exit codes: 0 ok, 2 usage, 3 node unreachable, 4 refused. See the CI guide.
   """
@@ -14,14 +19,65 @@ defmodule Mix.Tasks.Hotcode.Status do
 
   @impl true
   def run(argv) do
-    {opts, [target]} =
+    {opts, args} =
       Hotcode.CLI.parse(
         argv,
-        [key: [:string, :keep], cookie: :string, cacert: :string, spread: :boolean],
-        1
+        [
+          key: [:string, :keep],
+          cookie: :string,
+          cacert: :string,
+          spread: :boolean,
+          targets: :string,
+          target: [:string, :keep],
+          targets_cmd: :string
+        ],
+        [0, 1]
       )
 
-    if opts[:spread], do: spread(target, opts), else: history(target, opts)
+    fleet? = Enum.any?([:targets, :target, :targets_cmd], &Keyword.has_key?(opts, &1))
+
+    case {args, fleet?} do
+      {[], true} -> fleet(opts)
+      {[target], false} -> if opts[:spread], do: spread(target, opts), else: history(target, opts)
+      _ -> Hotcode.CLI.fail(:usage, "give either TARGET or --targets/--target/--targets-cmd")
+    end
+  end
+
+  defp fleet(opts) do
+    targets = Mix.Tasks.Hotcode.Push.targets!(opts)
+
+    key =
+      case Hotcode.CLI.keys(opts) do
+        [key | _] -> key
+        [] -> Hotcode.CLI.fail(:usage, "--key is required: it signs every request")
+      end
+
+    ctx = [key: key, cacertfile: opts[:cacert] || System.get_env("HOTCODE_CACERT")]
+    results = Hotcode.Fleet.status(targets, ctx: ctx)
+    s = &Hotcode.CLI.safe/1
+
+    for r <- results do
+      line =
+        case r do
+          %{error: e} ->
+            "UNREACHABLE or refused: " <> Hotcode.CLI.show_failure(e)
+
+          %{version: v, history: h} ->
+            "#{s.(v || "(release)")}  history: #{Enum.map_join(h, " ", s)}"
+        end
+
+      Hotcode.CLI.say("#{r.target}#{if r.region, do: " [#{s.(r.region)}]", else: ""}  #{line}")
+    end
+
+    case for(%{error: _} = r <- results, do: r.target) do
+      [] ->
+        Hotcode.CLI.ok(%{targets: results})
+
+      bad ->
+        Hotcode.CLI.fail(:unreachable, "no status from: #{Enum.join(bad, ", ")}", %{
+          targets: results
+        })
+    end
   end
 
   defp history(target, opts) do

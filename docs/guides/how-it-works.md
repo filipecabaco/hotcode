@@ -90,7 +90,10 @@ supervisor initial calls) are suspended with `:sys.suspend/2`, and so are the pr
 initial call is in a changed module under `allowed_prefixes` (a Phoenix channel reports
 `{MyChannel, :join, 3}` while it runs inside `Phoenix.Channel.Server`): a request one of them is
 handling at the switch would otherwise run half on the old code and half on the new. Messages
-queue in their mailboxes; sockets they own stay open. Nothing is lost.
+queue in their mailboxes; sockets they own stay open. Nothing is lost. A channel or LiveView
+process of a changed module (its module declares `@behaviour Phoenix.Channel` or
+`Phoenix.LiveView`) is handled like a hosted behaviour: its `code_change/3` runs in step 8,
+through Phoenix's, with the socket as the state.
 
 ### 6. Check on copies, before loading
 
@@ -166,8 +169,9 @@ Refused before any module of the release is loaded, so no process ever runs it:
 * a table chain: a missing `upgrade/2` or `downgrade/2` clause, a step that raises, a `vsn`
   lower than the rows' (step 6, `loaded: false`);
 * a `Hotcode.Versioned` chain on a live state: a missing `upgrade/2` clause, a step that
-  raises, a missing or raising `downgrade/2` clause, a transition from a release that was not
-  `Hotcode.Versioned` (step 6, `loaded: false`).
+  raises, a missing or raising `downgrade/2` clause, a jump from a release that was not
+  `Hotcode.Versioned` straight to `vsn: 2` or higher (step 6, `loaded: false`). Adopting it at
+  `vsn: 1` keeps the live state and is not refused.
 
 Found only once the release is loaded, then undone as described above (`loaded: true`):
 

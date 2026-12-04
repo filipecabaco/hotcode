@@ -16,6 +16,51 @@ around, with code, are in [How it works](how-it-works.md#pitfalls-it-does-not-so
 * A dependency bump cannot change an application's `.app` file or `priv/`. The node keeps
   reporting the version it booted with (Hotcode tracks the deployed one), and a rolling restart
   brings it onto the new `mix.lock`. See [Dependency bumps](operations.md#dependency-bumps).
+* Your own application's `priv/` is never shipped either: a patch carries `.beam` files only.
+  Static assets (`priv/static`, digested bundles and `cache_manifest.json`), templates or data
+  files read at runtime (`:code.priv_dir/1`, `Application.app_dir/2`), gettext `.po` files and
+  `priv/repo/migrations` change on a node only with a release. Route a change that touches
+  `priv/` or `assets/` to the normal release pipeline. Templates compiled into a module (HEEx,
+  `EEx.function_from_file/3`) are code and are shipped. For assets that change more often than
+  the code, serve them from outside the release, from a CDN or object storage, or from a
+  directory set at runtime (`Plug.Static, from: "/srv/my_app/static"`) that your own deploy step
+  writes, and keep in mind that a hot patch referencing a new asset must not land before the
+  asset does.
+
+## Database migrations
+
+A hot deploy runs no Ecto migration: `release_command`, `bin/my_app eval "MyApp.Release.migrate()"`
+and Kubernetes or Fly release jobs run when an image is deployed, not when a patch is. And since a
+patch does not carry `priv/repo/migrations`, a node running the old release does not even have a
+new migration file.
+
+Use expand and contract, so that the code running at every moment works with the schema:
+
+1. **Expand, before the patch.** Add what the new code needs (a nullable column or one with a
+   default, a new table, a new index) and run it while the old code still serves. Either ship the
+   migration in a normal release, or run `mix ecto.migrate` from the same checkout the patch is
+   built from (CI with database credentials), before the push.
+2. **Deploy the code hot.** The patch reads and writes the new column. A rollback puts back code
+   that ignores it, so the expanded schema must stay valid for the old code too: no renames, no
+   `NOT NULL` without a default.
+3. **Contract, later.** Drop the old column in a release once no running code, and no version a
+   rollback could return to, reads it.
+
+A `before_deploy/1` hook is the wrong place to migrate: it runs the hook module the node already
+has (the patch is not loaded yet), on every node of a roll, and it cannot see migration files the
+release does not contain. Use it to veto, for example while a long backfill is still running.
+
+## Where it does not fit
+
+* Nothing to keep across a restart: a stateless node with no long-lived connections and no
+  costly state restarts faster than a patch is built and signed.
+* Machines that stop and start on the image (scale to zero, serverless, an ephemeral disk
+  without `store_dir`): a restarted machine runs the image, not the patch.
+* Desktop apps and packed runtimes (Burrito, Tauri sidecars), CLIs, escripts and libraries.
+  Hotcode pushes a patch built against the code a node runs; there is no documented flow for
+  a client that pulls patches, nor for patches that apply to several base builds
+  (`Hotcode.Loader.deploy_binary/2` loads a signed envelope, but fetching, choosing and
+  verifying the base is left to you).
 
 ## Not detected
 
@@ -25,6 +70,9 @@ around, with code, are in [How it works](how-it-works.md#pitfalls-it-does-not-so
 * Plain ETS tables are not migrated. A `Hotcode.Table` is (see
   [state migration](state-migration.md#ets-tables)).
 * A plain `spawn` loop never leaves the code it started on.
+* The assigns of a Phoenix channel or LiveView beyond its structs, unless its module has a
+  `code_change/3` (see [state migration](state-migration.md#phoenix-channels-and-liveviews)), and
+  the assigns of a LiveComponent.
 * Messages between nodes must be compatible across two versions during a roll. A message format
   change takes three releases (see [Clusters](clusters.md)).
 
