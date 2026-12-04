@@ -449,6 +449,9 @@ defmodule Hotcode.Store do
      %{requires: ctx.requires, auto_rollback: ctx.auto_rollback, rollout: ctx.rollout}}
   end
 
+  # Unsigned patches written by `Hotcode.Loader.deploy/2` itself, read back only when the node
+  # runs with `unsafe_allow_unsigned` (tests and development).
+  # sobelow_skip ["Misc.BinToTerm"]
   defp load_legacy(file) do
     if Application.get_env(:hotcode, :unsafe_allow_unsigned, false) do
       patch = file |> File.read!() |> :erlang.binary_to_term()

@@ -55,7 +55,11 @@ defmodule Hotcode.Hash do
   end
 
   # `@external_resource` holds absolute paths, so the same dependency built in two
-  # directories would otherwise differ.
+  # directories would otherwise differ. `:safe` is not usable here: an attribute can name an atom
+  # this VM has not seen yet, and the digest must not depend on which atoms exist. The beams
+  # reach this only after the envelope's signatures were checked (`Trust.verify` unpacks the
+  # bundle after `check_signatures`), or come from this node's own build and loaded code.
+  # sobelow_skip ["Misc.BinToTerm"]
   defp normalize_attrs(data) do
     data
     |> :erlang.binary_to_term()

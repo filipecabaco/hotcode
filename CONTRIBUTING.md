@@ -26,9 +26,13 @@ Install the hooks once per clone:
 elixir scripts/install_hooks.exs
 ```
 
-`pre-commit` checks that the staged Elixir files are formatted, that the project compiles
-without warnings and passes `mix hotcode.check --strict` when `lib/` or `test/support/` changed,
-and that no private key, `.env` file or crash dump is staged. `pre-push` runs
+`pre-commit` runs formatting, correctness, lint and security checks, and no tests (the tests run in
+CI): the staged Elixir files must be formatted; when `lib/`, `test/support/` or `mix.exs` changed,
+the project must compile without warnings, `mix credo --strict` (Credo plus the Hotcode rules, see
+`.credo.exs`) must pass on the staged `lib/` files, `mix hotcode.check --strict` on the tree, and
+`mix sobelow` must report no high-confidence finding (a reviewed one is marked with
+`# sobelow_skip ["Type"]` above its function and a comment saying why). It also refuses a staged
+private key, `.env` file or crash dump. `pre-push` runs
 `mix format --check-formatted` on the committed tree with Elixir 1.17 in docker, because the
 formatter's output differs between Elixir versions and CI runs 1.17 (it is skipped with a
 warning when docker is not running). Skip either once with `--no-verify` or

@@ -47,6 +47,8 @@ defmodule Hotcode.MixProject do
       {:syn, "~> 3.3", optional: true},
       # The `Hotcode.Credo.Check.*` rules exist only where Credo does: list it in your own dev deps
       {:credo, "~> 1.7", optional: true, runtime: false},
+      # Security scan of this repository's own code, run by the pre-commit hook (`mix sobelow`)
+      {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false},
       # `mix igniter.install hotcode` (the installer task exists only where Igniter does)
       {:igniter, "~> 0.6", optional: true},
       # Only needed for the HTTP upload endpoint. Node-to-node (distribution) deploys

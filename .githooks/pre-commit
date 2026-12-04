@@ -1,9 +1,13 @@
 #!/usr/bin/env elixir
-# Pre-commit hook: the quick checks CI would otherwise fail on.
+# Pre-commit hook: formatting, security scan, lint and correctness. Tests run only in CI.
 #
-#   - staged Elixir files are formatted (`mix format --check-formatted <files>`)
-#   - when lib/ or test/ changed: the project compiles without warnings and the Hotcode Credo
-#     rules pass (`mix hotcode.check --strict`)
+#   - formatting: staged Elixir files pass `mix format --check-formatted`
+#   - correctness: when lib/, test/support/ or mix.exs changed, `mix compile
+#     --warnings-as-errors` passes
+#   - lint: `mix credo --strict` on the staged lib/ files (Credo's checks plus the Hotcode rules,
+#     see .credo.exs) and `mix hotcode.check --strict`
+#   - security: `mix sobelow` (high-confidence findings fail; a reviewed finding is marked with
+#     `# sobelow_skip ["Type"]` above its function, with the reason in a comment)
 #   - no private key, `.env` file or crash dump is staged
 #
 # Install once per clone:  elixir scripts/install_hooks.exs
@@ -70,23 +74,55 @@ defmodule PreCommit do
   end
 
   defp build_failures(staged) do
+    lib_files =
+      Enum.filter(staged, &(String.starts_with?(&1, "lib/") and Path.extname(&1) == ".ex"))
+
     if Enum.any?(staged, &(String.starts_with?(&1, ["lib/", "test/support/"]) or &1 == "mix.exs")) do
       IO.puts("pre-commit: compiling (warnings are errors)")
 
       case mix(["compile", "--warnings-as-errors"]) do
-        0 ->
-          IO.puts("pre-commit: Hotcode Credo rules")
-
-          case mix(["hotcode.check", "--strict"]) do
-            0 -> []
-            _ -> ["mix hotcode.check --strict reported findings"]
-          end
-
-        _ ->
-          ["mix compile --warnings-as-errors failed"]
+        0 -> lint_failures(lib_files) ++ security_failures(lib_files)
+        _ -> ["mix compile --warnings-as-errors failed"]
       end
     else
       []
+    end
+  end
+
+  # Credo's own checks plus the Hotcode rules on the staged files; the Hotcode rules also run
+  # over the whole tree (they are fast)
+  defp lint_failures(lib_files) do
+    credo =
+      if lib_files == [] do
+        []
+      else
+        IO.puts("pre-commit: credo --strict on #{length(lib_files)} file(s)")
+
+        case mix(["credo", "--strict" | lib_files]) do
+          0 -> []
+          _ -> ["mix credo --strict reported findings in the staged files"]
+        end
+      end
+
+    IO.puts("pre-commit: Hotcode Credo rules")
+
+    hotcode =
+      case mix(["hotcode.check", "--strict"]) do
+        0 -> []
+        _ -> ["mix hotcode.check --strict reported findings"]
+      end
+
+    credo ++ hotcode
+  end
+
+  defp security_failures([]), do: []
+
+  defp security_failures(_lib_files) do
+    IO.puts("pre-commit: sobelow")
+
+    case mix(["sobelow", "--skip", "--no-router", "--private", "--threshold", "High", "--exit", "High"]) do
+      0 -> []
+      _ -> ["mix sobelow found a high-confidence issue (mark a reviewed one with sobelow_skip)"]
     end
   end
 

@@ -203,6 +203,9 @@ defmodule Hotcode.Shadow do
     <<byte_size(table)::32, :zlib.compress(table)::binary>>
   end
 
+  # The literals of a beam from a bundle whose signatures were already checked; `:safe` cannot be
+  # used because a literal may hold atoms that do not exist yet.
+  # sobelow_skip ["Misc.BinToTerm"]
   defp rename_literal_table(<<count::32, rest::binary>>, real, shadow) do
     {terms, <<>>} =
       Enum.map_reduce(1..count//1, rest, fn _,

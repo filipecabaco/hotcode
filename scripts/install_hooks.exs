@@ -14,7 +14,7 @@ end
 
 IO.puts("""
 Hooks installed (core.hooksPath = .githooks):
-  pre-commit  format of staged files, warning-free compile, Hotcode Credo rules, no keys staged
+  pre-commit  format, warning-free compile, Credo (with the Hotcode rules), Sobelow, no keys staged; no tests
   pre-push    format check on Elixir 1.17 in docker (skipped when docker is not running)
 Skip once with --no-verify, or HOTCODE_SKIP_HOOKS=1.
 """)
