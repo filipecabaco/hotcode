@@ -36,9 +36,9 @@ Date of research: 2026-12-02. Tags: **[V]** verified against a fetched source (U
 | Con | pause scales with the slowest migration; state size matters | the handler must accept old shapes until every process has migrated; downgrade is harder; migrations never finish for idle processes |
 | Use for | GenServers you own | processes you do not own, or very large state |
 
-Hybrid that works well: eager `code_change` that only stamps and normalizes the cheap fields, plus a `migrate/2` function reused lazily on the paths that read old data.
+Hybrid that works well: eager `code_change` that only stamps and normalizes the cheap fields, plus an `upgrade/2` function reused lazily on the paths that read old data.
 
-### A.3 Elegant pattern: versioned state struct + `migrate/2` clauses [I, sketch]
+### A.3 Elegant pattern: versioned state struct + `upgrade/2` clauses [I, sketch]
 
 ```elixir
 defmodule Hot.Versioned do
@@ -68,9 +68,9 @@ defmodule Hot.Versioned do
 
   def chain(_mod, state, v, v, _dir, _extra), do: state
   def chain(mod, state, from, to, :up, extra) when from < to,
-    do: chain(mod, mod.migrate(from, state, extra), from + 1, to, :up, extra)
+    do: chain(mod, mod.upgrade(from, state, extra), from + 1, to, :up, extra)
   def chain(mod, state, from, to, :down, extra) when from > to,
-    do: chain(mod, mod.migrate({:down, from}, state, extra), from - 1, to, :down, extra)
+    do: chain(mod, mod.upgrade({:down, from}, state, extra), from - 1, to, :down, extra)
 end
 
 defmodule Counter do
@@ -78,10 +78,10 @@ defmodule Counter do
   defstruct [:count, :label, :meta, __vsn__: 3]
 
   # one clause per edge; each returns state at version N+1 (or N-1)
-  def migrate(0, n, _) when is_integer(n),    do: %{count: n, __vsn__: 1}
-  def migrate(1, %{} = s, _),                  do: Map.merge(s, %{label: "", __vsn__: 2})
-  def migrate(2, %{} = s, _),                  do: struct(__MODULE__, Map.merge(s, %{meta: %{}, __vsn__: 3}))
-  def migrate({:down, 3}, %__MODULE__{} = s, _), do: s |> Map.from_struct() |> Map.drop([:meta]) |> Map.put(:__vsn__, 2)
+  def upgrade(0, n, _) when is_integer(n),    do: %{count: n, __vsn__: 1}
+  def upgrade(1, %{} = s, _),                  do: Map.merge(s, %{label: "", __vsn__: 2})
+  def upgrade(2, %{} = s, _),                  do: struct(__MODULE__, Map.merge(s, %{meta: %{}, __vsn__: 3}))
+  def upgrade({:down, 3}, %__MODULE__{} = s, _), do: s |> Map.from_struct() |> Map.drop([:meta]) |> Map.put(:__vsn__, 2)
   # ... GenServer callbacks ...
 end
 ```

@@ -126,10 +126,10 @@ defmodule TcpCounter.Session do
   @impl true
   def init(socket), do: {:ok, %TcpCounter.Session.State{socket: socket}}
 
-  # new: upgrade, one clause per version step. Deploying from 1 runs migrate(1), then migrate(2)
+  # new: upgrade, one clause per version step. Deploying from 1 runs upgrade(1), then upgrade(2)
   @impl true
-  def migrate(1, state), do: state                      # v1 -> v2 only added a field: automatic
-  def migrate(2, state), do: %{state | count: state.count * 100}     # v2 -> v3: units -> cents
+  def upgrade(1, state), do: state                      # v1 -> v2 only added a field: automatic
+  def upgrade(2, state), do: %{state | count: state.count * 100}     # v2 -> v3: units -> cents
 
   # new: and back, for rollback. It runs in THIS module, before the old code returns
   @impl true

@@ -17,7 +17,7 @@ defmodule Demo.Linger do
   def init(_), do: {:ok, %{n: 1, extra: :x}}
 
   @impl true
-  def migrate(1, s), do: Map.put(s, :extra, :x)
+  def upgrade(1, s), do: Map.put(s, :extra, :x)
 
   @impl true
   def downgrade(2, s), do: Map.delete(s, :extra)

@@ -16,7 +16,7 @@ defmodule Pulse.Ticker do
 
   # v7: the uptime of v4/v5, done right: both directions
   @impl true
-  def migrate(1, s),
+  def upgrade(1, s),
     do:
       s
       |> Map.delete(:started)

@@ -5,7 +5,7 @@ defmodule Pulse.Feed.Lines do
 
   A `Hotcode.Table`, so that:
 
-    * a deploy can change what a row holds: versions/v11 adds a byte count (`migrate/2`), and
+    * a deploy can change what a row holds: versions/v11 adds a byte count (`upgrade/2`), and
       its rollback takes it out again (`downgrade/2`); versions/v12 has no way back and is
       refused, with the rows untouched;
     * the table outlives its owner: when `Pulse.Feed` is replaced (versions/v9 and its

@@ -18,7 +18,7 @@ defmodule Pulse.Ticker do
   # THE BUG: from_unix!/1 takes SECONDS, so on the live ticker this raises "invalid Unix
   # time". The node must refuse the release and put everything back.
   @impl true
-  def migrate(1, s),
+  def upgrade(1, s),
     do: s |> Map.delete(:started) |> Map.put(:since, DateTime.from_unix!(s.started))
 
   @impl true

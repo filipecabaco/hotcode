@@ -8,7 +8,7 @@ defmodule Demo.Session do
   def init(socket), do: {:ok, %{socket: socket, count: 0, history: []}}
 
   @impl true
-  def migrate(1, state), do: Map.put(state, :history, [])
+  def upgrade(1, state), do: Map.put(state, :history, [])
 
   @impl true
   def handle_info(:socket_ready, %{socket: s} = st) do

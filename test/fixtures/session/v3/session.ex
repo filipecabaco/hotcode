@@ -1,7 +1,7 @@
 defmodule Demo.Session do
   @moduledoc """
   v3: adds a :trail recording which migration steps ran. Deploying v1 -> v3
-  directly proves the chain runs migrate(1) then migrate(2).
+  directly proves the chain runs upgrade(1) then upgrade(2).
   """
   use Hotcode.Versioned, vsn: 3
 
@@ -11,11 +11,11 @@ defmodule Demo.Session do
   def init(socket), do: {:ok, %{socket: socket, count: 0, history: [], trail: []}}
 
   @impl true
-  def migrate(1, state) do
+  def upgrade(1, state) do
     state |> Map.put(:history, []) |> Map.update(:trail, [1], &(&1 ++ [1]))
   end
 
-  def migrate(2, state), do: Map.update(state, :trail, [2], &(&1 ++ [2]))
+  def upgrade(2, state), do: Map.update(state, :trail, [2], &(&1 ++ [2]))
 
   @impl true
   def downgrade(3, state), do: Map.delete(state, :trail)

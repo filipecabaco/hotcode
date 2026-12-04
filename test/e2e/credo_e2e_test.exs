@@ -59,7 +59,7 @@ defmodule Hotcode.E2E.CredoTest do
     defmodule CredoApp.Ticker do
       use Hotcode.Versioned, vsn: 2
       def init(_), do: {:ok, %{done: &Notifier.done/1}}
-      def migrate(1, s), do: s
+      def upgrade(1, s), do: s
       def downgrade(2, s), do: s
     end
     """)

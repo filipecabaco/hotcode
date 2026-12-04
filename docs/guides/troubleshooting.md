@@ -69,7 +69,7 @@ node's operator lists `APP` in `allow_app_restart`. See
 | reason | meaning | what to do |
 |---|---|---|
 | `{:lingering_old_code, %{module => pids}}` | processes still run a displaced version of a module, so the old slot cannot be purged. A hard purge would kill them | stop those processes. Typical cause: a plain `spawn` loop that never makes a remote call. (A fun stored in state or ETS does not keep old code alive: it breaks with `:badfun` once the old code is purged, at the next deploy) |
-| `{:migration_failed, %{...}}` | a process could not migrate. `reverted`, `killed` and `code_restored` say what was undone | fix `migrate/2` or `code_change/3`; reproduce with the state of the `failed` process |
+| `{:migration_failed, %{...}}` | a process could not migrate. `reverted`, `killed` and `code_restored` say what was undone | fix `upgrade/2` or `code_change/3`; reproduce with the state of the `failed` process |
 | `{:load_failed, reasons}` | the VM refused to load the new beams | usually an OTP mismatch or a corrupt beam |
 | `{:vetoed_by_hook, hook, reason}` | your `before_deploy/1` said no | resolve what the hook checks, retry |
 | `{:suspend_failed, pid, reason}` | a process did not respond to `:sys.suspend` in time. Nothing was changed | the process is blocked inside a call; find out why, or deploy at a quieter moment. If a `carriers` entry matches processes that wait on the deploy itself, the deploy can never finish: Hotcode excludes its own endpoint's processes, but your own request-handling processes must not be carriers |

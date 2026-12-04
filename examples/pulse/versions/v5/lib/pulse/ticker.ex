@@ -16,7 +16,7 @@ defmodule Pulse.Ticker do
 
   # v5: the migration is fixed (the unit is milliseconds) ...
   @impl true
-  def migrate(1, s),
+  def upgrade(1, s),
     do:
       s
       |> Map.delete(:started)

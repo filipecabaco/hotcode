@@ -420,7 +420,7 @@ defmodule Demo do
          sa["stats"]["after"] - sa["stats"]["before"] == sa["replies"] + sa["fresh"] and
          not Enum.any?(fa, &(&1["kind"] == "stats_went_back"))},
       # ETS tables
-      {"TABLE: v11 rewrote each node's feed table rows v1 -> v2 through migrate/2 and its rollback took " <>
+      {"TABLE: v11 rewrote each node's feed table rows v1 -> v2 through upgrade/2 and its rollback took " <>
          "them back through downgrade/2, #{per_node} rows each time, while their connections kept counting",
        count.(m.v11.out, "table :pulse_feed rows v1 -> v2 (#{per_node} rows)") == 3 and
          count.(m.down11.out, "table :pulse_feed rows v2 -> v1 (#{per_node} rows)") == 3},

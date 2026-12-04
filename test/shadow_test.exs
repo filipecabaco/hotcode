@@ -21,8 +21,8 @@ defmodule Hotcode.ShadowTest do
       compile("""
       defmodule Hotcode.ShadowTest.Counter do
         defstruct n: 0, seen: []
-        def migrate(1, %__MODULE__{n: n} = s), do: %{s | seen: [n]}
-        def migrate(2, %__MODULE__{}), do: raise("no " <> inspect(__MODULE__))
+        def upgrade(1, %__MODULE__{n: n} = s), do: %{s | seen: [n]}
+        def upgrade(2, %__MODULE__{}), do: raise("no " <> inspect(__MODULE__))
         def tag, do: {__MODULE__, %{literal: __MODULE__}}
       end
       """)
@@ -33,7 +33,7 @@ defmodule Hotcode.ShadowTest do
       assert shadow.raises_trusted
       refute :code.is_loaded(mod)
 
-      out = shadow.mod.migrate(1, Shadow.to_shadow(real, shadow))
+      out = shadow.mod.upgrade(1, Shadow.to_shadow(real, shadow))
       assert Shadow.from_shadow(out, shadow) == %{real | seen: [3]}
 
       # literal and immediate uses of __MODULE__ agree inside the shadow
@@ -42,7 +42,7 @@ defmodule Hotcode.ShadowTest do
 
       message =
         try do
-          shadow.mod.migrate(2, Shadow.to_shadow(real, shadow))
+          shadow.mod.upgrade(2, Shadow.to_shadow(real, shadow))
         rescue
           e -> Exception.message(e)
         end

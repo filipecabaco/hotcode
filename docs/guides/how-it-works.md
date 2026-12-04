@@ -99,11 +99,11 @@ can be checked on a copy is checked before anything is loaded. The node loads ea
 needs under another name (a *shadow*: the module name is rewritten in the beam, so no process
 can reach it), runs it on copies of the live data, and unloads it again:
 
-* every `Hotcode.Table` whose module changes: all its rows through the new `migrate/2` chain,
+* every `Hotcode.Table` whose module changes: all its rows through the new `upgrade/2` chain,
   and a sample of the result back down the `downgrade/2` chain. This runs before applications
   are stopped for a restart and before processes are suspended.
 * every suspended `Hotcode.Versioned` process (and the user state of a hosted one): its
-  changed structs reshaped, then the `migrate/2` chain, then the `downgrade/2` chain. The
+  changed structs reshaped, then the `upgrade/2` chain, then the `downgrade/2` chain. The
   processes are suspended, so the state checked is the state that will be migrated.
 
 A failure here refuses the release with the error a failure after loading would give
@@ -163,9 +163,9 @@ Refused before any module of the release is loaded, so no process ever runs it:
 * verification, base, `requires`, policy (step 1); analyzer blocks and the `before_deploy`
   veto (step 2); a module whose loaded beam cannot be snapshotted (step 3); old code still
   running (step 4); a process that cannot be suspended in time (step 5);
-* a table chain: a missing `migrate/2` or `downgrade/2` clause, a step that raises, a `vsn`
+* a table chain: a missing `upgrade/2` or `downgrade/2` clause, a step that raises, a `vsn`
   lower than the rows' (step 6, `loaded: false`);
-* a `Hotcode.Versioned` chain on a live state: a missing `migrate/2` clause, a step that
+* a `Hotcode.Versioned` chain on a live state: a missing `upgrade/2` clause, a step that
   raises, a missing or raising `downgrade/2` clause, a transition from a release that was not
   `Hotcode.Versioned` (step 6, `loaded: false`).
 
@@ -191,7 +191,7 @@ run after loading instead: the release is loaded, checked, and undone if a check
 than `@on_load` is unexpected: it is logged once as a warning and reported as telemetry
 `[:hotcode, :shadow, :unavailable]` (metadata `%{module:, reason:}`).
 
-The check runs the `migrate/2` and `downgrade/2` chains that the generated `code_change/3` runs.
+The check runs the `upgrade/2` and `downgrade/2` chains that the generated `code_change/3` runs.
 A module that overrides `code_change/3` is still checked against those chains.
 
 When applications are restarted in place, they are stopped before processes are suspended, so a

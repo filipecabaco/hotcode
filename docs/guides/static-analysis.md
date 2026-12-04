@@ -107,12 +107,12 @@ GenServer callback returns, and in `:ets.insert`, `:persistent_term.put`, `Proce
 ```elixir
 defmodule Counter do
   use Hotcode.Versioned, vsn: 3
-  def migrate(1, s), do: s        # no migrate(2, _): flagged
+  def upgrade(1, s), do: s        # no upgrade(2, _): flagged
   def downgrade(3, s), do: s      # no downgrade(2, _): flagged
 end
 ```
 
-Deploying v1 to v3 runs `migrate(1)` then `migrate(2)`; a rollback runs `downgrade(3)` then
+Deploying v1 to v3 runs `upgrade(1)` then `upgrade(2)`; a rollback runs `downgrade(3)` then
 `downgrade(2)`. A missing step makes the deploy, or the rollback, abort at the moment a process
 has to migrate. Literal integer clauses are checked; a clause with a variable first argument is
 taken to cover every version.

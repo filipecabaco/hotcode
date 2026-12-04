@@ -42,9 +42,9 @@ defmodule Hotcode.Test do
   ## The helpers
 
     * releases: `build/2`, `deploy!/2`, `rollback!/1`
-    * state of a `Hotcode.Versioned` process: `assert_migrates/3`, `assert_roundtrip/3`
+    * state of a `Hotcode.Versioned` process: `assert_upgrades/3`, `assert_roundtrip/3`
     * a live process: `assert_survives_deploy/3`, `assert_survives_redeploy/3`
-    * versioned ETS tables: `assert_table_migration/3`, `assert_table_deploy/3`
+    * versioned ETS tables: `assert_table_upgrade/3`, `assert_table_deploy/3`
     * traffic during a deploy: `with_load/3`, `assert_no_lost_messages/2`
     * nodes on mixed versions: `Hotcode.Test.Cluster`
 
@@ -184,16 +184,16 @@ defmodule Hotcode.Test do
   # -- Hotcode.Versioned ----------------------------------------------------------------------
 
   @doc """
-  Runs the `migrate/2` chain of a `Hotcode.Versioned` module on `state`, a state of version
-  `from:`, up to `to:` (default: the module's `vsn`), and returns the migrated state. Fails when
+  Runs the `upgrade/2` chain of a `Hotcode.Versioned` module on `state`, a state of version
+  `from:`, up to `to:` (default: the module's `vsn`), and returns the upgraded state. Fails when
   a step is missing or raises. Nothing runs in a process: it is the same function a deploy
   calls, on a copy.
 
-      new = assert_migrates(MyApp.Counter, %{count: 3}, from: 1)
+      new = assert_upgrades(MyApp.Counter, %{count: 3}, from: 1)
       assert new == %{count: 3, history: []}
   """
-  @spec assert_migrates(module(), term(), keyword()) :: term()
-  def assert_migrates(module, state, opts) do
+  @spec assert_upgrades(module(), term(), keyword()) :: term()
+  def assert_upgrades(module, state, opts) do
     {from, to} = vsns!(module, opts)
 
     case Versioned.code_change(module, to, from, state, []) do
@@ -202,14 +202,14 @@ defmodule Hotcode.Test do
 
       {:error, reason} ->
         flunk!(
-          "#{inspect(module)} cannot migrate a v#{from} state to v#{to}: " <>
+          "#{inspect(module)} cannot upgrade a v#{from} state to v#{to}: " <>
             Versioned.describe(module, reason) <> "\n\nstate: #{inspect(state, pretty: true)}"
         )
     end
   end
 
   @doc """
-  Migrates `state` from `from:` to the module's `vsn` and downgrades it back (what a deploy
+  Upgrades `state` from `from:` to the module's `vsn` and downgrades it back (what a deploy
   followed by a rollback does), and fails unless that gives back exactly `state`. Returns the
   migrated state.
 
@@ -272,7 +272,7 @@ defmodule Hotcode.Test do
     else
       {:up, {:error, reason}} ->
         {:error,
-         "#{inspect(module)} cannot migrate a v#{from} state to v#{to}: " <>
+         "#{inspect(module)} cannot upgrade a v#{from} state to v#{to}: " <>
            Versioned.describe(module, reason)}
 
       {:down, {:error, reason}} ->
@@ -431,7 +431,7 @@ defmodule Hotcode.Test do
          !own[:allow_same_state] do
       flunk!(
         "state of #{label} was not migrated: the v#{old_vsn} shape was found after the deploy " <>
-          "to v#{new_vsn}. Add a migrate(#{old_vsn}, state) clause (use Hotcode.Versioned), or " <>
+          "to v#{new_vsn}. Add an upgrade(#{old_vsn}, state) clause (use Hotcode.Versioned), or " <>
           "pass allow_same_state: true if this vsn bump keeps the shape.\n\n" <>
           "state: #{inspect(new_state, pretty: true)}"
       )
@@ -629,28 +629,28 @@ defmodule Hotcode.Test do
   # -- Hotcode.Table --------------------------------------------------------------------------
 
   @doc """
-  Runs `rows` (rows of version `from:`) through the `migrate/2` chain of a `Hotcode.Table`
-  module up to `to:` (default: the module's `vsn`) and returns the migrated rows. Unless
-  `roundtrip: false` (a migration that deletes rows cannot give them back), the migrated rows
+  Runs `rows` (rows of version `from:`) through the `upgrade/2` chain of a `Hotcode.Table`
+  module up to `to:` (default: the module's `vsn`) and returns the upgraded rows. Unless
+  `roundtrip: false` (an upgrade that deletes rows cannot give them back), the upgraded rows
   must downgrade back to exactly `rows`, as a rollback would need.
 
   Nothing touches a table: it is the same chain a deploy runs, on a list.
 
-      assert_table_migration(MyApp.Sessions, [{"id", "ann"}], from: 1) == [{"id", "ann", %{}}]
+      assert_table_upgrade(MyApp.Sessions, [{"id", "ann"}], from: 1) == [{"id", "ann", %{}}]
   """
-  @spec assert_table_migration(module(), [tuple()], keyword()) :: [tuple()]
-  def assert_table_migration(module, rows, opts) do
+  @spec assert_table_upgrade(module(), [tuple()], keyword()) :: [tuple()]
+  def assert_table_upgrade(module, rows, opts) do
     {from, to} = table_vsns!(module, opts)
     name = module.__hotcode_table__().name
 
     migrated =
-      case chain(module, :migrate, Enum.to_list(from..(to - 1)//1), rows) do
+      case chain(module, :upgrade, Enum.to_list(from..(to - 1)//1), rows) do
         {:ok, migrated} ->
           migrated
 
         {:error, reason} ->
           flunk!(
-            "#{inspect(module)} cannot migrate rows from v#{from} to v#{to}: " <>
+            "#{inspect(module)} cannot upgrade rows from v#{from} to v#{to}: " <>
               Table.describe_failure(name, reason)
           )
       end
@@ -663,7 +663,7 @@ defmodule Hotcode.Test do
               "rolling table #{inspect(name)} back from v#{to} to v#{from} does not give back " <>
                 "its rows: a rollback would hand the old code rows it did not write.\n\n" <>
                 "before: #{inspect(rows, pretty: true)}\n" <>
-                "after migrate + downgrade: #{inspect(back, pretty: true)}"
+                "after upgrade + downgrade: #{inspect(back, pretty: true)}"
             )
           end
 
@@ -682,7 +682,7 @@ defmodule Hotcode.Test do
   @doc """
   Deploys `release` and fails unless the live table of `module` (a `Hotcode.Table`) was
   migrated: its registered version is the new module's `vsn`, and its rows are exactly the rows
-  it held, run through the new `migrate/2` chain. With `rollback: true`, a rollback must give
+  it held, run through the new `upgrade/2` chain. With `rollback: true`, a rollback must give
   back the rows and the version it had.
 
   Returns `%{before:, after:, report:}` (sorted rows). Other options go to `deploy!/2`.
@@ -718,7 +718,7 @@ defmodule Hotcode.Test do
     end
 
     expected =
-      case chain(module, :migrate, Enum.to_list(old_vsn..(new_vsn - 1)//1), before) do
+      case chain(module, :upgrade, Enum.to_list(old_vsn..(new_vsn - 1)//1), before) do
         {:ok, rows} -> Enum.sort(rows)
         {:error, reason} -> flunk!(Table.describe_failure(name, reason))
       end

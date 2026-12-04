@@ -10,7 +10,7 @@ defmodule Hotcode.Fixtures do
     v3: {"test/fixtures/session/v3", "3"},
     v2_nodown: {"test/fixtures/session/v2_nodown", "2-nodown"},
     v3_nodown: {"test/fixtures/session/v3_nodown", "3-nodown"},
-    v2_nomigrate: {"test/fixtures/session/v2_nomigrate", "2-nomigrate"},
+    v2_noupgrade: {"test/fixtures/session/v2_noupgrade", "2-noupgrade"},
     v2_inner: {"test/fixtures/session/v2_inner", "2-inner"},
     stuck1: {"test/fixtures/stuck/v1", "s1"},
     stuck2: {"test/fixtures/stuck/v2", "s2"},

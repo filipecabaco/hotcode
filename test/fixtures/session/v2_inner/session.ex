@@ -1,5 +1,5 @@
 defmodule Demo.Session do
-  @moduledoc "v2 whose migrate(1, _) matches but raises FunctionClauseError from a helper"
+  @moduledoc "v2 whose upgrade(1, _) matches but raises FunctionClauseError from a helper"
   use Hotcode.Versioned, vsn: 2
 
   def start_link(socket), do: GenServer.start_link(__MODULE__, socket)
@@ -8,10 +8,10 @@ defmodule Demo.Session do
   def init(socket), do: {:ok, %{socket: socket, count: 0, history: []}}
 
   @impl true
-  def migrate(1, state), do: Map.put(state, :history, history(state.count))
+  def upgrade(1, state), do: Map.put(state, :history, history(state.count))
 
   # only defined for fresh sessions: a session that already counted raises FunctionClauseError
-  # HERE, inside a migrate clause that did match
+  # HERE, inside an upgrade clause that did match
   defp history(0), do: []
 
   @impl true

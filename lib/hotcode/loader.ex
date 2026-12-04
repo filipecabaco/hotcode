@@ -21,7 +21,7 @@ defmodule Hotcode.Loader do
     5. check on copies, before loading: the new modules are loaded under other names
        (a shadow: no process can reach it) and run on copies of the rows of every
        `Hotcode.Table` they own (before step 4's suspension) and of the state of every
-       suspended `Hotcode.Versioned` process (after it): migrate chain, then downgrade chain.
+       suspended `Hotcode.Versioned` process (after it): upgrade chain, then downgrade chain.
        A failure refuses the release with nothing loaded (`loaded: false` in the error)
     6. `:code.prepare_loading` + `:code.finish_loading`: every module switches at once
     7. per process, in pid order: auto-migrate changed structs in its state
@@ -942,7 +942,7 @@ defmodule Hotcode.Loader do
   # code. The real migration after loading runs the same checks again and keeps its undo, for
   # what only the loaded code can show.
 
-  # Every registered table of a changed module: the whole migrate chain on a copy of its rows,
+  # Every registered table of a changed module: the whole upgrade chain on a copy of its rows,
   # and a sample back down the downgrade chain.
   defp precheck_tables(bundle, plan) do
     mods =
@@ -968,7 +968,7 @@ defmodule Hotcode.Loader do
   end
 
   # Every suspended `Hotcode.Versioned` process (its callback module, or the user module of a
-  # host): its structs reshaped as the new code will reshape them, then the migrate chain and the
+  # host): its structs reshaped as the new code will reshape them, then the upgrade chain and the
   # downgrade chain, all on a copy of its state. The processes are suspended, so the state
   # checked is the state that will be migrated.
   defp precheck_states(bundle, plan, previous, pids) do
@@ -1043,7 +1043,7 @@ defmodule Hotcode.Loader do
   end
 
   # What the loaded code will do to the state: structs first, then `code_change`, which for a
-  # `Hotcode.Versioned` module is the migrate chain; then the downgrade chain a rollback runs.
+  # `Hotcode.Versioned` module is the upgrade chain; then the downgrade chain a rollback runs.
   defp check_copy(state, shadow, old, new, up) do
     state = state |> StructMigrator.migrate(up) |> Hotcode.Shadow.to_shadow(shadow)
 
@@ -1682,7 +1682,7 @@ defmodule Hotcode.Loader do
   end
 
   # A deploy that could not be rolled back is refused BEFORE the process is migrated: the
-  # migrate chain and then the downgrade chain run on a copy of its state (structs already in
+  # upgrade chain and then the downgrade chain run on a copy of its state (structs already in
   # their new shape, exactly what a rollback would see). Otherwise a missing `downgrade/2`
   # clause would only show up at rollback time, when it is needed, and the process holding
   # that state would have to be killed.

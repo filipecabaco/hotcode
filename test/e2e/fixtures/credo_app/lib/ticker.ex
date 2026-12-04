@@ -9,6 +9,6 @@ defmodule CredoApp.Ticker do
 
   def init(_), do: {:ok, %{done: fn r -> r end}}
 
-  def migrate(1, s), do: s
+  def upgrade(1, s), do: s
   def downgrade(3, s), do: s
 end

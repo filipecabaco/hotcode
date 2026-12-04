@@ -95,7 +95,7 @@ defmodule Hotcode.Credo.MixCredoTest do
           @on_load :boot
           def boot, do: :erlang.load_nif(~c"x", 0)
           def init(_), do: {:ok, %{cb: fn -> :ok end}}
-          def migrate(_, s), do: s
+          def upgrade(_, s), do: s
         end
         """
       })
@@ -118,7 +118,7 @@ defmodule Hotcode.Credo.MixCredoTest do
         defmodule Good do
           use Hotcode.Versioned, vsn: 2
           def init(_), do: {:ok, %{cb: &Notifier.notify/1, mfa: {Notifier, :notify}}}
-          def migrate(1, s), do: s
+          def upgrade(1, s), do: s
           def downgrade(2, s), do: s
         end
         """

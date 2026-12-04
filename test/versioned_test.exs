@@ -7,11 +7,11 @@ defmodule Hotcode.VersionedTest do
     @moduledoc false
     use Hotcode.Versioned, vsn: 3
 
-    def migrate(1, s), do: Map.put(s, :a, true)
+    def upgrade(1, s), do: Map.put(s, :a, true)
     # matches step 2, then calls itself with a step it has no clause for: that is a broken
     # step 2, not a missing one
-    def migrate(2, %{next: step} = s), do: migrate(step, s)
-    def migrate(2, s), do: Map.put(s, :b, true)
+    def upgrade(2, %{next: step} = s), do: upgrade(step, s)
+    def upgrade(2, s), do: Map.put(s, :b, true)
 
     def downgrade(3, s), do: Map.delete(s, :b)
   end
@@ -22,10 +22,10 @@ defmodule Hotcode.VersionedTest do
   end
 
   test "a FunctionClauseError from a nested call to the same function is a failed step" do
-    assert {:error, {:step_failed, :migrate, 2, message}} =
+    assert {:error, {:step_failed, :upgrade, 2, message}} =
              Versioned.code_change(Chain, 3, 1, %{next: 99}, [])
 
-    assert message =~ "no function clause matching in Hotcode.VersionedTest.Chain.migrate/2"
+    assert message =~ "no function clause matching in Hotcode.VersionedTest.Chain.upgrade/2"
   end
 
   # Found by examples/pulse: v9 changes the Ticker's code but not its state (vsn 1 in both), and

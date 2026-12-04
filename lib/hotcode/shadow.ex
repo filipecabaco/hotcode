@@ -1,7 +1,7 @@
 defmodule Hotcode.Shadow do
   @moduledoc false
   # A module of a patch, loaded under another name before the patch itself is loaded, so its
-  # functions (a table's `migrate/2` and `downgrade/2`, a `Hotcode.Versioned` chain, a struct's
+  # functions (a table's `upgrade/2` and `downgrade/2`, a `Hotcode.Versioned` chain, a struct's
   # defaults) can be run on copies of the live data while every process still runs the old code.
   # No process can reach a shadow: nothing refers to its name.
   #

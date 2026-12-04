@@ -13,7 +13,7 @@ defmodule Demo.Hosted.Consumer do
   def handle_call(:state, _from, st), do: {:reply, st, st}
   def handle_call(:version, _from, st), do: {:reply, "v2", st}
 
-  def migrate(1, st), do: Map.put(st, :history, [:migrated])
+  def upgrade(1, st), do: Map.put(st, :history, [:migrated])
   def downgrade(2, st), do: Map.delete(st, :history)
 
   def code_change(old, st, extra),

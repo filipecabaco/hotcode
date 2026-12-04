@@ -21,11 +21,11 @@ and not yet run against a production fleet.
   environment. `build/2` compiles the next version of some modules with an external `elixirc`
   into a `Hotcode.Test.Release` (not loaded until deployed; cached by a hash of the sources).
   `deploy!/2` and `rollback!/1` wrap the loader. Assertions, whose failure messages name the
-  hot-deploy mistake: `assert_migrates/3` and `assert_roundtrip/3` for `Hotcode.Versioned` (the
+  hot-deploy mistake: `assert_upgrades/3` and `assert_roundtrip/3` for `Hotcode.Versioned` (the
   property form takes a StreamData generator); `assert_survives_deploy/3` (same pid, migrated
   state, not left on old code, exact state after a rollback); `assert_survives_redeploy/3` (a
   second deploy; names the pids the loader refuses to purge and explains `:badfun`);
-  `assert_table_migration/3` and `assert_table_deploy/3` for `Hotcode.Table`; `with_load/3` and
+  `assert_table_upgrade/3` and `assert_table_deploy/3` for `Hotcode.Table`; `with_load/3` and
   `assert_no_lost_messages/2` for traffic during a deploy; and `Hotcode.Test.Cluster` (`:peer`
   nodes with generated keys, a boot release, mixed versions, signed rolls). StreamData is a new
   optional dependency, needed only for the property form. `Hotcode.Loader.reset/0` and
@@ -63,7 +63,7 @@ and not yet run against a production fleet.
   `[:hotcode, :cluster, :diverged]`). Nothing is undone, and a roll in progress or an unreachable
   node is not judged.
 - ETS migration, `Hotcode.Table`. Versioned ETS tables (`use Hotcode.Table, vsn: N`): a deploy
-  that changes what a table stores rewrites its rows through `migrate/2` steps, a rollback runs
+  that changes what a table stores rewrites its rows through `upgrade/2` steps, a rollback runs
   the newer module's `downgrade/2` first, and a release with a hole in the chain or no way back
   is refused with the table untouched. A keeper process is the tables' heir, so a table survives
   its owner being replaced and is taken over by the new one.
@@ -77,7 +77,7 @@ and not yet run against a production fleet.
   on Elixir 1.17. It trusts no key. Igniter is an optional dependency.
 - Credo rules for code that will be hot-deployed (`Hotcode.Credo.checks/0`): `@on_load`,
   `:erlang.load_nif/2`, a closure kept in state, ETS or a message (it fails with `:badfun` two
-  deploys later), and a `Hotcode.Versioned` module with a missing `migrate/2` or `downgrade/2`
+  deploys later), and a `Hotcode.Versioned` module with a missing `upgrade/2` or `downgrade/2`
   step. `mix hotcode.check` runs them with no configuration, and `mix hotcode.credo.install` adds
   `Hotcode.Credo.Plugin` to your `.credo.exs`. Guide: [Credo rules](docs/guides/static-analysis.md).
 - Credo rule `HC0011` `Hotcode.Credo.Check.TerminateClosesSockets`: a GenServer or
@@ -143,6 +143,15 @@ and not yet run against a production fleet.
   in-place application restart signed by two people, rollbacks, and a node restart that comes
   back on the deployed version.
 
+### Changed
+
+- The step callback of `Hotcode.Versioned` and `Hotcode.Table` is now `upgrade/2` (was
+  `migrate/2`); `downgrade/2` is unchanged. The number in a clause still names the version the
+  state or row comes from: `upgrade(1, s)` goes v1 -> v2. Error reasons name it too
+  (`{:no_step, :upgrade, n}`, `{:step_failed, :upgrade, n, message}`), and the testing helpers
+  `assert_migrates/3` and `assert_table_migration/3` are now `assert_upgrades/3` and
+  `assert_table_upgrade/3`. No alias is kept: rename the clauses.
+
 ### Fixed (found by the cluster and distribution end-to-end tests)
 
 - A deploy by node name from another machine started the CLI node under the target's address,
@@ -160,8 +169,8 @@ and not yet run against a production fleet.
   migrated tables and checked the `Hotcode.Versioned` chains, and only then refused and put the
   old code back. Processes that were not suspended (Phoenix channels calling a changed module)
   ran the refused code in between: `examples/pulse` saw 4 replies tagged with a refused release.
-  The loader now checks tables (missing `migrate/2` or `downgrade/2` clause, a step that raises,
-  a `vsn` going backwards) and the states of suspended `Hotcode.Versioned` processes (migrate
+  The loader now checks tables (missing `upgrade/2` or `downgrade/2` clause, a step that raises,
+  a `vsn` going backwards) and the states of suspended `Hotcode.Versioned` processes (upgrade
   and downgrade chains, struct reshaping) before loading anything, by running the new modules
   under another name on copies (`lib/hotcode/shadow.ex`). Such a refusal returns the same error as
   before, `{:table_migration_failed, info}` or `{:migration_failed, info}`, with the new field

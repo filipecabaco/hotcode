@@ -15,8 +15,8 @@ defmodule Hotcode.Table do
           options: [:set, :public, :named_table]
 
         # upgrade a row from version N to N+1
-        def migrate(1, {id, user}), do: {id, user, %{}}
-        def migrate(2, {id, user, meta}), do: {id, user, Map.put(meta, :seen, 0)}
+        def upgrade(1, {id, user}), do: {id, user, %{}}
+        def upgrade(2, {id, user, meta}), do: {id, user, Map.put(meta, :seen, 0)}
 
         # downgrade from N to N-1 (needed to roll back)
         def downgrade(3, {id, user, meta}), do: {id, user, Map.delete(meta, :seen)}
@@ -27,7 +27,7 @@ defmodule Hotcode.Table do
       {:ok, tid} = MyApp.Sessions.create()
 
   A step returns the new row, `:delete` to drop the row, or a list of rows. Deploying vsn 1 to 3
-  runs `migrate(1, _)` then `migrate(2, _)` on every row; a rollback runs `downgrade(3, _)` then
+  runs `upgrade(1, _)` then `upgrade(2, _)` on every row; a rollback runs `downgrade(3, _)` then
   `downgrade(2, _)` *before* the old code is loaded, by the new module, like
   `Hotcode.Versioned`. A missing clause, or a step that raises, aborts the deploy with the table
   untouched.
@@ -76,15 +76,15 @@ defmodule Hotcode.Table do
 
   `Hotcode.Table.adopt/3` registers a table that exists, saying which version its rows are in.
   Do it once, from the release that introduces the module, and give it its first
-  `migrate/2` clause in the next one.
+  `upgrade/2` clause in the next one.
   """
 
   alias Hotcode.Table.Keeper
 
-  @callback migrate(from :: pos_integer(), row :: tuple()) :: tuple() | :delete | [tuple()]
+  @callback upgrade(from :: pos_integer(), row :: tuple()) :: tuple() | :delete | [tuple()]
   @callback downgrade(from :: pos_integer(), row :: tuple()) :: tuple() | :delete | [tuple()]
   @callback row_vsn(row :: tuple()) :: pos_integer()
-  @optional_callbacks migrate: 2, downgrade: 2, row_vsn: 1
+  @optional_callbacks upgrade: 2, downgrade: 2, row_vsn: 1
 
   # rows run through the downgrade chain before a migration, to prove it can be rolled back
   @sample 200
@@ -276,7 +276,7 @@ defmodule Hotcode.Table do
         steps = Enum.to_list(from..(to - 1)//1)
         rows = tid |> :ets.tab2list() |> Hotcode.Shadow.to_shadow(shadow)
 
-        with {:ok, rewritten} <- rewrite_rows(rows, mod, :migrate, steps, from),
+        with {:ok, rewritten} <- rewrite_rows(rows, mod, :upgrade, steps, from),
              :ok <- check_rollback(mod, rewritten, steps, to) do
           :ok
         else
@@ -357,7 +357,7 @@ defmodule Hotcode.Table do
     Enum.reduce_while(tables, :ok, fn %{name: name, mod: mod, tid: tid, from: from, to: to},
                                       :ok ->
       if table_alive?(tid) do
-        case run_chain(tid, mod, :migrate, Enum.to_list(from..(to - 1)//1), to, from) do
+        case run_chain(tid, mod, :upgrade, Enum.to_list(from..(to - 1)//1), to, from) do
           {:ok, _snapshot} ->
             Keeper.register(name, mod, to, tid)
             {:cont, :ok}
@@ -380,7 +380,7 @@ defmodule Hotcode.Table do
         steps = Enum.to_list(from..(to - 1)//1)
 
         with {:ok, snapshot} <-
-               run_chain(tid, mod, :migrate, steps, to, from, check_rollback?: true) do
+               run_chain(tid, mod, :upgrade, steps, to, from, check_rollback?: true) do
           Keeper.register(name, mod, to, tid)
           {:ok, snapshot}
         end

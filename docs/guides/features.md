@@ -9,8 +9,8 @@ versions it runs on, what it does not do, and how it is tested.
 |---|---|---|
 | module code | changed beams load atomically; processes running them are suspended around the switch | [How it works](how-it-works.md) |
 | a `defstruct` gains or loses fields | `Hotcode.StructMigrator` rebuilds the struct in every live process that holds it, and back on rollback | [State migration](state-migration.md) |
-| state that changes meaning | `use Hotcode.Versioned, vsn: N` with one `migrate/2` and one `downgrade/2` per version step; a hand-written `code_change/3` also works | [State migration](state-migration.md) |
-| ETS rows | `use Hotcode.Table, vsn: N` rewrites rows through `migrate/2` steps, and the table survives its owner being replaced | [ETS tables](state-migration.md#ets-tables) |
+| state that changes meaning | `use Hotcode.Versioned, vsn: N` with one `upgrade/2` and one `downgrade/2` per version step; a hand-written `code_change/3` also works | [State migration](state-migration.md) |
+| ETS rows | `use Hotcode.Table, vsn: N` rewrites rows through `upgrade/2` steps, and the table survives its owner being replaced | [ETS tables](state-migration.md#ets-tables) |
 | behaviours hosted by a library (GenStage, `gen_event`) | list the host in `hosts:` | [Hosted behaviours](state-migration.md#behaviours-hosted-by-a-library) |
 | supervisor children added, removed or changed | reconciled in place after the deploy; `retain_state:` keeps a changed child's state | [Supervision](restart-free.md#supervision-reconciliation) |
 | a process that has to be replaced | `Hotcode.Swap.child/3` passes its state and sockets through `Hotcode.Holder` and re-sends its waiting mailbox; `Hotcode.Swap.swapping?/0` tells `terminate/2` not to close them | [Restart-free replacement](restart-free.md) |

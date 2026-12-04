@@ -67,14 +67,14 @@ Keep the next versions next to the tests, for example `test/releases/<name>/`, a
 `deploy!/2` deploys a release (or a `Hotcode.Bundle`) and returns the loader's report;
 `rollback!/1` undoes the last deploy. Both fail the test, in words, when the loader refuses.
 
-## State: `assert_migrates/3`, `assert_roundtrip/3`
+## State: `assert_upgrades/3`, `assert_roundtrip/3`
 
 For a `Hotcode.Versioned` module, the migration chain is plain functions. Check them without a
 process:
 
 ```elixir
 test "the counter migrates from v1, and back" do
-  assert assert_migrates(MyApp.Counter, %{count: 3}, from: 1) == %{count: 3, history: []}
+  assert assert_upgrades(MyApp.Counter, %{count: 3}, from: 1) == %{count: 3, history: []}
   assert_roundtrip(MyApp.Counter, %{count: 3}, from: 1)
 end
 ```
@@ -114,16 +114,16 @@ assert_survives_redeploy(pid, v2, times: 2, probe: &GenServer.call(&1, :run_call
 With a release from `build/2`, the later deploys are rebuilt variants of the same sources (the
 same code, a different binary); otherwise pass them with `then: [release, ...]`.
 
-## Tables: `assert_table_migration/3`, `assert_table_deploy/3`
+## Tables: `assert_table_upgrade/3`, `assert_table_deploy/3`
 
-For a `Hotcode.Table` module, `assert_table_migration/3` runs rows through the chain (and back,
+For a `Hotcode.Table` module, `assert_table_upgrade/3` runs rows through the chain (and back,
 unless `roundtrip: false`) as plain data. `assert_table_deploy/3` deploys and checks the live
 table: its registered version is the new `vsn`, its rows are exactly the old rows migrated, and
 with `rollback: true` a rollback gives back the rows and the version.
 
 ```elixir
 test "sessions rows gain a meta map" do
-  assert assert_table_migration(MyApp.Sessions, [{"s1", "ann"}], from: 1) ==
+  assert assert_table_upgrade(MyApp.Sessions, [{"s1", "ann"}], from: 1) ==
            [{"s1", "ann", %{}}]
 end
 ```

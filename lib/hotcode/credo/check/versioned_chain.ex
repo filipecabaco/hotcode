@@ -7,11 +7,11 @@ if Code.ensure_loaded?(Credo.Check) do
       explanations: [
         check: """
         `use Hotcode.Versioned, vsn: N` upgrades state one step at a time: deploying from v1 to
-        vN runs `migrate(1, _)` ... `migrate(N-1, _)`, and a rollback runs `downgrade(N, _)`
+        vN runs `upgrade(1, _)` ... `upgrade(N-1, _)`, and a rollback runs `downgrade(N, _)`
         ... `downgrade(2, _)`. A missing step makes the deploy, or the rollback, abort at the
         moment a process has to migrate, which is the worst time to find out.
 
-        The check reads literal integer clauses (`def migrate(2, state)`); a clause with a
+        The check reads literal integer clauses (`def upgrade(2, state)`); a clause with a
         variable first argument is taken to cover everything and the check stays quiet.
         """
       ]
@@ -60,10 +60,10 @@ if Code.ensure_loaded?(Credo.Check) do
     end
 
     defp check(exprs, vsn, line, issue_meta) do
-      migrate = steps(exprs, :migrate)
+      upgrade = steps(exprs, :upgrade)
       downgrade = steps(exprs, :downgrade)
 
-      missing_up = if migrate == :all, do: [], else: Enum.to_list(1..(vsn - 1)//1) -- migrate
+      missing_up = if upgrade == :all, do: [], else: Enum.to_list(1..(vsn - 1)//1) -- upgrade
       missing_down = if downgrade == :all, do: [], else: Enum.to_list(vsn..2//-1) -- downgrade
 
       up =
@@ -72,8 +72,8 @@ if Code.ensure_loaded?(Credo.Check) do
               issue(
                 issue_meta,
                 line,
-                "migrate(#{n}, state)",
-                "vsn #{vsn} has no migrate/2 step for v#{n}: deploying from v#{n} aborts"
+                "upgrade(#{n}, state)",
+                "vsn #{vsn} has no upgrade/2 step for v#{n}: deploying from v#{n} aborts"
               )
 
       down =

@@ -1,5 +1,5 @@
 defmodule Demo.Session do
-  @moduledoc "v2 with its migrate clause deleted"
+  @moduledoc "v2 with its upgrade clause deleted"
   use Hotcode.Versioned, vsn: 2
 
   def start_link(socket), do: GenServer.start_link(__MODULE__, socket)

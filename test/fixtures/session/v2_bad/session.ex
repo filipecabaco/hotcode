@@ -11,8 +11,8 @@ defmodule Demo.Session do
   def init(socket), do: {:ok, %{socket: socket, count: 0, history: []}}
 
   @impl true
-  def migrate(1, %{count: 2}), do: raise("cannot migrate a session with count 2")
-  def migrate(1, state), do: Map.put(state, :history, [])
+  def upgrade(1, %{count: 2}), do: raise("cannot migrate a session with count 2")
+  def upgrade(1, state), do: Map.put(state, :history, [])
 
   @impl true
   def downgrade(2, state), do: Map.delete(state, :history)

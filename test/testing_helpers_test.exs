@@ -36,7 +36,7 @@ defmodule Hotcode.TestingHelpersTest do
     @impl true
     def handle_call(:inc, _from, s), do: {:reply, s.count + 1, %{s | count: s.count + 1}}
     def handle_call(:get, _from, s), do: {:reply, s, s}
-    def migrate(1, s), do: Map.put(s, :history, [])
+    def upgrade(1, s), do: Map.put(s, :history, [])
     def downgrade(2, s), do: Map.delete(s, :history)
   end
   """
@@ -50,7 +50,7 @@ defmodule Hotcode.TestingHelpersTest do
     def init(n), do: {:ok, %{count: n}}
     @impl true
     def handle_call(:get, _from, s), do: {:reply, s, s}
-    def migrate(1, s), do: s
+    def upgrade(1, s), do: s
     def downgrade(2, s), do: s
   end
   """
@@ -64,7 +64,7 @@ defmodule Hotcode.TestingHelpersTest do
     def init(n), do: {:ok, %{count: n, history: []}}
     @impl true
     def handle_call(:get, _from, s), do: {:reply, s, s}
-    def migrate(1, s), do: Map.put(s, :history, [])
+    def upgrade(1, s), do: Map.put(s, :history, [])
     def downgrade(2, _s), do: %{count: 0}
   end
   """
@@ -108,7 +108,7 @@ defmodule Hotcode.TestingHelpersTest do
   defmodule HcT.Tab do
     use Hotcode.Table, vsn: 2, name: :hct_tab
     def put(k, v), do: :ets.insert(:hct_tab, {k, v, 0})
-    def migrate(1, {k, v}), do: {k, v, 0}
+    def upgrade(1, {k, v}), do: {k, v, 0}
     def downgrade(2, {k, v, _}), do: {k, v}
   end
   """
@@ -139,8 +139,8 @@ defmodule Hotcode.TestingHelpersTest do
     @impl GenServer
     def init(s), do: {:ok, s}
     @impl Hotcode.Versioned
-    def migrate(1, s), do: Map.put(s, :history, [])
-    def migrate(2, s), do: Map.put(s, :seen, 0)
+    def upgrade(1, s), do: Map.put(s, :history, [])
+    def upgrade(2, s), do: Map.put(s, :seen, 0)
     @impl Hotcode.Versioned
     def downgrade(3, s), do: Map.delete(s, :seen)
     def downgrade(2, s), do: Map.delete(s, :history)
@@ -151,7 +151,7 @@ defmodule Hotcode.TestingHelpersTest do
     @impl GenServer
     def init(s), do: {:ok, s}
     @impl Hotcode.Versioned
-    def migrate(1, s), do: Map.put(s, :history, [])
+    def upgrade(1, s), do: Map.put(s, :history, [])
   end
 
   defmodule Clamp do
@@ -159,7 +159,7 @@ defmodule Hotcode.TestingHelpersTest do
     @impl GenServer
     def init(s), do: {:ok, s}
     @impl Hotcode.Versioned
-    def migrate(1, s), do: s
+    def upgrade(1, s), do: s
     # loses negative counts on the way back
     @impl Hotcode.Versioned
     def downgrade(2, s), do: %{s | count: max(s.count, 0)}
@@ -168,7 +168,7 @@ defmodule Hotcode.TestingHelpersTest do
   defmodule PureTab do
     use Hotcode.Table, vsn: 2, name: :hct_pure_tab
     @impl Hotcode.Table
-    def migrate(1, {k, v}), do: {k, v, 0}
+    def upgrade(1, {k, v}), do: {k, v, 0}
     @impl Hotcode.Table
     def downgrade(2, {k, v, _}), do: {k, v}
   end
@@ -176,7 +176,7 @@ defmodule Hotcode.TestingHelpersTest do
   defmodule LossyTab do
     use Hotcode.Table, vsn: 2, name: :hct_lossy_tab
     @impl Hotcode.Table
-    def migrate(1, {k, v}), do: {k, v, 0}
+    def upgrade(1, {k, v}), do: {k, v, 0}
     @impl Hotcode.Table
     def downgrade(2, {k, _v, _}), do: {k, nil}
   end
@@ -214,12 +214,12 @@ defmodule Hotcode.TestingHelpersTest do
       message =
         failure(fn ->
           deploy!(
-            build(src(String.replace(@counter_v2, "def migrate(1, s)", "def migrate(7, s)")))
+            build(src(String.replace(@counter_v2, "def upgrade(1, s)", "def upgrade(7, s)")))
           )
         end)
 
       assert message =~ "the deploy of"
-      assert message =~ "HcT.Counter has no migrate(1, _) clause"
+      assert message =~ "HcT.Counter has no upgrade(1, _) clause"
     end
 
     test "rollback! with nothing to roll back fails in words" do
@@ -230,17 +230,17 @@ defmodule Hotcode.TestingHelpersTest do
 
   # -- Versioned ------------------------------------------------------------------------------
 
-  describe "assert_migrates/3 and assert_roundtrip/3" do
+  describe "assert_upgrades/3 and assert_roundtrip/3" do
     test "pass on a complete chain and return the migrated state" do
-      assert assert_migrates(Pure, %{count: 1}, from: 1) == %{count: 1, history: [], seen: 0}
-      assert assert_migrates(Pure, %{count: 1}, from: 1, to: 2) == %{count: 1, history: []}
+      assert assert_upgrades(Pure, %{count: 1}, from: 1) == %{count: 1, history: [], seen: 0}
+      assert assert_upgrades(Pure, %{count: 1}, from: 1, to: 2) == %{count: 1, history: []}
       assert assert_roundtrip(Pure, %{count: 1}, from: 1) == %{count: 1, history: [], seen: 0}
     end
 
-    test "fail on a missing migrate clause" do
-      message = failure(fn -> assert_migrates(Pure, %{count: 1}, from: 0) end)
-      assert message =~ "Hotcode.TestingHelpersTest.Pure cannot migrate a v0 state to v3"
-      assert message =~ "no migrate(0, _) clause"
+    test "fail on a missing upgrade clause" do
+      message = failure(fn -> assert_upgrades(Pure, %{count: 1}, from: 0) end)
+      assert message =~ "Hotcode.TestingHelpersTest.Pure cannot upgrade a v0 state to v3"
+      assert message =~ "no upgrade(0, _) clause"
     end
 
     test "fail when there is no way back" do
@@ -256,7 +256,7 @@ defmodule Hotcode.TestingHelpersTest do
     end
 
     test "a module without a vsn is named" do
-      message = failure(fn -> assert_migrates(Enum, %{}, from: 1) end)
+      message = failure(fn -> assert_upgrades(Enum, %{}, from: 1) end)
       assert message =~ "Enum has no integer vsn"
     end
 
@@ -380,7 +380,7 @@ defmodule Hotcode.TestingHelpersTest do
       v2b =
         build(
           src(
-            String.replace(@counter_v2, "  def migrate(1", "  def extra, do: :x\n  def migrate(1")
+            String.replace(@counter_v2, "  def upgrade(1", "  def extra, do: :x\n  def upgrade(1")
           )
         )
 
@@ -397,20 +397,20 @@ defmodule Hotcode.TestingHelpersTest do
   # -- tables ---------------------------------------------------------------------------------
 
   describe "table helpers" do
-    test "assert_table_migration/3 runs the chain over rows, and back" do
-      assert assert_table_migration(PureTab, [{:a, 1}, {:b, 2}], from: 1) ==
+    test "assert_table_upgrade/3 runs the chain over rows, and back" do
+      assert assert_table_upgrade(PureTab, [{:a, 1}, {:b, 2}], from: 1) ==
                [{:a, 1, 0}, {:b, 2, 0}]
     end
 
-    test "assert_table_migration/3 reports a missing clause and a lossy way back" do
-      message = failure(fn -> assert_table_migration(PureTab, [{:a, 1, 2, 3}], from: 1) end)
-      assert message =~ "cannot migrate rows from v1 to v2"
-      assert message =~ "no migrate(1, _) clause matches the row {:a, 1, 2, 3}"
+    test "assert_table_upgrade/3 reports a missing clause and a lossy way back" do
+      message = failure(fn -> assert_table_upgrade(PureTab, [{:a, 1, 2, 3}], from: 1) end)
+      assert message =~ "cannot upgrade rows from v1 to v2"
+      assert message =~ "no upgrade(1, _) clause matches the row {:a, 1, 2, 3}"
 
-      message = failure(fn -> assert_table_migration(LossyTab, [{:a, 1}], from: 1) end)
+      message = failure(fn -> assert_table_upgrade(LossyTab, [{:a, 1}], from: 1) end)
       assert message =~ "rolling table :hct_lossy_tab back from v2 to v1 does not give back"
 
-      assert assert_table_migration(LossyTab, [{:a, 1}], from: 1, roundtrip: false) ==
+      assert assert_table_upgrade(LossyTab, [{:a, 1}], from: 1, roundtrip: false) ==
                [{:a, 1, 0}]
     end
 

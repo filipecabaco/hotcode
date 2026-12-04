@@ -8,11 +8,11 @@ defmodule Demo.Session do
   def init(socket), do: {:ok, %{socket: socket, count: 0, history: [], trail: []}}
 
   @impl true
-  def migrate(1, state) do
+  def upgrade(1, state) do
     state |> Map.put(:history, []) |> Map.update(:trail, [1], &(&1 ++ [1]))
   end
 
-  def migrate(2, state), do: Map.update(state, :trail, [2], &(&1 ++ [2]))
+  def upgrade(2, state), do: Map.update(state, :trail, [2], &(&1 ++ [2]))
 
   @impl true
   def downgrade(2, state), do: Map.delete(state, :history)

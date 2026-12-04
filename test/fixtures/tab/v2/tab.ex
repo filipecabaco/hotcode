@@ -4,6 +4,6 @@ defmodule Demo.Tab do
 
   def put(k, v), do: :ets.insert(:demo_tab, {k, v, 0})
 
-  def migrate(1, {k, v}), do: {k, v, 0}
+  def upgrade(1, {k, v}), do: {k, v, 0}
   def downgrade(2, {k, v, _count}), do: {k, v}
 end

@@ -11,48 +11,48 @@ defmodule Hotcode.TableTest do
   defmodule S3 do
     use Hotcode.Table, vsn: 3, name: :hc_t_s3
 
-    def migrate(1, {id, user}), do: {id, user, %{}}
-    def migrate(2, {id, user, meta}), do: {id, user, Map.put(meta, :seen, 0)}
+    def upgrade(1, {id, user}), do: {id, user, %{}}
+    def upgrade(2, {id, user, meta}), do: {id, user, Map.put(meta, :seen, 0)}
     def downgrade(3, {id, user, meta}), do: {id, user, Map.delete(meta, :seen)}
     def downgrade(2, {id, user, _meta}), do: {id, user}
   end
 
   defmodule NoDown do
     use Hotcode.Table, vsn: 2, name: :hc_t_nodown
-    def migrate(1, {id, v}), do: {id, v, 1}
+    def upgrade(1, {id, v}), do: {id, v, 1}
   end
 
   defmodule NoStep do
     use Hotcode.Table, vsn: 3, name: :hc_t_nostep
-    def migrate(1, {id, v}), do: {id, v, 1}
+    def upgrade(1, {id, v}), do: {id, v, 1}
     def downgrade(3, {id, v, _}), do: {id, v}
     def downgrade(2, {id, v, _}), do: {id, v}
   end
 
   defmodule Rekey do
     use Hotcode.Table, vsn: 2, name: :hc_t_rekey
-    def migrate(1, {id, v}), do: {{:user, id}, v}
+    def upgrade(1, {id, v}), do: {{:user, id}, v}
     def downgrade(2, {{:user, id}, v}), do: {id, v}
   end
 
   defmodule Dropper do
     use Hotcode.Table, vsn: 2, name: :hc_t_drop
-    def migrate(1, {_id, :bad}), do: :delete
-    def migrate(1, {id, v}), do: {id, v, 1}
+    def upgrade(1, {_id, :bad}), do: :delete
+    def upgrade(1, {id, v}), do: {id, v, 1}
     def downgrade(2, {id, v, _}), do: {id, v}
   end
 
   defmodule Bag do
     use Hotcode.Table, vsn: 2, name: :hc_t_bag, options: [:bag, :public, :named_table]
-    def migrate(1, {k, v}), do: [{k, v}, {k, v * 10}]
+    def upgrade(1, {k, v}), do: [{k, v}, {k, v * 10}]
     def downgrade(2, {k, v}), do: if(v >= 10, do: :delete, else: {k, v})
   end
 
   defmodule Lazy do
     use Hotcode.Table, vsn: 3, name: :hc_t_lazy
     def row_vsn({_id, vsn, _}), do: vsn
-    def migrate(1, {id, 1, d}), do: {id, 2, Map.put(d, :a, 1)}
-    def migrate(2, {id, 2, d}), do: {id, 3, Map.put(d, :b, 2)}
+    def upgrade(1, {id, 1, d}), do: {id, 2, Map.put(d, :a, 1)}
+    def upgrade(2, {id, 2, d}), do: {id, 3, Map.put(d, :b, 2)}
     def downgrade(3, {id, 3, d}), do: {id, 2, Map.delete(d, :b)}
     def downgrade(2, {id, 2, d}), do: {id, 1, Map.delete(d, :a)}
   end
@@ -127,7 +127,7 @@ defmodule Hotcode.TableTest do
   describe "a deploy that cannot work leaves the table as it was" do
     test "a hole in the chain" do
       name = table(NoStep, 1, [{1, :a}])
-      assert {:error, ^name, {:no_step, :migrate, 2, _row}, []} = Table.migrate_changed([NoStep])
+      assert {:error, ^name, {:no_step, :upgrade, 2, _row}, []} = Table.migrate_changed([NoStep])
       assert rows(name) == [{1, :a}]
       assert Table.versions()[name].vsn == 1
     end
@@ -144,12 +144,12 @@ defmodule Hotcode.TableTest do
     test "a step that raises" do
       defmodule Boom do
         use Hotcode.Table, vsn: 2, name: :hc_t_boom
-        def migrate(1, {_, v}), do: Map.fetch!(v, :nope)
+        def upgrade(1, {_, v}), do: Map.fetch!(v, :nope)
         def downgrade(2, row), do: row
       end
 
       name = table(Boom, 1, [{1, %{}}])
-      assert {:error, ^name, {:step_failed, :migrate, 1, _}, []} = Table.migrate_changed([Boom])
+      assert {:error, ^name, {:step_failed, :upgrade, 1, _}, []} = Table.migrate_changed([Boom])
       assert rows(name) == [{1, %{}}]
       Table.drop(name)
     end
@@ -185,7 +185,7 @@ defmodule Hotcode.TableTest do
     test "a downgrade that fails changes nothing" do
       defmodule BadDown do
         use Hotcode.Table, vsn: 2, name: :hc_t_baddown
-        def migrate(1, {id, v}), do: {id, v, 1}
+        def upgrade(1, {id, v}), do: {id, v, 1}
         def downgrade(2, {_id, _v, _}), do: raise("no")
       end
 

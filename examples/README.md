@@ -48,7 +48,7 @@ written and not read.
 | supervision-tree reconciliation: a child added, then used by the NEXT deploy, removed by the rollback | v8, v9 |
 | `Hotcode.Swap` through the holder: a child spec change with `retain_state`, the process owning 4 TCP connections replaced, no byte lost or repeated | v9 and its rollback |
 | `Hotcode.Swap.swapping?/0` in `terminate/2`: the replaced feed process closes nothing; a real shutdown says `bye` and closes | v9 and its rollback; `ctl.exs restart` |
-| ETS rows migrated with `Hotcode.Table`: `migrate/2` on deploy, `downgrade/2` on rollback; the table kept by the keeper while its owner is replaced | v11 and its rollback; v9 |
+| ETS rows migrated with `Hotcode.Table`: `upgrade/2` on deploy, `downgrade/2` on rollback; the table kept by the keeper while its owner is replaced | v11 and its rollback; v9 |
 | a release refused because its table could not be rolled back (no `downgrade/2` clause), rows untouched | v12 |
 | `--requires`: a release naming a rolled-back release is refused before anything loads; naming a live one, accepted | v11 |
 | the CLI contract: `--json` on every `mix hotcode.deploy`, exit 0 when deployed, 4 when refused before loading, 5 when loaded and put back; `mix hotcode.status --json` | every `up`; the veto (4); v4, v5, v12 (5); `ctl.exs restart` |
@@ -111,7 +111,7 @@ the three nodes, and prints the exit code and the result line, as a CI job would
 | 8 | a **new supervisor child** (`Pulse.Census`); first tried during c's maintenance window | **vetoed** at `:plan` by c's `before_deploy` hook; pushed to a and b with a 10 s **deadman** policy and **undone** by it; then deployed: the child is started in each running tree, nothing uses it yet |
 | 9 | the ticker uses the census (ticks count the clients); the TCP feed's **child spec changes** | expand then contract; each node's feed process is **replaced through the holder**, its 2 connections and their counts kept |
 | 10 | a new `Application.start/2` in the **stats application** | pushed with one signature: refused; with two but no `--restart-app`: refused; then **restarted in place**, its counter's state kept, no channel touched |
-| 11 | the feed's **ETS table** gains a byte count per row (`Hotcode.Table`, vsn 2) | the rows are rewritten by `migrate/2` while the feed process is suspended; signed with `--requires` v7 first (refused, exit 4: v7 was rolled back), then v10 |
+| 11 | the feed's **ETS table** gains a byte count per row (`Hotcode.Table`, vsn 2) | the rows are rewritten by `upgrade/2` while the feed process is suspended; signed with `--requires` v7 first (refused, exit 4: v7 was rolled back), then v10 |
 | 12 | the table changes again, with no `downgrade/2` for the new shape | **refused** (exit 5): the rows go back as they were, the feed keeps counting |
 | down | v11 -> v10 -> v9 -> v8 -> v6 -> v3 | the rows downgraded, the stats app restarted again, the feed process swapped back, the census removed, the bump undone |
 | restart | the three VMs stopped and started again | the feed says `bye` to a connection open across the stop; each node comes back on v3 from its store with no deploy; a second checker run then goes down to v1 |
@@ -130,7 +130,7 @@ Found by `pulse`:
    showed up only at rollback time, when the process holding that state had to be killed. The
    loader now runs the downgrade chain on a copy of each migrated state before it commits, and
    refuses the deploy naming the missing clause.
-2. **A `FunctionClauseError` raised inside a matching `migrate/2` clause** (a helper that did
+2. **A `FunctionClauseError` raised inside a matching `upgrade/2` clause** (a helper that did
    not match) was reported as "no such step". It is now a failed step, with its message.
 3. **A failed `code_change` reached the operator as `{:error, {:error, reason}}`** instead of
    the documented `reason`.

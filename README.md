@@ -21,7 +21,7 @@ Hotcode diffs your build against the running node, ships only the modules that c
 loads them atomically.
 
 * **State migrates in place.** A struct that gains a field is rebuilt in every live process. A
-  field that changes meaning gets one `migrate/2` step, so a session counting units moves to
+  field that changes meaning gets one `upgrade/2` step, so a session counting units moves to
   cents without a reconnect.
 * **ETS rows migrate too.** A table made with `Hotcode.Table` is rewritten row by row on deploy
   and survives its owner process being replaced.
@@ -43,8 +43,8 @@ defmodule Cart do
   use Hotcode.Versioned, vsn: 3
 
   # upgrade: vN -> vN+1
-  def migrate(1, s), do: %{items: Enum.map(s.items, &{&1, 0}), total: 0}
-  def migrate(2, s), do: Map.put(s, :currency, "EUR")
+  def upgrade(1, s), do: %{items: Enum.map(s.items, &{&1, 0}), total: 0}
+  def upgrade(2, s), do: Map.put(s, :currency, "EUR")
 
   # downgrade: vN -> vN-1, needed for rollback
   def downgrade(3, s), do: Map.delete(s, :currency)

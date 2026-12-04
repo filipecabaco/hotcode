@@ -465,7 +465,7 @@ Demo checks (the checkers' recordings against when each move happened)
   [ok]   HEALTH: with c's health gate failing, the roll of v6 reached c and stopped; every node it had reached was undone (c, b, a), the cluster stayed on v3, no client saw a failure
   [ok]   DEADMAN: v8 was signed with --auto-rollback-after 10s and pushed to a and b; c, in its maintenance window, gave up pulling after 3 attempts; in :converge nothing was undone after the deadline
   [ok]   DEADMAN: in :auto the coordinator pulse_a undid v8 (1796344412) on pulse_b,pulse_a, laggard pulse_c, 12526 ms after it was applied, with 3 of 3 nodes visible (a strict majority); the cluster is on v6 again and c never answered as v8 before its window ended
-  [ok]   the nodes refused v4 and said why: Pulse.Ticker.migrate(1, state) raised: invalid Unix time 1796344331229
+  [ok]   the nodes refused v4 and said why: Pulse.Ticker.upgrade(1, state) raised: invalid Unix time 1796344331229
   [ok]   the nodes refused v5 and said why: refused, it could not be rolled back: Pulse.Ticker has no downgrade(2, _) clause: add one so this deploy can be rolled back
   [ok]   every failure the checker saw (9049) happened while v7 was live, none outside it (0)
   [ok]   the regression showed both bugs: wrong checksums (4927) and skipped ticks (4122)
@@ -479,7 +479,7 @@ Demo checks (the checkers' recordings against when each move happened)
   [ok]   SWAPPING?: each replaced feed process ran terminate/2 in both swaps with swapping?() true and closed none of its 2 connections; on the real shutdown before the restart it said bye: a connection open across the stop got "bye" and was closed by the node
   [ok]   TWO SIGNERS: v10 pushed with one signature was refused (insufficient_signatures), with two but without --restart-app it was refused (application_callback), then rolled across the nodes
   [ok]   APP RESTART: each node's stats application's start/2 generations went a 1 -> 2 -> 1, b 1 -> 2 -> 1, c 1 -> 2 -> 1 (restarted in place by v10 and by its rollback), the counters went 0 -> 99677: never back, one per answer
-  [ok]   TABLE: v11 rewrote each node's feed table rows v1 -> v2 through migrate/2 and its rollback took them back through downgrade/2, 2 rows each time, while their connections kept counting
+  [ok]   TABLE: v11 rewrote each node's feed table rows v1 -> v2 through upgrade/2 and its rollback took them back through downgrade/2, 2 rows each time, while their connections kept counting
   [ok]   TABLE: the nodes refused v12 and said why: table :pulse_feed could not be rolled back after this migration (table :pulse_feed: no downgrade(3, _) clause matches the row {#Port<0.33>, 16836, 9592, 0}): add the downgrade clause; the rows stayed on v2
   [ok]   REQUIRES: v11 signed with --requires naming v7's rolled-back patch was refused before anything was loaded (requires_not_applied, exit 4); naming v10's live patch it was deployed
   [ok]   CLI: every mix hotcode.deploy --json ended with a JSON line and the exit code CI reads: 6 deployed (["exit 0, ok true, status deployed, 3 node(s)"]), the vetoed one ["exit 4, ok false, error.kind refused (exit_code 4)"], the refused v4, v5 and v12 ["exit 5, ok false, error.kind failed (exit_code 5)"]
@@ -1440,7 +1440,7 @@ defmodule Pulse.Ticker do
   # THE BUG: from_unix!/1 takes SECONDS, so on the live ticker this raises "invalid Unix
   # time". The node must refuse the release and put everything back.
   @impl true
-  def migrate(1, s),
+  def upgrade(1, s),
     do: s |> Map.delete(:started) |> Map.put(:since, DateTime.from_unix!(s.started))
 
   @impl true
@@ -1466,7 +1466,7 @@ end
 The migration is fixed, but the `downgrade(2, state)` clause was forgotten. Deployed, it would
 work, and the day you needed to roll it back the rollback would fail and the ticker would have
 to be killed. The node finds out at deploy time instead: before it migrates a process it runs
-the migrate chain and then the downgrade chain on a copy of the state, and refuses the release
+the upgrade chain and then the downgrade chain on a copy of the state, and refuses the release
 when a step is missing or raises.
 
 ```elixir
@@ -1489,7 +1489,7 @@ defmodule Pulse.Ticker do
 
   # v5: the migration is fixed (the unit is milliseconds) ...
   @impl true
-  def migrate(1, s),
+  def upgrade(1, s),
     do:
       s
       |> Map.delete(:started)
@@ -1599,7 +1599,7 @@ defmodule Pulse.Ticker do
 
   # v7: the uptime of v4/v5, done right: both directions
   @impl true
-  def migrate(1, s),
+  def upgrade(1, s),
     do:
       s
       |> Map.delete(:started)
@@ -1904,14 +1904,14 @@ defmodule Pulse.Feed.Lines do
   writer.
 
   v11: a row also counts the bytes the connection has sent, `{socket, lines, bytes}`. The
-  deploy rewrites every row through `migrate/2` while `Pulse.Feed` (changed in the same patch)
+  deploy rewrites every row through `upgrade/2` while `Pulse.Feed` (changed in the same patch)
   is suspended; a rollback runs `downgrade/2` first, then loads the old code.
   """
   use Hotcode.Table, vsn: 2, name: :pulse_feed
 
   # the bytes sent before this release were not counted: they start at 0
   @impl true
-  def migrate(1, {socket, lines}), do: {socket, lines, 0}
+  def upgrade(1, {socket, lines}), do: {socket, lines, 0}
 
   @impl true
   def downgrade(2, {socket, lines, _bytes}), do: {socket, lines}
@@ -1932,7 +1932,7 @@ end
 ```
 
 The node loads the new code with the feed process suspended (its module changed), copies the
-rows, runs each through `migrate(1, row)`, runs a sample of the results back through
+rows, runs each through `upgrade(1, row)`, runs a sample of the results back through
 `downgrade(2, row)` to prove the deploy can be undone, then replaces the rows. The feed resumes on
 the new shape and its connections (2 per node) keep counting from where they were. The rollback runs
 `downgrade(2, row)` from the v11 module before the old code is loaded. The deploy report does not
@@ -1966,7 +1966,7 @@ cluster head now v11 (3580 ms: build the patch, sign, send, apply)
 
 ### v12: a table change that could not be rolled back, refused
 
-v12 adds a last-seen time to each row, `{socket, lines, bytes, last_at}`, with `migrate(2, row)`
+v12 adds a last-seen time to each row, `{socket, lines, bytes, last_at}`, with `upgrade(2, row)`
 but no `downgrade(3, row)`:
 
 ```elixir
@@ -1981,8 +1981,8 @@ defmodule Pulse.Feed.Lines do
   use Hotcode.Table, vsn: 3, name: :pulse_feed
 
   @impl true
-  def migrate(1, {socket, lines}), do: {socket, lines, 0}
-  def migrate(2, {socket, lines, bytes}), do: {socket, lines, bytes, 0}
+  def upgrade(1, {socket, lines}), do: {socket, lines, 0}
+  def upgrade(2, {socket, lines, bytes}), do: {socket, lines, bytes, 0}
 
   # THE MISTAKE: downgrade(3, _) was forgotten, so this release could not be rolled back. The
   # node migrates the rows, runs a sample back down the chain, finds no clause, puts the rows

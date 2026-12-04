@@ -176,23 +176,23 @@ defmodule HotcodeTest do
       assert_untouched(l, a, conns)
     end
 
-    test "a release with no migrate clause for the running version is refused" do
+    test "a release with no upgrade clause for the running version is refused" do
       {l, a, conns} = two_sessions()
 
-      assert {:error, {:migration_failed, info}} = Loader.deploy(unpack!(bundles().v2_nomigrate))
-      assert info.reason == {:no_step, :migrate, 1}
-      assert info.message == "Demo.Session has no migrate(1, _) clause matching the live state"
+      assert {:error, {:migration_failed, info}} = Loader.deploy(unpack!(bundles().v2_noupgrade))
+      assert info.reason == {:no_step, :upgrade, 1}
+      assert info.message == "Demo.Session has no upgrade(1, _) clause matching the live state"
       assert info.killed == [] and info.code_restored
       assert_untouched(l, a, conns)
     end
 
-    test "a FunctionClauseError raised INSIDE a migrate clause is a failed step, not a missing one" do
+    test "a FunctionClauseError raised INSIDE an upgrade clause is a failed step, not a missing one" do
       {l, a, conns} = two_sessions()
 
       assert {:error, {:migration_failed, info}} = Loader.deploy(unpack!(bundles().v2_inner))
-      assert {:step_failed, :migrate, 1, message} = info.reason
+      assert {:step_failed, :upgrade, 1, message} = info.reason
       assert message =~ "no function clause matching in Demo.Session.history/1"
-      assert info.message =~ "Demo.Session.migrate(1, state) raised"
+      assert info.message =~ "Demo.Session.upgrade(1, state) raised"
       assert info.killed == [] and info.code_restored
       assert_untouched(l, a, conns)
     end

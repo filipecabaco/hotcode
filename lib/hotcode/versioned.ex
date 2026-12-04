@@ -7,16 +7,16 @@ defmodule Hotcode.Versioned do
         use Hotcode.Versioned, vsn: 3
 
         # upgrade: vN -> vN+1 (one step per clause)
-        def migrate(1, state), do: Map.put(state, :history, [])
-        def migrate(2, state), do: Map.put(state, :started_at, 0)
+        def upgrade(1, state), do: Map.put(state, :history, [])
+        def upgrade(2, state), do: Map.put(state, :started_at, 0)
 
         # downgrade: vN -> vN-1 (needed for rollback)
         def downgrade(3, state), do: Map.delete(state, :started_at)
         def downgrade(2, state), do: Map.delete(state, :history)
       end
 
-  `code_change/3` is generated. Deploying v1 -> v3 runs `migrate(1)` then
-  `migrate(2)`. Rolling back v3 -> v1 runs `downgrade(3)` then `downgrade(2)`.
+  `code_change/3` is generated. Deploying v1 -> v3 runs `upgrade(1)` then
+  `upgrade(2)`. Rolling back v3 -> v1 runs `downgrade(3)` then `downgrade(2)`.
   A missing clause is an error, which makes `Hotcode.Loader` abort and roll back
   instead of leaving a process with a state its code does not understand.
 
@@ -28,9 +28,9 @@ defmodule Hotcode.Versioned do
   the old code back. `Hotcode.Loader` does that ordering for you.
   """
 
-  @callback migrate(from :: pos_integer(), state :: term()) :: term()
+  @callback upgrade(from :: pos_integer(), state :: term()) :: term()
   @callback downgrade(from :: pos_integer(), state :: term()) :: term()
-  @optional_callbacks migrate: 2, downgrade: 2
+  @optional_callbacks upgrade: 2, downgrade: 2
 
   defmacro __using__(opts) do
     vsn = Keyword.fetch!(opts, :vsn)
@@ -56,7 +56,7 @@ defmodule Hotcode.Versioned do
 
   def code_change(mod, new, old, state, _extra)
       when is_integer(old) and old < new do
-    run(mod, :migrate, Enum.to_list(old..(new - 1)//1), state)
+    run(mod, :upgrade, Enum.to_list(old..(new - 1)//1), state)
   end
 
   def code_change(mod, new, {:down, target}, state, _extra)
@@ -87,7 +87,7 @@ defmodule Hotcode.Versioned do
 
   # "No clause of mod.fun/2 matched THIS step" only when the call that failed is the very one
   # made above. A FunctionClauseError raised further down, inside a clause that did match
-  # (a helper, `Map.fetch!`, a nested `migrate` call with another step), is a broken step.
+  # (a helper, `Map.fetch!`, a nested `upgrade` call with another step), is a broken step.
   defp no_clause?(
          %FunctionClauseError{module: mod, function: fun, arity: 2},
          stack,
@@ -101,12 +101,12 @@ defmodule Hotcode.Versioned do
 
   @doc """
   Proves, without touching the process, that a state migrated from `old` to `new` can be
-  brought back: runs the `migrate/2` chain and then the `downgrade/2` chain on `state` (a
+  brought back: runs the `upgrade/2` chain and then the `downgrade/2` chain on `state` (a
   copy: nothing is written back). `Hotcode.Loader` calls it for every process before it
   migrates the real state, so a release that could not be rolled back is refused up front.
 
   Returns `:ok`, or `{:error, reason}` when the downgrade chain is missing a clause or raises.
-  A failing `migrate/2` is not reported here: the real migration reports it.
+  A failing `upgrade/2` is not reported here: the real migration reports it.
   """
   def check_downgrade(mod, new, old, state)
       when is_integer(old) and is_integer(new) and old < new do
@@ -122,13 +122,13 @@ defmodule Hotcode.Versioned do
 
   def check_downgrade(_mod, _new, _old, _state), do: :ok
 
-  @doc "A sentence for an operator: what is wrong with a module's migrate/downgrade chain."
+  @doc "A sentence for an operator: what is wrong with a module's upgrade/downgrade chain."
   def describe(mod, {:no_step, :downgrade, step}),
     do:
       "#{inspect(mod)} has no downgrade(#{step}, _) clause: add one so this deploy can be rolled back"
 
-  def describe(mod, {:no_step, :migrate, step}),
-    do: "#{inspect(mod)} has no migrate(#{step}, _) clause matching the live state"
+  def describe(mod, {:no_step, :upgrade, step}),
+    do: "#{inspect(mod)} has no upgrade(#{step}, _) clause matching the live state"
 
   def describe(mod, {:step_failed, fun, step, message}),
     do: "#{inspect(mod)}.#{fun}(#{step}, state) raised: #{message}"

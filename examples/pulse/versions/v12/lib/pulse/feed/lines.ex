@@ -8,8 +8,8 @@ defmodule Pulse.Feed.Lines do
   use Hotcode.Table, vsn: 3, name: :pulse_feed
 
   @impl true
-  def migrate(1, {socket, lines}), do: {socket, lines, 0}
-  def migrate(2, {socket, lines, bytes}), do: {socket, lines, bytes, 0}
+  def upgrade(1, {socket, lines}), do: {socket, lines, 0}
+  def upgrade(2, {socket, lines, bytes}), do: {socket, lines, bytes, 0}
 
   # THE MISTAKE: downgrade(3, _) was forgotten, so this release could not be rolled back. The
   # node migrates the rows, runs a sample back down the chain, finds no clause, puts the rows

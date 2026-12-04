@@ -74,8 +74,8 @@ defmodule Cart do
   use Hotcode.Versioned, vsn: 3
 
   # upgrade: vN -> vN+1
-  def migrate(1, s), do: %{items: Enum.map(s.items, &{&1, 0}), total: 0}   # names become {name, cents}
-  def migrate(2, s), do: Map.put(s, :currency, "EUR")
+  def upgrade(1, s), do: %{items: Enum.map(s.items, &{&1, 0}), total: 0}   # names become {name, cents}
+  def upgrade(2, s), do: Map.put(s, :currency, "EUR")
 
   # downgrade: vN -> vN-1, needed for rollback
   def downgrade(3, s), do: Map.delete(s, :currency)
@@ -83,36 +83,36 @@ defmodule Cart do
 end
 ```
 
-`code_change/3` is generated. Deploying v1 → v3 runs `migrate(1)` then `migrate(2)`.
+`code_change/3` is generated. Deploying v1 → v3 runs `upgrade(1)` then `upgrade(2)`.
 Rolling back v3 → v1 runs `downgrade(3)` then `downgrade(2)`. A release that changes the
 module's code but not its `vsn` needs no step in either direction: the state is left as it is
 (`examples/pulse` v9 changes its ticker that way, and rolls it back).
 
 Rules the macro enforces:
 
-* **A missing step is an error.** If no `migrate(2, _)` clause matches and a process is at v2,
+* **A missing step is an error.** If no `upgrade(2, _)` clause matches and a process is at v2,
   the deploy aborts and everything is undone, instead of running new code on a state it does
-  not understand. It is reported as `{:no_step, :migrate, 2}`.
-* **A step that raises is an error**, reported as `{:step_failed, :migrate, 2, message}`. That
+  not understand. It is reported as `{:no_step, :upgrade, 2}`.
+* **A step that raises is an error**, reported as `{:step_failed, :upgrade, 2, message}`. That
   includes a `FunctionClauseError` raised *inside* a clause that matched (a helper that did not
-  match, say): only a call to `migrate/2` itself with no clause for the step is `:no_step`.
+  match, say): only a call to `upgrade/2` itself with no clause for the step is `:no_step`.
 * **A release that could not be rolled back is refused, before it is loaded.** While the
   process is suspended and the old code is still the only code loaded, the loader runs the
-  new `migrate/2` chain and then the `downgrade/2` chain on a copy of the process's state (with
+  new `upgrade/2` chain and then the `downgrade/2` chain on a copy of the process's state (with
   its structs already in the new shape, exactly what a rollback would see), from a copy of the
-  new module loaded under another name. If a migrate or downgrade step is missing or raises,
+  new module loaded under another name. If an upgrade or downgrade step is missing or raises,
   the deploy is refused before the release is loaded (`loaded: false` in the error),
   with `{:cannot_roll_back, {:no_step, :downgrade, 3}}` and a message such as
   *"MyApp.Cart has no downgrade(3, _) clause: add one so this deploy can be rolled back"*.
   Without this check you would find out at rollback time, when the process would have to be
-  killed. This means **`migrate/2` and `downgrade/2` must be pure functions of the state**: the
+  killed. This means **`upgrade/2` and `downgrade/2` must be pure functions of the state**: the
   loader calls them once more on a copy, outside the process, and throws the result away.
 * **Only forward jumps and explicit downgrades.** Deploying an older version over a newer one
   by plain deploy is refused; use rollback.
 
 Every migration failure carries a `message` next to its `reason`, naming the module, the
 function and the step, and `mix hotcode.deploy` prints it in full. `examples/pulse` shows two
-refusals: v4 (`migrate/2` raises on the live state) and v5 (no `downgrade(2, _)` clause).
+refusals: v4 (`upgrade/2` raises on the live state) and v5 (no `downgrade(2, _)` clause).
 
 ### Why `downgrade` lives in the *newer* module
 
@@ -170,7 +170,7 @@ defmodule MyApp.Consumer do
   def init(:ok), do: {:consumer, %{seen: 0, last: nil}}
   def handle_events(events, _from, s), do: {:noreply, [], %{s | seen: s.seen + length(events)}}
 
-  def migrate(1, s), do: Map.put(s, :last, nil)
+  def upgrade(1, s), do: Map.put(s, :last, nil)
   def downgrade(2, s), do: Map.delete(s, :last)
 
   # GenStage.code_change/3 calls this with your state, not GenStage's
@@ -208,7 +208,7 @@ struct-migrated (its user module is unknown), with a warning.
   (`&Mod.fun/1`). Hotcode does not see them: *lingering* code means a process still **running**
   the old version (a loop that never made a remote call), not a fun that points at it. The
   [Credo rules](static-analysis.md) find the common cases in your source.
-* **Test your migrations.** A `migrate/2` is a pure function. Test each step and the chain,
+* **Test your migrations.** An `upgrade/2` is a pure function. Test each step and the chain,
   including `downgrade`, with ordinary unit tests or property tests.
 
 ## ETS tables
@@ -223,8 +223,8 @@ refused.
 defmodule MyApp.Sessions do
   use Hotcode.Table, vsn: 3, name: :sessions   # a public, named :set by default
 
-  def migrate(1, {id, user}), do: {id, user, %{}}
-  def migrate(2, {id, user, meta}), do: {id, user, Map.put(meta, :seen, 0)}
+  def upgrade(1, {id, user}), do: {id, user, %{}}
+  def upgrade(2, {id, user, meta}), do: {id, user, Map.put(meta, :seen, 0)}
 
   def downgrade(3, {id, user, meta}), do: {id, user, Map.delete(meta, :seen)}
   def downgrade(2, {id, user, _meta}), do: {id, user}

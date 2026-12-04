@@ -146,20 +146,20 @@ defmodule Hotcode.RefuseBeforeLoadTest do
 
       assert {:error, {:migration_failed, info}} = result
       assert info.loaded == false
-      assert {:step_failed, :migrate, 1, "cannot migrate a session with count 2"} = info.reason
+      assert {:step_failed, :upgrade, 1, "cannot migrate a session with count 2"} = info.reason
       assert {_pid, Demo.Session} = info.failed
       assert demo_loads(loaded) == []
       assert ask(a, "get") == "count=1"
     end
 
-    test "an exception inside a migrate clause names the real module, not the check's copy" do
+    test "an exception inside an upgrade clause names the real module, not the check's copy" do
       sessions()
 
       {result, loaded} = loads_during(fn -> Loader.deploy(unpack!(bundles().v2_inner)) end)
 
       assert {:error, {:migration_failed, info}} = result
       assert info.loaded == false
-      assert {:step_failed, :migrate, 1, message} = info.reason
+      assert {:step_failed, :upgrade, 1, message} = info.reason
       assert message =~ "no function clause matching in Demo.Session.history/1"
       refute message =~ "shadow"
       assert demo_loads(loaded) == []

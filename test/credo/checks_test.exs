@@ -506,13 +506,13 @@ defmodule Hotcode.Credo.ChecksTest do
   end
 
   describe "VersionedChain" do
-    test "flags every missing migrate and downgrade step" do
+    test "flags every missing upgrade and downgrade step" do
       """
       defmodule Counter do
         use Hotcode.Versioned, vsn: 4
 
-        def migrate(1, s), do: s
-        def migrate(3, s), do: s
+        def upgrade(1, s), do: s
+        def upgrade(3, s), do: s
 
         def downgrade(4, s), do: s
       end
@@ -521,7 +521,7 @@ defmodule Hotcode.Credo.ChecksTest do
       |> run_check(VersionedChain)
       |> assert_issues(fn issues ->
         triggers = issues |> Enum.map(& &1.trigger) |> Enum.sort()
-        assert triggers == ["downgrade(2, state)", "downgrade(3, state)", "migrate(2, state)"]
+        assert triggers == ["downgrade(2, state)", "downgrade(3, state)", "upgrade(2, state)"]
       end)
     end
 
@@ -530,8 +530,8 @@ defmodule Hotcode.Credo.ChecksTest do
       defmodule Counter do
         use Hotcode.Versioned, vsn: 3
 
-        def migrate(1, s), do: s
-        def migrate(n, s) when n == 2, do: s
+        def upgrade(1, s), do: s
+        def upgrade(n, s) when n == 2, do: s
         def downgrade(3, s), do: s
         def downgrade(2, s), do: s
       end
@@ -545,7 +545,7 @@ defmodule Hotcode.Credo.ChecksTest do
       """
       defmodule Counter do
         use Hotcode.Versioned, vsn: 5
-        def migrate(_from, s), do: s
+        def upgrade(_from, s), do: s
         def downgrade(_from, s), do: s
       end
       """
@@ -558,7 +558,7 @@ defmodule Hotcode.Credo.ChecksTest do
       """
       defmodule A.V2 do
         use Hotcode.Versioned, vsn: 2
-        def migrate(1, s), do: s
+        def upgrade(1, s), do: s
         def downgrade(2, s), do: s
       end
 
@@ -579,7 +579,7 @@ defmodule Hotcode.Credo.ChecksTest do
 
       defmodule Plain do
         use GenServer
-        def migrate(1, s), do: s
+        def upgrade(1, s), do: s
       end
       """
       |> to_source_file()
