@@ -18,6 +18,22 @@ Requirements: Elixir 1.17+, OTP 26+, `openssl` on the `PATH` (for the TLS
 tests), and `epmd` reachable (the cluster tests start distributed nodes; they are skipped
 automatically if distribution cannot start).
 
+### Git hooks
+
+Install the hooks once per clone:
+
+```
+elixir scripts/install_hooks.exs
+```
+
+`pre-commit` checks that the staged Elixir files are formatted, that the project compiles
+without warnings and passes `mix hotcode.check --strict` when `lib/` or `test/support/` changed,
+and that no private key, `.env` file or crash dump is staged. `pre-push` runs
+`mix format --check-formatted` on the committed tree with Elixir 1.17 in docker, because the
+formatter's output differs between Elixir versions and CI runs 1.17 (it is skipped with a
+warning when docker is not running). Skip either once with `--no-verify` or
+`HOTCODE_SKIP_HOOKS=1`.
+
 The CI matrix (Elixir 1.17 / OTP 26 up to Elixir 1.20 / OTP 29, `.github/workflows/ci.yml`) runs
 locally in docker with `elixir scripts/matrix.exs` (all pairs) or `elixir scripts/matrix.exs
 1.17:26 1.20:29` (chosen ones); logs land in `/tmp/hotcode_matrix/`.

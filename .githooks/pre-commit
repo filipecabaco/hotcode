@@ -1,0 +1,104 @@
+#!/usr/bin/env elixir
+# Pre-commit hook: the quick checks CI would otherwise fail on.
+#
+#   - staged Elixir files are formatted (`mix format --check-formatted <files>`)
+#   - when lib/ or test/ changed: the project compiles without warnings and the Hotcode Credo
+#     rules pass (`mix hotcode.check --strict`)
+#   - no private key, `.env` file or crash dump is staged
+#
+# Install once per clone:  elixir scripts/install_hooks.exs
+# Skip for one commit:     git commit --no-verify   (or HOTCODE_SKIP_HOOKS=1)
+#
+# The Elixir 1.17 formatter check, which differs from newer versions, runs in the pre-push hook.
+
+defmodule PreCommit do
+  def run do
+    if System.get_env("HOTCODE_SKIP_HOOKS") in ["1", "true"] do
+      IO.puts("pre-commit: skipped (HOTCODE_SKIP_HOOKS)")
+      System.halt(0)
+    end
+
+    root = git(["rev-parse", "--show-toplevel"]) |> hd()
+    File.cd!(root)
+
+    staged = git(["diff", "--cached", "--name-only", "--diff-filter=ACMR"])
+
+    if staged == [], do: System.halt(0)
+
+    failures =
+      [] ++
+        forbidden_files(staged) ++
+        format_failures(staged) ++
+        build_failures(staged)
+
+    case failures do
+      [] ->
+        IO.puts("pre-commit: ok")
+
+      list ->
+        IO.puts(:stderr, "\npre-commit: #{length(list)} problem(s)")
+        Enum.each(list, &IO.puts(:stderr, "  - " <> &1))
+        IO.puts(:stderr, "\nFix them, or commit anyway with `git commit --no-verify`.")
+        System.halt(1)
+    end
+  end
+
+  defp forbidden_files(staged) do
+    for f <- staged,
+        base = Path.basename(f),
+        String.ends_with?(base, ".key") or base == ".env" or String.starts_with?(base, ".env.") or
+          base == "erl_crash.dump",
+        do: "#{f} must not be committed (private key, environment file or crash dump)"
+  end
+
+  defp format_failures(staged) do
+    files =
+      Enum.filter(staged, fn f ->
+        Path.extname(f) in [".ex", ".exs"] and File.regular?(f)
+      end)
+
+    if files == [] do
+      []
+    else
+      IO.puts("pre-commit: checking the format of #{length(files)} file(s)")
+
+      case mix(["format", "--check-formatted" | files]) do
+        0 -> []
+        _ -> ["mix format --check-formatted failed: run `mix format #{Enum.join(files, " ")}`"]
+      end
+    end
+  end
+
+  defp build_failures(staged) do
+    if Enum.any?(staged, &(String.starts_with?(&1, ["lib/", "test/support/"]) or &1 == "mix.exs")) do
+      IO.puts("pre-commit: compiling (warnings are errors)")
+
+      case mix(["compile", "--warnings-as-errors"]) do
+        0 ->
+          IO.puts("pre-commit: Hotcode Credo rules")
+
+          case mix(["hotcode.check", "--strict"]) do
+            0 -> []
+            _ -> ["mix hotcode.check --strict reported findings"]
+          end
+
+        _ ->
+          ["mix compile --warnings-as-errors failed"]
+      end
+    else
+      []
+    end
+  end
+
+  defp mix(args) do
+    {_, status} = System.cmd("mix", args, into: IO.stream(:stdio, :line), stderr_to_stdout: true)
+    status
+  end
+
+  defp git(args) do
+    {out, 0} = System.cmd("git", args)
+    String.split(out, "\n", trim: true)
+  end
+end
+
+PreCommit.run()

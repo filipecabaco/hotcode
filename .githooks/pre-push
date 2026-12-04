@@ -1,0 +1,77 @@
+#!/usr/bin/env elixir
+# Pre-push hook: the format check on the oldest Elixir that CI runs (1.17), on the committed
+# tree. The formatter output differs between Elixir versions, so a tree that is clean on your
+# Elixir can still fail CI on 1.17.
+#
+# Needs docker. Without it the check is skipped with a warning. It takes a minute or two.
+# Skip for one push: git push --no-verify (or HOTCODE_SKIP_HOOKS=1).
+#
+# Install once per clone:  elixir scripts/install_hooks.exs
+
+defmodule PrePush do
+  @image "elixir:1.17-otp-26"
+
+  def run do
+    if System.get_env("HOTCODE_SKIP_HOOKS") in ["1", "true"] do
+      IO.puts("pre-push: skipped (HOTCODE_SKIP_HOOKS)")
+      System.halt(0)
+    end
+
+    # a push that only deletes refs has nothing to check
+    if System.find_executable("docker") == nil do
+      IO.puts(:stderr, "pre-push: docker not found, skipping the Elixir 1.17 format check")
+      System.halt(0)
+    end
+
+    {_, info} = System.cmd("docker", ["info"], stderr_to_stdout: true)
+
+    unless info == 0 do
+      IO.puts(:stderr, "pre-push: docker is not running, skipping the Elixir 1.17 format check")
+      System.halt(0)
+    end
+
+    {root, 0} = System.cmd("git", ["rev-parse", "--show-toplevel"])
+    root = String.trim(root)
+    dir = Path.join(System.tmp_dir!(), "hotcode_prepush_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+
+    try do
+      # what is committed, not the working tree
+      {_, 0} =
+        System.cmd("sh", ["-c", "git -C #{sh(root)} archive HEAD | tar -x -C #{sh(dir)}"])
+
+      IO.puts("pre-push: mix format --check-formatted on #{@image}")
+
+      script =
+        "mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null && " <>
+          "mix deps.get >/dev/null 2>&1; mix format --check-formatted"
+
+      {_, status} =
+        System.cmd(
+          "docker",
+          ["run", "--rm", "-v", "#{dir}:/work", "-w", "/work", @image, "sh", "-c", script],
+          into: IO.stream(:stdio, :line),
+          stderr_to_stdout: true
+        )
+
+      if status != 0 do
+        IO.puts(:stderr, """
+
+        pre-push: the committed tree is not formatted for Elixir 1.17 (the diff is above).
+        Run the formatter with 1.17 (for example in the same container), commit the result,
+        or push anyway with `git push --no-verify`.
+        """)
+
+        System.halt(1)
+      else
+        IO.puts("pre-push: ok")
+      end
+    after
+      File.rm_rf(dir)
+    end
+  end
+
+  defp sh(path), do: "'" <> String.replace(path, "'", "'\\''") <> "'"
+end
+
+PrePush.run()
