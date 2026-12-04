@@ -11,6 +11,9 @@ and not yet run against a production fleet.
 
 ### Added
 
+- Documentation: a shorter README, with the detail moved to three new guides:
+  [Features and support](docs/guides/features.md),
+  [A change, step by step](docs/guides/walkthrough.md) and [Limits](docs/guides/limits.md).
 - Testing helpers, `Hotcode.Test`. `use Hotcode.Test` replaces `use ExUnit.Case` and refuses
   `async: true`. It resets the loader and allows unsigned deploys for the test. Afterwards, even
   after a test that raised, it gives every replaced module its original binary back, unloads what
@@ -130,7 +133,7 @@ and not yet run against a production fleet.
 - Struct migration reaches every process that holds the struct, not only those of changed
   modules. Processes running code under `allowed_prefixes` are found by inspecting their state,
   so LiveViews and holders of dependency structs need no configuration.
-- Examples (`examples/`), guides (`docs/guides/`), and a test suite of about 506 tests and 6
+- Examples (`examples/`), guides (`docs/guides/`), and a test suite of 521 tests and 6
   doctests (with `HOTCODE_REQUIRE_CLUSTER=1`), including real `:peer` nodes, TLS, live sockets,
   fault injection and about 40 end-to-end tests that drive real OS processes and the real mix
   tasks. `examples/pulse` runs Phoenix Channels, Ecto/Postgres, Rust NIFs, a raw TCP feed and a
@@ -219,6 +222,6 @@ fix. See [SECURITY.md](SECURITY.md).
 
 ### Known limits
 
-See the [README](https://github.com/filipecabaco/hotcode#limits). In particular, leave
+See [Limits](docs/guides/limits.md). In particular, leave
 `allow_app_restart` empty until in-place restarts have been tried against your real application
 tree.

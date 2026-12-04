@@ -5,9 +5,10 @@ rule. It assumes you ship with `mix release` (or run `mix run` in development) a
 Elixir 1.17+ (on 1.17, add `{:jason, "~> 1.4"}` to your deps: the `JSON` module arrived in 1.18).
 
 If you would rather watch it work first, run the [examples](../../examples/README.md):
-`elixir examples/pulse/demo.exs` moves a real node through ten versions and back and restarts
-it, while a checker proves nothing broke (a few minutes, the first time: it builds Rust and fetches
-dependencies).
+`elixir examples/pulse/demo.exs` moves a three-node cluster through eleven new versions and back
+and restarts it, while a checker proves nothing broke (about 4 minutes warm; longer the first
+time: it builds Rust and fetches dependencies). For one change followed from code to deploy to
+rollback, read [A change, step by step](walkthrough.md).
 
 ## How the pieces fit
 
@@ -26,6 +27,10 @@ Two roles, two sets of secrets:
   whether it will *accept* a signed patch at all. It cannot create one.
 
 ## 1. Add the dependency
+
+Hotcode is not on Hex yet. Until it is, use a path or git dependency, for example
+`{:hotcode, path: "../hotcode"}` or `{:hotcode, github: "filipecabaco/hotcode"}`, in place of
+`{:hotcode, "~> 0.1"}` below; `mix igniter.install hotcode` applies once it is published.
 
 **With [Igniter](https://hex.pm/packages/igniter):** one command adds the dependency and writes the
 node's configuration (`audience`, `allowed_prefixes` from your module prefix, `store_dir`,

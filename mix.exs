@@ -80,7 +80,10 @@ defmodule Hotcode.MixProject do
       source_ref: "main",
       extras: [
         "README.md": [title: "Overview", filename: "readme"],
+        "docs/guides/features.md": [title: "Features and support", filename: "features"],
+        "docs/guides/walkthrough.md": [title: "A change, step by step", filename: "walkthrough"],
         "docs/guides/getting-started.md": [filename: "getting-started"],
+        "docs/guides/limits.md": [title: "Limits", filename: "limits"],
         "docs/guides/how-it-works.md": [filename: "how-it-works"],
         "docs/guides/security.md": [title: "Security", filename: "security"],
         "docs/guides/state-migration.md": [filename: "state-migration"],

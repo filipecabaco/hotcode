@@ -7,6 +7,14 @@ running code is made by signatures from people, never by network position.
 The question this guide answers is: *who can make a node load code, and what stops everyone
 else?*
 
+In short: a node loads code only for the holders of the private keys it trusts, for one specific
+patch, once, for one environment, within 15 minutes. The node holds no secret, so a compromised
+server cannot create a deploy. The HTTP endpoint authenticates every request, reads included,
+over a single-use challenge before it reads the body, and answers every failure with the same
+`401`. Persisted patches are stored as signed envelopes and re-verified at boot. Every attempt is
+audited. Not protected: the Erlang distribution cookie (it already grants full access), a
+compromised signer's machine, and a malicious patch its signers approved.
+
 ## Threat model
 
 **What an attacker may be:**
