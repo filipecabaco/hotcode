@@ -231,7 +231,7 @@ defmodule Tui.Driver do
             t0 = System.os_time(:millisecond)
             {out, status} = ctl(ui, args, i)
             t1 = System.os_time(:millisecond)
-            refused? = out =~ "REFUSED" or out =~ "VETOED"
+            refused? = out =~ "REFUSED" or out =~ "VETOED" or out =~ "UNDONE"
 
             send(
               ui,
@@ -653,7 +653,7 @@ defmodule Tui.Dash do
     ~H"""
     <box class="w-screen">
       <box class="px-1 font-bold">
-        PULSE  hot code upgrades under load    node answers as [{@key}]    {@st.phase}    {@clock}
+        PULSE  three nodes, hot code upgrades under load    most clients on [{@key}]    {@st.phase}    {@clock}
       </box>
       <box :if={@verdict_text} class={"border px-1 " <> if(@verdict_ok?, do: "border-success", else: "border-error")}>
         <box class={"font-bold " <> if(@verdict_ok?, do: "text-success", else: "text-error")}>VERDICT  {@verdict_text}</box>

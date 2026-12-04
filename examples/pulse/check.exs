@@ -1,43 +1,50 @@
 #!/usr/bin/env elixir
 #
 # The BENCH AND LIVENESS CHECKER. A separate OS process that knows nothing about Hotcode: a
-# crowd of ordinary Phoenix Channels clients and raw TCP clients that check every answer they
-# get by themselves.
+# crowd of ordinary Phoenix Channels clients and raw TCP clients, spread over the three nodes of
+# the cluster, that check every answer they get by themselves.
 #
 #   elixir check.exs                  run until Ctrl-C (or q), then print the tables and a verdict
 #   elixir check.exs --duration 60    stop by itself after 60 s
 #
-# Options: --port 4043  --clients 16 (long-lived)  --fresh 2 (loops of brand-new clients)
-#          --feed-port 4044  --feeds 4 (long-lived TCP feed connections, 0: none)
+# Options: --node a:4043:4044 (TAG:WEBSOCKET:FEED, repeat it; default: the nodes `ctl.exs start`
+#          started, or a single node on 4043/4044)
+#          --clients 6 (long-lived, per node)  --fresh 1 (loops of brand-new clients, per node)
+#          --feeds 2 (long-lived TCP feed connections, per node, 0: none)
 #          --pg-port P (default: the one `ctl.exs start` chose)  --no-pg
-#          --expect-bad 7 (the deliberate regression)  --refused 4,5,12 (releases the node refuses)
+#          --expect-bad 7 (the deliberate regression)  --refused 4,5,12 (releases the nodes refuse)
 #          --converge-ms 2000  --stop FILE  --out FILE (JSON lines)  --quiet
 #
 # The whole time it:
 #
-#   * holds --clients websockets open, each joined ONCE to room:lobby, each sending "inc" every
-#     20-40 ms on that same channel (and the Phoenix heartbeat);
-#   * opens brand-new clients continuously: connect, join, one "inc", leave;
+#   * holds --clients websockets open to EACH node, each joined ONCE to room:lobby, each sending
+#     "inc" every 20-40 ms on that same channel (and the Phoenix heartbeat);
+#   * opens brand-new clients on each node continuously: connect, join, one "inc", leave;
 #   * reads every reply in whatever FORMAT it comes (the format changes between versions:
 #       v1  {"n": 7, "ck": 123}
 #       v2  {"v": 2, "count": 7, "ck": 123, "prev": 456}
 #       v3  {"v": 3, "count": 7, "checksum": {"value": 123, "nif": 2}, "prev": 456}
 #     ) and verifies it: the count rose by exactly one, the checksum is FNV-1a of "pulse-N"
 #     (recomputed here), `prev` is the checksum this client got last time;
-#   * verifies every broadcast tick: its sequence number advances by exactly one, the stats
-#     application's `served` never goes backwards, and (v9 on) the number of joined clients it
-#     reports is plausible;
-#   * holds --feeds TCP connections to the feed, ONCE each, with 4 lines in flight: every line
-#     must come back once, in order, with the right count, and the pid that answered tells
+#   * verifies every broadcast tick. The nodes share one PubSub, so every client gets the ticks of
+#     ALL three nodes: per sending node, its sequence number advances by exactly one, its stats
+#     application's `served` never goes backwards, and (v9 on) the number of clients joined to
+#     it is plausible. A tick a node on one release sends to a client of a node on another is a
+#     cross-node message in a mixed cluster: they are counted;
+#   * holds --feeds TCP connections to each node's feed, ONCE each, with 4 lines in flight: every
+#     line must come back once, in order, with the right count, and the pid that answered tells
 #     when the process behind the connections is replaced;
-#   * counts every `notice` the node's hooks broadcast: each must reach every long-lived client;
-#   * watches every long-lived client move to the newest version and format ("time to newest"),
-#     checks that ALL of them get there, and that none ever flips back on its own;
-#   * checks that a brand-new client always gets the version that is live right then;
+#   * counts every `notice` a node's hooks broadcast: each must reach every long-lived client, on
+#     every node;
+#   * per node, watches every long-lived client move to the newest version and format ("time to
+#     newest"), checks that ALL of a node's clients get there, and that none ever flips back on
+#     its own;
+#   * checks that a brand-new client always gets the version that is live on its node right then;
 #   * measures throughput and latency (p50/p99/max) per second and per version window;
-#   * checks Postgres from outside (psql): the backends the app held at the start are the same
-#     processes at the end, and the table gained exactly one row per reply seen; and the stats
-#     application, read from a tick before and after: `served` rose by exactly one per reply.
+#   * checks Postgres from outside (psql): the backends the nodes held at the start are the same
+#     processes at the end, and the table gained exactly one row per reply seen; and each node's
+#     stats application, read from a tick before and after: `served` rose by exactly one per
+#     reply that node gave.
 #
 # Any error, timeout, closed socket or channel, rejoin, reconnection, wrong answer or gap is a
 # FAILURE, printed the moment it happens with the time and the version that answered. Wrong
@@ -242,13 +249,22 @@ defmodule Client do
   def stopping?, do: :persistent_term.get({__MODULE__, :stop}, false)
   def stop!, do: :persistent_term.put({__MODULE__, :stop}, true)
 
+  @doc "The node a client talks to: its name starts with the node's tag (`b-c03` is on b)."
+  def tag(name) when is_binary(name), do: name |> String.split("-", parts: 2) |> hd()
+  def tag(_), do: nil
+
+  @doc "The node that sent a tick or a notice (`pulse_b@127.0.0.1` is b)."
+  def origin(%{"from" => "pulse_" <> rest}), do: rest |> String.split("@") |> hd()
+  def origin(%{"from" => other}) when is_binary(other), do: other
+  def origin(_), do: "?"
+
   # -- a long-lived client: ONE channel for the whole run --------------------------------
 
   def long(col, port, name, rejoin? \\ false) do
     case Chan.join(port, name) do
       {:ok, c, _} ->
         if rejoin?, do: failure(col, :rejoin, name, nil, "had to join again")
-        loop(col, name, c, %{n: nil, ck: nil, key: nil, seq: nil})
+        loop(col, name, c, %{n: nil, ck: nil, key: nil, seqs: %{}, served: %{}})
 
       {:error, reason} ->
         failure(col, :join_failed, name, nil, inspect(reason))
@@ -290,25 +306,40 @@ defmodule Client do
   defp kind_of({:reply_status, _}), do: :error_reply
   defp kind_of(_), do: :error
 
-  # ticks and notices arrive between replies: they are checked on the way
+  # ticks and notices arrive between replies: they are checked on the way. Ticks come from
+  # every node (one shared PubSub): each node's sequence is checked on its own.
   defp await(col, name, c, ref, st, deadline) do
     case Chan.next(c, max(deadline - Chan.now(), 1)) do
       {:tick, seq, v, payload, c} ->
-        send(col, {:tick, v, seq, payload})
+        from = origin(payload)
+        send(col, {:tick, from, v, seq, payload, name, st.key})
+        last = st.seqs[from]
 
-        if st.seq && seq != st.seq + 1,
-          do: failure(col, :tick_gap, name, {v, nil}, "tick #{seq} after #{st.seq}")
+        if last && seq != last + 1,
+          do: failure(col, :tick_gap, name, {v, nil}, "tick #{seq} from #{from} after #{last}")
 
-        # the stats application counts every answer: its total never goes backwards, not
-        # even across an in-place restart of that application
+        # each node's stats application counts every answer that node gives: its total never
+        # goes backwards, not even across an in-place restart of that application
         served = get_in(payload, ["stats", "served"])
-        last = Map.get(st, :served)
+        before = st.served[from]
 
-        if is_integer(served) and is_integer(last) and served < last,
-          do: failure(col, :stats_went_back, name, {v, nil}, "served #{served} after #{last}")
+        if is_integer(served) and is_integer(before) and served < before,
+          do:
+            failure(
+              col,
+              :stats_went_back,
+              name,
+              {v, nil},
+              "#{from}: served #{served} after #{before}"
+            )
 
-        st = if is_integer(served), do: Map.put(st, :served, served), else: st
-        await(col, name, c, ref, %{st | seq: seq}, deadline)
+        st = %{
+          st
+          | seqs: Map.put(st.seqs, from, seq),
+            served: if(is_integer(served), do: Map.put(st.served, from, served), else: st.served)
+        }
+
+        await(col, name, c, ref, st, deadline)
 
       {:notice, payload, c} ->
         send(col, {:notice, name, payload, wall()})
@@ -366,18 +397,19 @@ defmodule Client do
 
   # -- brand-new clients: connect, join, one request, leave ------------------------------
 
-  def fresh(col, port, id, i \\ 0) do
+  def fresh(col, port, tag, id, i \\ 0) do
     unless stopping?() do
-      name = "new#{id}-#{i}"
+      name = "#{tag}-new#{id}-#{i}"
+      st = %{key: nil, seqs: %{}, served: %{}}
 
       with {:ok, c, _} <- Chan.join(port, name),
            {:ok, c} <- Chan.push(c, "inc"),
-           {:ok, resp, c, _} <- await(col, name, c, "#{c.ref}", %{seq: nil}, Chan.now() + 3_000) do
+           {:ok, resp, c, _} <- await(col, name, c, "#{c.ref}", st, Chan.now() + 3_000) do
         Chan.leave(c)
 
         case Fmt.parse(resp) do
           {:ok, r} ->
-            send(col, {:fresh, r.key, wall()})
+            send(col, {:fresh, r.key, wall(), tag})
 
             cond do
               r.n != 1 -> failure(col, :count_gap, name, r.key, "a new client got count #{r.n}")
@@ -393,7 +425,7 @@ defmodule Client do
       end
 
       Process.sleep(40)
-      fresh(col, port, id, i + 1)
+      fresh(col, port, tag, id, i + 1)
     end
   end
 
@@ -403,8 +435,8 @@ end
 
 defmodule Feed do
   @moduledoc """
-  A long-lived client of the raw TCP feed (Pulse.Feed, port 4044): ONE connection for the
-  whole run. It keeps 4 lines in flight, each `"<name>:<k>"`, and every answer must be
+  A long-lived client of a node's raw TCP feed (Pulse.Feed): ONE connection for the whole run.
+  It keeps 4 lines in flight, each `"<name>:<k>"`, and every answer must be
   `"<k> <name>:<k> <pid>"`. `k` counts the lines this connection has sent, so a line lost or
   answered twice shows as a wrong count and a damaged one as a wrong echo. `pid` is the server
   process that answered: when it changes, the process behind the connection was replaced
@@ -477,11 +509,14 @@ defmodule Feed do
 end
 
 defmodule Probe do
-  @moduledoc "Reads what the stats application reports, from a tick, as a client that joins and leaves."
-  def served(port) do
-    case Chan.join(port, "probe") do
+  @moduledoc """
+  Reads what a node's stats application reports, from one of that node's ticks, as a client
+  that joins and leaves (the ticks of the other nodes arrive too, and are skipped).
+  """
+  def served(port, tag) do
+    case Chan.join(port, "#{tag}-probe") do
       {:ok, c, _} ->
-        served = wait(c, 2, nil, Chan.now() + 3_000)
+        served = wait(c, tag, 2, nil, Chan.now() + 3_000)
         Chan.leave(c)
         served
 
@@ -490,14 +525,21 @@ defmodule Probe do
     end
   end
 
-  # the second tick after joining: computed after everything that happened before the probe
-  defp wait(_c, 0, served, _deadline), do: served
+  # the second tick of that node after joining: computed after everything before the probe
+  defp wait(_c, _tag, 0, served, _deadline), do: served
 
-  defp wait(c, n, served, deadline) do
+  defp wait(c, tag, n, served, deadline) do
     case Chan.next(c, max(deadline - Chan.now(), 1)) do
-      {:tick, _, _, p, c} -> wait(c, n - 1, get_in(p, ["stats", "served"]), deadline)
-      {:notice, _, c} -> wait(c, n, served, deadline)
-      _ -> nil
+      {:tick, _, _, p, c} ->
+        if Client.origin(p) == tag,
+          do: wait(c, tag, n - 1, get_in(p, ["stats", "served"]), deadline),
+          else: wait(c, tag, n, served, deadline)
+
+      {:notice, _, c} ->
+        wait(c, tag, n, served, deadline)
+
+      _ ->
+        nil
     end
   end
 end
@@ -516,7 +558,7 @@ defmodule Pg do
 
   def rows(port), do: port |> query("select count(*) from hits") |> hd() |> String.to_integer()
 
-  # the server processes behind the app's connection pool
+  # the server processes behind the nodes' connection pools
   def backends(port) do
     port
     |> query(
@@ -548,14 +590,21 @@ defmodule Collector do
       at: %{},
       switches: [],
       announced: MapSet.new(),
+      # {t, latency, node}
       replies: [],
+      # {t, key, node}
       fresh: [],
       ticks: %{},
       nifs: %{},
-      # tick seq => what it said: the stats application generation, the census count
+      # {node, tick seq} => what it said: the stats application generation, the census count
       tick_apps: %{},
       census: %{},
-      # hook notices by id: %{event, v, patch, first, seen}
+      app_now: %{},
+      # ticks a node sent to the clients of another node: {from, to} => n; and those that crossed
+      # releases (the sender on one, the receiving client's node on another) {from, v, to, key} => n
+      cross: %{},
+      mixed: %{},
+      # hook notices by id: %{event, v, patch, from, first, seen}
       notices: %{},
       # the TCP feed: lines answered, and every change of the process behind a connection
       feed_lines: 0,
@@ -580,7 +629,7 @@ defmodule Collector do
     st =
       if from != key do
         st = %{st | at: Map.put(st.at, who, key), switches: [{t, who, from, key} | st.switches]}
-        if from, do: announce(st, key, t), else: st
+        if from, do: announce(st, who, key, t), else: st
       else
         st
       end
@@ -589,31 +638,45 @@ defmodule Collector do
 
     %{
       st
-      | replies: [{t, lat} | st.replies],
+      | replies: [{t, lat, Client.tag(who)} | st.replies],
         nifs: Map.update(st.nifs, key, MapSet.new([nif]), &MapSet.put(&1, nif))
     }
     |> sec(&%{&1 | replies: &1.replies + 1, lat: [lat | &1.lat]})
   end
 
-  defp handle({:fresh, key, t}, st) do
+  defp handle({:fresh, key, t, tag}, st) do
     refused(st, key, "a new client", t)
-    %{st | fresh: [{t, key} | st.fresh]} |> sec(&%{&1 | fresh: &1.fresh + 1})
+    %{st | fresh: [{t, key, tag} | st.fresh]} |> sec(&%{&1 | fresh: &1.fresh + 1})
   end
 
-  defp handle({:tick, v, seq, payload}, st) do
+  defp handle({:tick, from, v, seq, payload, who, my_key}, st) do
     t = Client.wall()
     refused(st, {v, nil}, "a tick", t)
     app = get_in(payload, ["stats", "app"])
-    st = if app, do: %{st | tick_apps: Map.put_new(st.tick_apps, seq, app)}, else: st
-    st = stats_app(st, seq, app, get_in(payload, ["stats", "served"]), t)
+    st = if app, do: %{st | tick_apps: Map.put_new(st.tick_apps, {from, seq}, app)}, else: st
+    st = stats_app(st, from, seq, app, get_in(payload, ["stats", "served"]), t)
 
     st =
       case payload["clients"] do
-        n when is_integer(n) and not is_map_key(st.census, seq) ->
-          census(st, seq, n, {v, nil}, t)
+        n when is_integer(n) and not is_map_key(st.census, {from, seq}) ->
+          census(st, from, seq, n, {v, nil}, t)
 
         _ ->
           st
+      end
+
+    # only long-lived clients know which release their own node runs
+    to = Client.tag(who)
+
+    st =
+      if my_key && to != from do
+        st = %{st | cross: Map.update(st.cross, {from, to}, 1, &(&1 + 1))}
+
+        if elem(my_key, 0) != v,
+          do: %{st | mixed: Map.update(st.mixed, {from, v, to, my_key}, 1, &(&1 + 1))},
+          else: st
+      else
+        st
       end
 
     %{st | ticks: Map.update(st.ticks, v, 1, &(&1 + 1))} |> sec(&%{&1 | ticks: &1.ticks + 1})
@@ -626,7 +689,7 @@ defmodule Collector do
       do:
         say(
           st,
-          "\e[1m-- hook: #{p["event"]} patch #{p["patch"]}, pulse v#{p["v"]} (#{clock(t, true)})\e[0m"
+          "\e[1m-- hook on #{Client.origin(p)}: #{p["event"]} patch #{p["patch"]}, pulse v#{p["v"]} (#{clock(t, true)})\e[0m"
         )
 
     notice =
@@ -634,6 +697,7 @@ defmodule Collector do
         event: p["event"],
         v: p["v"],
         patch: p["patch"],
+        from: Client.origin(p),
         first: t,
         seen: MapSet.new()
       })
@@ -650,11 +714,13 @@ defmodule Collector do
   defp handle({:feed_pid, _name, nil, _to, _t}, st), do: st
 
   defp handle({:feed_pid, name, from, to, t}, st) do
-    unless Enum.any?(st.feed_switches, fn {_, _, _, x} -> x == to end),
+    tag = Client.tag(name)
+
+    unless Enum.any?(st.feed_switches, fn {_, n, _, x} -> x == to and Client.tag(n) == tag end),
       do:
         say(
           st,
-          "\e[1m-- feed: the process behind the TCP connections was replaced, #{from} -> #{to}; the connections stayed open\e[0m"
+          "\e[1m-- feed on #{tag}: the process behind its TCP connections was replaced, #{from} -> #{to}; the connections stayed open\e[0m"
         )
 
     %{st | feed_switches: [{t, name, from, to} | st.feed_switches]}
@@ -662,7 +728,7 @@ defmodule Collector do
 
   defp handle({:failure, kind, who, key, detail, t}, st) do
     # a failure that carries no version (a timeout, a closed socket) belongs to what answers now
-    key = key || majority(st)
+    key = key || Map.get(st.at, who) || majority(st)
     v = key && elem(key, 0)
 
     f = %{
@@ -686,11 +752,11 @@ defmodule Collector do
   defp handle({:DOWN, _, :process, pid, _}, st),
     do: done?(%{st | workers: MapSet.delete(st.workers, pid)})
 
-  # the stats application answers from another start/2: it was restarted (in place, or not)
-  defp stats_app(st, _seq, nil, _served, _t), do: st
+  # a node's stats application answers from another start/2: it was restarted (in place, or not)
+  defp stats_app(st, _from, _seq, nil, _served, _t), do: st
 
-  defp stats_app(st, seq, app, served, t) do
-    case Map.get(st, :app_now) do
+  defp stats_app(st, from, seq, app, served, t) do
+    case st.app_now[from] do
       {s, a} when seq <= s or a == app ->
         st
 
@@ -699,32 +765,34 @@ defmodule Collector do
           do:
             say(
               st,
-              "\e[1m-- stats: generation #{app} of its start/2 is running (#{clock(t, true)}), served #{served}\e[0m"
+              "\e[1m-- stats on #{from}: generation #{app} of its start/2 is running (#{clock(t, true)}), served #{served}\e[0m"
             )
 
-        Map.put(st, :app_now, {seq, app})
+        %{st | app_now: Map.put(st.app_now, from, {seq, app})}
     end
   end
 
-  # A tick that counted the joined clients (v9 on): every long-lived client is joined once
-  # they all answered, plus at most one brand-new client per loop (two, for one that has just
-  # left and is still counted).
-  defp census(st, seq, n, key, t) do
-    lo = if map_size(st.at) == map_size(st.clients), do: map_size(st.clients), else: 0
-    hi = map_size(st.clients) + 2 * st.opts.fresh
+  # A tick that counted the clients joined to its node (v9 on): every long-lived client of that
+  # node is joined once they all answered, plus at most one brand-new client per loop (two, for
+  # one that has just left and is still counted).
+  defp census(st, from, seq, n, key, t) do
+    mine = st.clients |> Map.keys() |> Enum.filter(&(Client.tag(&1) == from))
+    all? = Enum.all?(mine, &Map.has_key?(st.at, &1))
+    lo = if all?, do: length(mine), else: 0
+    hi = length(mine) + 2 * st.opts.fresh
 
     if n < lo or n > hi,
       do:
         send(
           self(),
-          {:failure, :census_wrong, "a tick", key, "#{n} clients counted, expected #{lo}..#{hi}",
-           t}
+          {:failure, :census_wrong, "a tick", key,
+           "#{from}: #{n} clients counted, expected #{lo}..#{hi}", t}
         )
 
-    %{st | census: Map.put(st.census, seq, {n, t})}
+    %{st | census: Map.put(st.census, {from, seq}, {n, t})}
   end
 
-  # a release the node refused must never answer anything
+  # a release the nodes refused must never answer anything
   defp refused(st, {v, _}, who, t) do
     if v in st.opts.refused,
       do: send(self(), {:failure, :refused_release_answered, who, nil, "v#{v} answered", t})
@@ -740,21 +808,29 @@ defmodule Collector do
     end
   end
 
-  # live: say when a new version starts answering, and when every long-lived client is on it
-  defp announce(st, key, t) do
-    on = Enum.count(st.at, fn {_, k} -> k == key end)
+  # live: say when a new version starts answering on a node, and when all its clients are on it
+  defp announce(st, who, key, t) do
+    tag = Client.tag(who)
+    mine = Enum.filter(st.at, fn {c, _} -> Client.tag(c) == tag end)
+    on = Enum.count(mine, fn {_, k} -> k == key end)
+    n = st.clients |> Map.keys() |> Enum.count(&(Client.tag(&1) == tag))
+    first = Map.get(st, :first_on, %{})
 
     cond do
       on == 1 ->
-        say(st, "\e[1m-- #{Fmt.show(key)} is answering (first client at #{clock(t, true)})\e[0m")
-        Map.put(st, :first_on, {key, t})
+        say(
+          st,
+          "\e[1m-- #{tag}: #{Fmt.show(key)} is answering (first client at #{clock(t, true)})\e[0m"
+        )
 
-      on == map_size(st.clients) ->
-        {_, t0} = Map.get(st, :first_on, {key, t})
+        Map.put(st, :first_on, Map.put(first, tag, {key, t}))
+
+      on == n ->
+        {_, t0} = Map.get(first, tag, {key, t})
 
         say(
           st,
-          "\e[1m-- all #{on} long-lived clients are on #{Fmt.show(key)}, #{t - t0} ms after the first\e[0m"
+          "\e[1m-- #{tag}: all #{on} long-lived clients are on #{Fmt.show(key)}, #{t - t0} ms after the first\e[0m"
         )
 
         st
@@ -818,18 +894,17 @@ defmodule Collector do
     exp = length(st.failures) - bad
     fails = if bad > 0, do: "\e[31;1mFAILURES #{bad}\e[0m", else: "failures 0"
     exp = if exp > 0, do: " \e[33m(+#{exp} expected)\e[0m", else: ""
-    spread = st.at |> Map.values() |> Enum.frequencies()
+    # where the long-lived clients of each node are: "a v3/f3" => 6
+    spread =
+      st.at |> Enum.map(fn {c, k} -> "#{Client.tag(c)} #{Fmt.show(k)}" end) |> Enum.frequencies()
 
-    on =
-      spread
-      |> Enum.sort_by(&(-elem(&1, 1)))
-      |> Enum.map_join(" ", fn {k, n} -> "#{Fmt.show(k)}x#{n}" end)
+    on = spread |> Enum.sort() |> Enum.map_join(" ", fn {k, n} -> "#{k}x#{n}" end)
 
     say(
       st,
-      "#{clock(Client.wall())}  #{String.pad_trailing(on, 9)} #{lpad(s.replies, 5)} req/s  " <>
-        "p50 #{ms(p50)} p99 #{ms(p99)} max #{ms(max)} ms  new clients #{lpad(s.fresh, 2)}/s  " <>
-        "ticks #{lpad(s.ticks, 4)}/s  feed #{lpad(s.feed, 4)} lines/s  #{fails}#{exp}"
+      "#{clock(Client.wall())}  #{String.pad_trailing(on, 30)} #{lpad(s.replies, 5)} req/s  " <>
+        "p50 #{ms(p50)} p99 #{ms(p99)} max #{ms(max)} ms  new #{lpad(s.fresh, 2)}/s  " <>
+        "ticks #{lpad(s.ticks, 4)}/s  feed #{lpad(s.feed, 4)}/s  #{fails}#{exp}"
     )
 
     record(st, %{
@@ -843,7 +918,7 @@ defmodule Collector do
       ticks: s.ticks,
       feed: s.feed,
       failures: s.failures,
-      on: Map.new(spread, fn {k, n} -> {Fmt.show(k), n} end)
+      on: spread
     })
 
     old = div(Client.wall(), 1000) - 2
@@ -882,33 +957,52 @@ end
 
 defmodule Report do
   @moduledoc """
-  The analysis at the end. A MOVE is a version change seen by the long-lived clients: the
-  first client that switches to a new key opens it, and every other long-lived client must
-  make the same switch within --converge-ms. A switch nobody else makes is a client that
-  strayed on its own (a flip-flop); a client that never makes a switch the others made is held
-  on an old version. Both are failures.
+  The analysis at the end, node by node. A MOVE is a version change seen by a node's long-lived
+  clients: the first client that switches to a new key opens it, and every other long-lived
+  client of that node must make the same switch within --converge-ms. A switch nobody else
+  makes is a client that strayed on its own (a flip-flop); a client that never makes a switch
+  the others made is held on an old version. Both are failures. Nodes move at different times
+  (a roll goes node by node, a node can be left behind): each is judged on its own.
   """
   import Collector, only: [pct: 1, ms: 1, lpad: 2, rpad: 2, clock: 1, clock: 2, record: 2]
 
   def run(st, pg, served, finished) do
     w = st.opts.converge_ms
-    clients = Map.keys(st.clients) |> Enum.sort()
-    switches = Enum.reverse(st.switches)
-    initial = initial_key(switches)
-    moves = moves(switches, w)
+    all_switches = Enum.reverse(st.switches)
 
-    {judged, conv_failures} = judge(moves, clients, switches, finished, w)
-    # only real moves change what is live; strays are listed with them, returns are not
-    moves = Enum.filter(judged, &(&1.kind == :move))
-    listed = Enum.filter(judged, &(&1.kind != :return))
-    fresh_failures = fresh_check(Enum.reverse(st.fresh), initial, moves)
-    windows = windows(st, initial, moves, finished)
+    nodes =
+      for tag <- st.opts.tags, into: %{} do
+        clients = st.clients |> Map.keys() |> Enum.filter(&(Client.tag(&1) == tag)) |> Enum.sort()
+        switches = Enum.filter(all_switches, fn {_, who, _, _} -> Client.tag(who) == tag end)
+        initial = initial_key(switches)
+        {judged, conv_failures} = judge(moves(switches, w), clients, switches, finished, w)
+        # only real moves change what is live; strays are listed with them, returns are not
+        moves = Enum.filter(judged, &(&1.kind == :move))
+        fresh = for {t, key, ^tag} <- Enum.reverse(st.fresh), do: {t, key}
 
-    print_windows(windows, st)
-    print_moves(listed, clients)
+        {tag,
+         %{
+           clients: clients,
+           initial: initial,
+           moves: moves,
+           listed: Enum.filter(judged, &(&1.kind != :return)),
+           conv_failures: conv_failures,
+           fresh: fresh_check(fresh, initial, moves, tag),
+           windows: windows(st, tag, initial, moves, finished)
+         }}
+      end
 
+    for {tag, n} <- Enum.sort(nodes) do
+      print_windows(tag, n.windows, st)
+      print_moves(tag, n.listed, n.clients)
+    end
+
+    clients = st.clients |> Map.keys() |> Enum.sort()
     notices = notices(st, clients)
     notice_failures = Enum.flat_map(notices, & &1.failures)
+    conv_failures = Enum.flat_map(nodes, fn {_, n} -> n.conv_failures end)
+    fresh_failures = Enum.flat_map(nodes, fn {_, n} -> elem(n.fresh, 0) end)
+    fresh_mixed = Enum.flat_map(nodes, fn {_, n} -> elem(n.fresh, 1) end)
 
     unexpected =
       (Enum.reject(st.failures, & &1.expected) |> Enum.reverse()) ++
@@ -917,22 +1011,32 @@ defmodule Report do
     expected = Enum.filter(st.failures, & &1.expected)
 
     seen_tags =
-      moves |> Enum.map(&elem(&1.key, 0)) |> then(&[elem(initial || {nil, nil}, 0) | &1])
+      for {_, n} <- nodes,
+          k <- [n.initial | Enum.map(n.moves, & &1.key)],
+          k,
+          uniq: true,
+          do: elem(k, 0)
 
     n_replies = length(st.replies)
     n_fresh = length(st.fresh)
+
+    moves_by_node =
+      nodes |> Enum.sort() |> Enum.map_join(", ", fn {t, n} -> "#{t} #{length(n.moves)}" end)
 
     checks =
       [
         {"no failure outside the regression: no error, timeout, closed socket or channel, " <>
            "rejoin, wrong answer or gap (#{length(unexpected)} found)", unexpected == []},
-        {"#{n_replies} replies on #{length(clients)} long-lived channels and #{n_fresh} brand-new " <>
-           "clients, every answer verified here", n_replies > 0},
-        {"every long-lived client reached the newest version after each of the " <>
-           "#{length(moves)} moves, and none switched on its own (#{length(conv_failures)} problems)",
+        {"#{n_replies} replies on #{length(clients)} long-lived channels (#{st.opts.clients} per node) " <>
+           "and #{n_fresh} brand-new clients, every answer verified here", n_replies > 0},
+        {"on every node, every long-lived client reached the newest version after each move " <>
+           "(moves: #{moves_by_node}), and none switched on its own (#{length(conv_failures)} problems)",
          conv_failures == []},
-        {"every brand-new client got the version that was live at that moment " <>
-           "(#{length(fresh_failures)} did not)", fresh_failures == []}
+        {"every brand-new client got the version that was live on its node at that moment " <>
+           "(#{length(fresh_failures)} did not; #{length(fresh_mixed)} that asked while their node " <>
+           "switched got a reply mixing the two releases, tolerated: " <>
+           "#{Enum.map_join(fresh_mixed, ", ", &"#{&1.node} #{&1.key} at #{clock(&1.t, true)}")})",
+         fresh_failures == []}
       ] ++
         for v <- st.opts.expect_bad, v in seen_tags do
           n = Enum.count(expected, &(elem(&1.key, 0) == v))
@@ -941,12 +1045,13 @@ defmodule Report do
            n > 0}
         end ++
         for v <- st.opts.refused do
-          {"v#{v}, a release the node had to refuse, never answered anything",
+          {"v#{v}, a release the nodes had to refuse, never answered anything",
            not Enum.any?(
              st.failures,
              &(&1.kind == :refused_release_answered and &1.detail == "v#{v} answered")
            )}
         end ++
+        cross_checks(st) ++
         feed_checks(st) ++
         stats_checks(st, served, n_replies + n_fresh) ++
         notice_checks(notices, clients, notice_failures) ++
@@ -965,31 +1070,48 @@ defmodule Report do
     end
 
     ok? = Enum.all?(checks, &elem(&1, 1))
-    path = [initial | Enum.map(moves, & &1.key)] |> Enum.map_join(" -> ", &Fmt.show/1)
+
+    paths =
+      Map.new(nodes, fn {t, n} ->
+        {t, Enum.map([n.initial | Enum.map(n.moves, & &1.key)], &Fmt.show/1)}
+      end)
+
+    path_text =
+      paths
+      |> Enum.sort()
+      |> Enum.map_join("; ", fn {t, p} -> "#{t}: #{Enum.join(p, " -> ")}" end)
 
     IO.puts(
       if ok?,
-        do: "\n\e[32;1mVERDICT: GREEN\e[0m  #{path}: no client saw anything it should not have.",
-        else: "\n\e[31;1mVERDICT: RED\e[0m  #{path}: see the failures above."
+        do:
+          "\n\e[32;1mVERDICT: GREEN\e[0m  #{path_text}: no client saw anything it should not have.",
+        else: "\n\e[31;1mVERDICT: RED\e[0m  #{path_text}: see the failures above."
     )
 
     record(st, %{
       event: "summary",
       ok: ok?,
-      path: Enum.map([initial | Enum.map(moves, & &1.key)], &Fmt.show/1),
-      windows: windows,
-      moves:
-        Enum.map(moves, fn m ->
-          %{
-            from: Fmt.show(m.from),
-            to: Fmt.show(m.key),
-            at: m.start,
-            reached: map_size(m.members),
-            missing: m.missing,
-            p50_ms: m.p50,
-            max_ms: m.max,
-            per_client: m.members |> Map.new(fn {c, t} -> {c, t - m.start} end)
-          }
+      nodes:
+        Map.new(nodes, fn {t, n} ->
+          {t,
+           %{
+             path: paths[t],
+             windows: n.windows,
+             moves:
+               Enum.map(n.moves, fn m ->
+                 %{
+                   from: Fmt.show(m.from),
+                   to: Fmt.show(m.key),
+                   at: m.start,
+                   reached: map_size(m.members),
+                   clients: length(n.clients),
+                   missing: m.missing,
+                   p50_ms: m.p50,
+                   max_ms: m.max,
+                   per_client: m.members |> Map.new(fn {c, t} -> {c, t - m.start} end)
+                 }
+               end)
+           }}
         end),
       checks: Enum.map(checks, fn {t, ok} -> %{check: t, ok: ok} end),
       replies: n_replies,
@@ -1002,9 +1124,15 @@ defmodule Report do
         pg &&
           Map.new(pg, fn {k, v} -> {k, if(is_struct(v, MapSet), do: Enum.sort(v), else: v)} end),
       feed: feed_summary(st),
-      stats: Map.merge(served, %{apps: stats_apps(st)}),
+      stats: stats_summary(st, served),
       census: census_summary(st),
-      notices: Enum.map(notices, &Map.drop(&1, [:failures]))
+      cross: Map.new(st.cross, fn {{from, to}, n} -> {"#{from}->#{to}", n} end),
+      mixed:
+        Enum.map(st.mixed, fn {{from, v, to, key}, n} ->
+          %{from: from, from_v: v, to: to, to_key: Fmt.show(key), ticks: n}
+        end),
+      notices: Enum.map(notices, &Map.drop(&1, [:failures])),
+      fresh_mixed: fresh_mixed
     })
 
     ok?
@@ -1033,8 +1161,8 @@ defmodule Report do
     |> Enum.reverse()
   end
 
-  # Each switch group is one of three things, decided by where the OTHER long-lived clients
-  # were just before it opened:
+  # Each switch group is one of three things, decided by where the OTHER long-lived clients of
+  # the node were just before it opened:
   #   :move   most clients that were not on the key yet followed it: a real version change.
   #           Any client that did not follow within `w` ms is HELD on an old version.
   #   :stray  most of them did not follow: the clients that switched did it on their own
@@ -1110,25 +1238,41 @@ defmodule Report do
     end
   end
 
-  # A brand-new client must get the version that is live when it asks. Within 250 ms of a
-  # move either side of it is fine: the client's request and the switch race each other.
-  defp fresh_check(fresh, initial, moves) do
-    Enum.flat_map(fresh, fn {t, key} ->
-      live = live_at(initial, moves, t)
-      near = for m <- moves, abs(m.start - t) <= 250, k <- [m.from, m.key], do: k
+  # A brand-new client must get the version that is live on its node when it asks. Within
+  # 250 ms of a move either side of it is fine: the client's request and the switch race.
+  defp fresh_check(fresh, initial, moves, tag) do
+    results =
+      Enum.map(fresh, fn {t, key} ->
+        live = live_at(initial, moves, t)
+        # the moves of this node whose switch overlaps this request: from 250 ms before its
+        # first client switched to 250 ms after its last one did
+        open = for m <- moves, t >= m.start - 250, t <= m.start + (m.max || 0) + 250, do: m
+        either = for m <- open, k <- [m.from, m.key], do: k
+        # a reply that mixes the two releases of such a move: one release's version number in
+        # the other's reply format (see "What is and is not shown" in the README)
+        mixed =
+          for %{from: {fv, ff}, key: {tv, tf}} <- open, k <- [{fv, tf}, {tv, ff}], do: k
 
-      if key == live or key in near,
-        do: [],
-        else: [
-          fail(
-            :new_client_not_on_newest,
-            "a new client",
-            key,
-            "got #{Fmt.show(key)} while #{Fmt.show(live)} was live",
-            t
-          )
-        ]
-    end)
+        cond do
+          key == live or key in either ->
+            :ok
+
+          key in mixed ->
+            {:mixed, %{node: tag, t: t, key: Fmt.show(key), live: Fmt.show(live)}}
+
+          true ->
+            {:fail,
+             fail(
+               :new_client_not_on_newest,
+               "a new client on #{tag}",
+               key,
+               "got #{Fmt.show(key)} while #{Fmt.show(live)} was live",
+               t
+             )}
+        end
+      end)
+
+    {for({:fail, f} <- results, do: f), for({:mixed, m} <- results, do: m)}
   end
 
   defp live_at(initial, moves, t),
@@ -1138,24 +1282,27 @@ defmodule Report do
   defp fail(kind, who, key, detail, t),
     do: %{kind: kind, who: who, key: key, detail: detail, t: t, expected: false}
 
-  # a window is the time between two moves; its statistics come from the replies inside it
-  defp windows(st, initial, moves, finished) do
+  # a window is the time between two moves of a node; its statistics come from that node's replies
+  defp windows(st, tag, initial, moves, finished) do
     bounds =
       [{initial, st.started} | Enum.map(moves, &{&1.key, &1.start})]
       |> Enum.chunk_every(2, 1, [{nil, finished}])
 
-    replies = Enum.reverse(st.replies)
+    replies = for {t, lat, ^tag} <- Enum.reverse(st.replies), do: {t, lat}
 
     for [{key, from}, {_, to}] <- bounds do
       rs = for {t, lat} <- replies, t >= from and t < to, do: lat
       secs = max(to - from, 1) / 1000
       {p50, p99, max} = pct(rs)
-      fails = Enum.filter(st.failures, &(&1.t >= from and &1.t < to))
+
+      fails =
+        Enum.filter(st.failures, &(&1.t >= from and &1.t < to and Client.tag(&1.who) == tag))
 
       %{
         key: Fmt.show(key),
         tag: key && elem(key, 0),
         from: from,
+        to: to,
         secs: Float.round(secs, 1),
         replies: length(rs),
         per_sec: round(length(rs) / secs),
@@ -1169,9 +1316,9 @@ defmodule Report do
     end
   end
 
-  defp print_windows(windows, st) do
+  defp print_windows(tag, windows, st) do
     IO.puts(
-      "\n\e[1mPer version window\e[0m (between two moves; latency of the long-lived clients)"
+      "\n\e[1mPer version window on #{tag}\e[0m (between two moves; latency of #{tag}'s long-lived clients)"
     )
 
     IO.puts(
@@ -1195,11 +1342,11 @@ defmodule Report do
     end
   end
 
-  defp print_moves([], _), do: IO.puts("\n(no version change seen)")
+  defp print_moves(tag, [], _), do: IO.puts("\n(no version change seen on #{tag})")
 
-  defp print_moves(moves, clients) do
+  defp print_moves(tag, moves, clients) do
     IO.puts(
-      "\n\e[1mConvergence\e[0m: after each move, how long until each long-lived client " <>
+      "\n\e[1mConvergence on #{tag}\e[0m: after each move, how long until each long-lived client " <>
         "(never reconnected) got its first reply in the new version and format"
     )
 
@@ -1225,34 +1372,37 @@ defmodule Report do
           "#{lpad(reached, 7)}  #{lpad(m.p50 || "-", 6)}  #{lpad(m.max || "-", 6)}#{bad}"
       )
     end
+  end
 
-    IO.puts("\n   time to newest per client (ms after the first client switched):")
-    IO.puts("   client " <> Enum.map_join(moves, "", &lpad(Fmt.show(&1.key), 8)))
+  # -- across nodes: ticks, the TCP feed, the stats applications, the hooks, the census ------
 
-    for c <- clients do
-      cells =
-        Enum.map_join(moves, "", fn m ->
-          case m.members[c] do
-            nil -> lpad("-", 8)
-            t -> lpad(t - m.start, 8)
-          end
-        end)
+  # every node's ticks reached the clients of the other nodes (one PubSub for the cluster)
+  defp cross_checks(st) do
+    pairs = for a <- st.opts.tags, b <- st.opts.tags, a != b, do: {a, b}
 
-      IO.puts("   #{rpad(c, 6)} #{cells}")
+    if pairs == [] do
+      []
+    else
+      counts = Enum.map(pairs, fn {a, b} -> "#{a}->#{b} #{Map.get(st.cross, {a, b}, 0)}" end)
+
+      [
+        {"cross-node: every node's ticks reached the long-lived clients of the other nodes, each " <>
+           "node's sequence in order (#{Enum.join(counts, ", ")})",
+         Enum.all?(pairs, &(Map.get(st.cross, &1, 0) > 0))}
+      ]
     end
   end
 
-  # -- the TCP feed, the stats application, the hooks, the census ---------------------------
-
-  # one replacement of the feed process = one new server pid, seen by every connection
+  # one replacement of a node's feed process = one new server pid, seen by every connection
   defp feed_summary(st) do
     switches = Enum.reverse(st.feed_switches)
 
     replacements =
       switches
-      |> Enum.group_by(fn {_, _, from, to} -> {from, to} end)
-      |> Enum.map(fn {{from, to}, list} ->
+      |> Enum.group_by(fn {_, name, from, to} -> {Client.tag(name), from, to} end)
+      |> Enum.map(fn {{tag, from, to}, list} ->
         %{
+          node: tag,
           at: list |> Enum.map(&elem(&1, 0)) |> Enum.min(),
           from: from,
           to: to,
@@ -1261,42 +1411,67 @@ defmodule Report do
       end)
       |> Enum.sort_by(& &1.at)
 
-    %{conns: st.opts.feeds, lines: st.feed_lines, replacements: replacements}
+    %{
+      conns: st.opts.feeds * length(st.opts.tags),
+      per_node: st.opts.feeds,
+      lines: st.feed_lines,
+      replacements: replacements
+    }
   end
 
   defp feed_checks(%{opts: %{feeds: 0}}), do: []
 
   defp feed_checks(st) do
     f = feed_summary(st)
-    all? = Enum.all?(f.replacements, &(&1.conns == f.conns))
+    all? = Enum.all?(f.replacements, &(&1.conns == f.per_node))
 
     [
-      {"TCP feed: #{f.lines} lines on #{f.conns} connections that stayed open, each answered " <>
-         "once, in order and intact; the process behind them was replaced " <>
-         "#{length(f.replacements)} time(s), every connection saw it", f.lines > 0 and all?}
+      {"TCP feed: #{f.lines} lines on #{f.conns} connections (#{f.per_node} per node) that stayed " <>
+         "open, each answered once, in order and intact; a node's feed process was replaced " <>
+         "#{length(f.replacements)} time(s), every connection to that node saw it",
+       f.lines > 0 and all?}
     ]
   end
 
-  # the generations of PulseStats.Application.start/2 the ticks reported, in tick order
-  defp stats_apps(st) do
+  # the generations of PulseStats.Application.start/2 a node's ticks reported, in tick order
+  defp stats_apps(st, tag) do
     st.tick_apps
+    |> Enum.filter(fn {{from, _}, _} -> from == tag end)
     |> Enum.sort()
     |> Enum.map(&elem(&1, 1))
     |> Enum.dedup()
   end
 
-  defp stats_checks(st, %{before: b, after: a}, answered) when is_integer(b) and is_integer(a) do
-    [
-      {"stats application: served #{b} -> #{a}, exactly one per answer (#{a - b} counted, " <>
-         "#{answered} answers); generations of its start/2 seen: " <>
-         "#{Enum.join(stats_apps(st), " -> ")}; never went backwards", a - b == answered}
-    ]
+  defp stats_summary(st, served) do
+    known? = Enum.all?(Map.values(served.before) ++ Map.values(served.after), &is_integer/1)
+    sum = fn m -> if known?, do: m |> Map.values() |> Enum.sum() end
+
+    %{
+      before: sum.(served.before),
+      after: sum.(served.after),
+      per_node:
+        Map.new(st.opts.tags, &{&1, %{before: served.before[&1], after: served.after[&1]}}),
+      apps: Map.new(st.opts.tags, &{&1, stats_apps(st, &1)})
+    }
   end
 
-  defp stats_checks(_st, served, _),
-    do: [{"stats application: could not be read (#{inspect(served)})", false}]
+  defp stats_checks(st, served, answered) do
+    s = stats_summary(st, served)
 
-  # every notice Pulse.Hooks broadcast must reach every long-lived client
+    if is_integer(s.before) and is_integer(s.after) do
+      gens = st.opts.tags |> Enum.map_join(", ", &"#{&1} #{Enum.join(s.apps[&1], " -> ")}")
+
+      [
+        {"stats applications: served #{s.before} -> #{s.after} over the nodes, exactly one per " <>
+           "answer (#{s.after - s.before} counted, #{answered} answers); generations of their " <>
+           "start/2 seen: #{gens}; never went backwards", s.after - s.before == answered}
+      ]
+    else
+      [{"stats applications: could not be read (#{inspect(served)})", false}]
+    end
+  end
+
+  # every notice any node's Pulse.Hooks broadcast must reach every long-lived client, on every node
   defp notices(st, clients) do
     st.notices
     |> Map.values()
@@ -1308,21 +1483,35 @@ defmodule Report do
         event: n.event,
         v: n.v,
         patch: n.patch,
+        from: n.from,
         at: n.first,
         reached: length(clients) - length(missing),
         failures:
           for c <- missing do
-            fail(:notice_missed, c, nil, "did not get the notice #{n.event} #{n.patch}", n.first)
+            fail(
+              :notice_missed,
+              c,
+              nil,
+              "did not get #{n.from}'s notice #{n.event} #{n.patch}",
+              n.first
+            )
           end
       }
     end)
   end
 
   defp notice_checks(notices, clients, failures) do
+    by_node =
+      notices
+      |> Enum.group_by(& &1.from)
+      |> Enum.sort()
+      |> Enum.map_join("; ", fn {from, ns} ->
+        "#{from}: " <> Enum.map_join(ns, ", ", &"#{&1.event} v#{&1.v}")
+      end)
+
     [
-      {"hooks: #{length(notices)} notice(s) from Pulse.Hooks " <>
-         "(#{notices |> Enum.map(&"#{&1.event} v#{&1.v}") |> Enum.join(", ")}), each reached all " <>
-         "#{length(clients)} long-lived clients", failures == []}
+      {"hooks: #{length(notices)} notice(s) from the nodes' Pulse.Hooks (#{by_node}), each " <>
+         "reached all #{length(clients)} long-lived clients on every node", failures == []}
     ]
   end
 
@@ -1347,7 +1536,7 @@ defmodule Report do
         bad = Enum.count(st.failures, &(&1.kind == :census_wrong))
 
         [
-          {"census: #{c.ticks} ticks counted the joined clients (#{c.min}..#{c.max}), " <>
+          {"census: #{c.ticks} ticks counted the clients joined to their node (#{c.min}..#{c.max}), " <>
              "#{bad} implausible", bad == 0}
         ]
     end
@@ -1360,7 +1549,7 @@ defmodule Report do
     added = pg.rows_after - pg.rows_before
 
     [
-      {"Postgres: the #{MapSet.size(pg.backends_before)} backends the app held at the start are the " <>
+      {"Postgres: the #{MapSet.size(pg.backends_before)} backends the nodes held at the start are the " <>
          "SAME processes at the end (#{MapSet.size(kept)} kept)",
        MapSet.size(pg.backends_before) > 0 and kept == pg.backends_before},
       {"Postgres: one row per answered request (#{added} rows added, #{answered} answers)",
@@ -1371,7 +1560,7 @@ end
 
 defmodule Main do
   @switches [
-    port: :integer,
+    node: :keep,
     clients: :integer,
     fresh: :integer,
     pg_port: :integer,
@@ -1383,24 +1572,25 @@ defmodule Main do
     converge_ms: :integer,
     duration: :integer,
     quiet: :boolean,
-    feed_port: :integer,
     feeds: :integer
   ]
 
   def run(argv) do
     {o, _} = OptionParser.parse!(argv, strict: @switches)
-    port = o[:port] || 4043
-    n_clients = o[:clients] || 16
-    fresh = o[:fresh] || 2
-    feed_port = o[:feed_port] || 4044
-    feeds = o[:feeds] || 4
-    pg_port = if o[:no_pg], do: nil, else: o[:pg_port] || pg_port_from_ctl()
+    nodes = nodes(o)
+    tags = Enum.map(nodes, &elem(&1, 0))
+    n_clients = o[:clients] || 6
+    fresh = o[:fresh] || 1
+    feeds = o[:feeds] || 2
+    pg_port = if o[:no_pg], do: nil, else: o[:pg_port] || from_ctl("pg_port")
     out = if o[:out], do: File.open!(o[:out], [:write, :utf8])
 
     opts = %{
       quiet: o[:quiet] || false,
       tty: tty() != nil,
       out: out,
+      tags: tags,
+      clients: n_clients,
       expect_bad: ints(o, :expect_bad, [7]),
       refused: ints(o, :refused, [4, 5, 12]),
       converge_ms: o[:converge_ms] || 2_000,
@@ -1410,12 +1600,13 @@ defmodule Main do
 
     # Postgres BEFORE the first request: every row added from now on must be one we see answered
     pg = pg_port && %{backends_before: Pg.backends(pg_port), rows_before: Pg.rows(pg_port)}
-    # and the stats application: every answer from now on must be counted there exactly once
-    served = %{before: Probe.served(port)}
+    # and each node's stats application: every answer from now on must be counted there once
+    served = %{before: Map.new(nodes, fn {t, web, _} -> {t, Probe.served(web, t)} end)}
 
     IO.puts(
-      "checking ws://127.0.0.1:#{port}: #{n_clients} long-lived clients, #{fresh} loops of brand-new ones, " <>
-        "#{feeds} TCP feed connections to #{feed_port}; served #{inspect(served.before)}" <>
+      "checking #{length(nodes)} node(s) (#{Enum.map_join(nodes, ", ", fn {t, w, f} -> "#{t}: ws #{w}, feed #{f}" end)}): " <>
+        "#{n_clients} long-lived clients, #{fresh} loop(s) of brand-new ones and #{feeds} TCP feed " <>
+        "connections per node; served #{inspect(served.before)}" <>
         if(pg,
           do:
             "; Postgres on #{pg_port}: #{MapSet.size(pg.backends_before)} backends, #{pg.rows_before} rows",
@@ -1425,24 +1616,58 @@ defmodule Main do
 
     stop_on(o[:stop], o[:duration])
     col = self()
-    names = for i <- 1..n_clients//1, do: "c#{String.pad_leading("#{i}", 2, "0")}"
+
+    names =
+      for {t, _, _} <- nodes,
+          i <- 1..n_clients//1,
+          do: {t, "#{t}-c#{String.pad_leading("#{i}", 2, "0")}"}
+
+    port_of = Map.new(nodes, fn {t, web, feed} -> {t, {web, feed}} end)
 
     workers =
-      for(name <- names, do: spawn(fn -> Client.long(col, port, name) end)) ++
-        for(i <- 1..fresh//1, do: spawn(fn -> Client.fresh(col, port, i) end)) ++
-        for i <- 1..feeds//1, do: spawn(fn -> Feed.run(col, feed_port, "f#{i}") end)
+      for({t, name} <- names, do: spawn(fn -> Client.long(col, elem(port_of[t], 0), name) end)) ++
+        for(
+          {t, web, _} <- nodes,
+          i <- 1..fresh//1,
+          do: spawn(fn -> Client.fresh(col, web, t, i) end)
+        ) ++
+        for {t, _, feed} <- nodes,
+            i <- 1..feeds//1,
+            do: spawn(fn -> Feed.run(col, feed, "#{t}-f#{i}") end)
 
     Enum.each(workers, &Process.monitor/1)
-    st = Collector.run(opts, workers, Map.new(names, &{&1, true}))
+    st = Collector.run(opts, workers, Map.new(names, &{elem(&1, 1), true}))
     finished = Client.wall()
 
     pg =
       pg && Map.merge(pg, %{backends_after: Pg.backends(pg_port), rows_after: Pg.rows(pg_port)})
 
-    served = Map.put(served, :after, Probe.served(port))
+    served =
+      Map.put(served, :after, Map.new(nodes, fn {t, web, _} -> {t, Probe.served(web, t)} end))
+
     ok? = Report.run(st, pg, served, finished)
     if out, do: File.close(out)
     ok?
+  end
+
+  # --node a:4043:4044 (repeatable), else every node of the run `ctl.exs start` made, else one
+  defp nodes(o) do
+    case Keyword.get_values(o, :node) do
+      [] ->
+        case from_ctl("nodes") do
+          %{} = ns ->
+            for {t, n} <- Enum.sort(ns), do: {t, n["web"], n["feed"]}
+
+          _ ->
+            [{"a", 4043, 4044}]
+        end
+
+      specs ->
+        for s <- specs do
+          [t, web, feed] = String.split(s, ":")
+          {t, String.to_integer(web), String.to_integer(feed)}
+        end
+    end
   end
 
   defp ints(o, key, default) do
@@ -1504,12 +1729,12 @@ defmodule Main do
     end
   end
 
-  defp pg_port_from_ctl do
+  defp from_ctl(key) do
     file = System.get_env("PULSE_RUN") || Path.join(System.tmp_dir!(), "hotcode_pulse.run.json")
 
     with {:ok, text} <- File.read(file),
-         %{"pg_port" => p} <- JSON.decode!(text),
-         do: p,
+         %{^key => v} <- JSON.decode!(text),
+         do: v,
          else: (_ -> nil)
   end
 end

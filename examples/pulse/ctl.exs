@@ -1,40 +1,68 @@
 #!/usr/bin/env elixir
 #
-# Moves the pulse app between its versions with the real Hotcode mix tasks.
+# Moves a three-node pulse cluster between its versions with the real Hotcode mix tasks.
 #
-#   elixir ctl.exs start            throwaway Postgres + the node (v1) in the background, a dev
-#                                   checkout, two signing keys (alice and bob)
-#   elixir ctl.exs up               install the next version in the dev checkout and deploy it
-#   elixir ctl.exs down             `mix hotcode.rollback`: undo the last deploy
-#   elixir ctl.exs goto N           up or down until the node runs version N
-#   elixir ctl.exs maintenance on   the node's before_deploy hook vetoes deploys (off: lifts it)
-#   elixir ctl.exs restart          stop the node's VM and start it again (stored patches return)
-#   elixir ctl.exs status           what the node runs, what `up` and `down` would do
-#   elixir ctl.exs stop             stop the node and Postgres (only the processes `start` started) [--keep]
+#   elixir ctl.exs start            throwaway Postgres + three nodes (v1) in the background,
+#                                   connected by Erlang distribution; a dev checkout; two
+#                                   signing keys (alice and bob)
+#   elixir ctl.exs up               install the next version in the dev checkout and deploy it:
+#                                   a rolling deploy across the three nodes, with a health gate
+#     [--only a,b]                  build once, sign, and push it to these nodes only (--local);
+#                                   the others are left behind
+#     [--auto-rollback-after 10s]   (with --only) sign the deadman policy into the release
+#   elixir ctl.exs down             `mix hotcode.rollback`: undo the last deploy on every node
+#   elixir ctl.exs goto N           up or down until the cluster runs version N
+#   elixir ctl.exs maintenance on|off [a,b,c]   the node's before_deploy hook vetoes deploys
+#   elixir ctl.exs health NODE fail|ok          the node's health gate fails (or passes) after a deploy
+#   elixir ctl.exs cluster          the version table of every node, and what each one is doing
+#   elixir ctl.exs cluster mode MODE [a,b,c]    convergence mode (report, converge, auto), at runtime
+#   elixir ctl.exs cluster wait [converged|gave-up]   wait for the cluster to be on one release
+#                                   again (default), or for the lagging nodes to give up pulling
+#                                   and the head release's deadman deadline to pass
+#   elixir ctl.exs restart          stop the three VMs and start them again (stored patches return)
+#   elixir ctl.exs status           what each node runs, what `up` and `down` would do
+#   elixir ctl.exs stop             stop the nodes and Postgres (only what `start` started) [--keep]
 #
-# The node needs TWO signatures (threshold 2) for every deploy and every rollback. `up` and
+# The nodes need TWO signatures (threshold 2) for every deploy and every rollback. `up` and
 # `down` hold both keys (`--key alice.key --key bob.key`), except for v10, which goes the way
 # two people would: `mix hotcode.build`, `mix hotcode.sign` by each, `mix hotcode.push`.
 # Every `mix hotcode.deploy` runs with `--json`: `up` prints its exit code and what the last
-# line of its output says (the contract a CI job relies on). v11 is deployed twice with
-# `--requires`: first naming a release that is not live (refused), then v10's (accepted).
+# line of its output says (the contract a CI job relies on). v4 is signed with `--requires`
+# naming v3's patch; v11 is deployed twice with `--requires`: first naming a release that is
+# not live (refused), then v10's (accepted).
 #
-# PULSE_NODE_ERL_OPTIONS="-sname pulse -setcookie c" is passed to the node only (to attach a shell).
+# The three nodes are pulse_a, pulse_b and pulse_c @127.0.0.1, one Erlang cookie (random per
+# run, in the run file), one shared Postgres. Each has its own ports, its own patch store, hook
+# log and flag files under WORK/nodes/X, and its own copy of one build (WORK/nodes/X/app), as three hosts
+# run one release image. `mix hotcode.*` talks to pulse_a over HTTP; pulse_a rolls the patch to
+# the other two over distribution. ctl.exs itself joins the cluster as a HIDDEN node (never a
+# deploy target) to read the version table and to change the convergence mode.
 #
-# Needs elixir/mix, cargo, and PostgreSQL's initdb/pg_ctl/createdb on PATH, network for
-# `mix deps.get` and crates.io the first time, and ports 4043 (websocket), 4044 (TCP feed) and
-# 4752 (deploys) free. Everything it creates lives in one directory under the system temp dir;
-# the state of a run is kept in $PULSE_RUN (default: <tmp>/hotcode_pulse.run.json), so a
-# second run can sit beside it.
+# Needs elixir/mix, cargo, PostgreSQL's initdb/pg_ctl/createdb on PATH, `epmd` (it comes with
+# Erlang and starts with the first node), network for `mix deps.get` and crates.io the first
+# time, and these ports free:
+#
+#   node     websocket  TCP feed  deploys
+#   pulse_a  4043       4044      4752
+#   pulse_b  4053       4054      4762
+#   pulse_c  4063       4064      4772
+#
+# Everything it creates lives in one directory under the system temp dir; the state of a run is
+# kept in $PULSE_RUN (default: <tmp>/hotcode_pulse.run.json), so a second run can sit beside it.
 
 defmodule Ctl do
   @root Path.expand(__DIR__)
   @hotcode Path.expand("../..", __DIR__)
-  @web 4043
-  @feed 4044
-  @deploy 4752
+  @nodes %{
+    "a" => %{"web" => 4043, "feed" => 4044, "deploy" => 4752},
+    "b" => %{"web" => 4053, "feed" => 4054, "deploy" => 4762},
+    "c" => %{"web" => 4063, "feed" => 4064, "deploy" => 4772}
+  }
+  @tags ["a", "b", "c"]
+  # `mix hotcode.*` talks to this node; it coordinates every roll
+  @entry "a"
   @last 12
-  # releases the node is expected to refuse: `up` tries each once, later moves go around them
+  # releases the nodes are expected to refuse: `up` tries each once, later moves go around them
   @bad [4, 5, 12]
   # a release that is deployed, seen, and rolled back: later versions are built without it
   @regression [7]
@@ -42,7 +70,9 @@ defmodule Ctl do
   @two_person 10
   # the release deployed with `--requires`: once naming a release that is not live, once v10
   @requires 11
-  # separates its two attempts in the output
+  # releases signed with `--requires` naming an earlier release's patch
+  @requires_of %{4 => 3}
+  # separates two attempts in the output
   @attempt "-- next attempt --"
   @changes %{
     1 => "baseline: replies {n, ck}",
@@ -50,7 +80,8 @@ defmodule Ctl do
       "the Counter struct in every channel gains a field (migrated in place); replies {v, count, ck, prev}",
     3 =>
       "a NEW Rust NIF module beside the old one + a Postgres column added first; replies nest the checksum",
-    4 => "REFUSED on purpose: the Ticker's state migration raises on the live state",
+    4 =>
+      "REFUSED on purpose: the Ticker's state migration raises on the live state (signed with --requires v3)",
     5 =>
       "REFUSED on purpose: the Ticker's migration is fixed but its downgrade clause is missing",
     6 => "a dependency bump: phoenix 1.8.16 -> 1.8.17, jason 1.4.4 -> 1.4.5",
@@ -70,23 +101,48 @@ defmodule Ctl do
   @managed ["mix.exs", "mix.lock", "config", "lib", "priv", "native/crates", "stats"]
 
   def main(["start" | _]), do: start()
-  def main(["up" | _]), do: with_run(&up/1)
+  def main(["up" | rest]), do: with_run(&up(&1, up_opts(rest)))
   def main(["down" | _]), do: with_run(&down/1)
   def main(["goto", n | _]), do: with_run(&goto(&1, String.to_integer(n)))
 
-  def main(["maintenance", on_off | _]) when on_off in ["on", "off"],
-    do: with_run(&maintenance(&1, on_off == "on"))
+  def main(["maintenance", on_off | rest]) when on_off in ["on", "off"],
+    do: with_run(&maintenance(&1, on_off == "on", tags(rest)))
 
+  def main(["health", tag, ok_fail]) when tag in @tags and ok_fail in ["ok", "fail"],
+    do: with_run(&health(&1, tag, ok_fail == "fail"))
+
+  def main(["cluster"]), do: with_run(&cluster_show/1)
+
+  def main(["cluster", "mode", mode | rest]) when mode in ["off", "report", "converge", "auto"],
+    do: with_run(&cluster_mode(&1, String.to_atom(mode), tags(rest)))
+
+  def main(["cluster", "wait" | rest]) when rest in [[], ["converged"]],
+    do: with_run(&wait_converged/1)
+
+  def main(["cluster", "wait", "gave-up"]), do: with_run(&wait_gave_up/1)
   def main(["restart" | _]), do: with_run(&restart/1)
   def main(["status" | _]), do: with_run(&status/1)
   def main(["stop" | rest]), do: with_run(&stop(&1, "--keep" in rest))
 
   def main(_) do
-    IO.puts(
-      "usage: elixir ctl.exs start | up | down | goto N | maintenance on|off | restart | status | stop [--keep]"
-    )
+    IO.puts("""
+    usage: elixir ctl.exs start | up [--only a,b] [--auto-rollback-after 10s] | down | goto N
+                          | maintenance on|off [a,b,c] | health a|b|c fail|ok
+                          | cluster [mode report|converge|auto [a,b,c] | wait [converged|gave-up]]
+                          | restart | status | stop [--keep]\
+    """)
 
     System.halt(2)
+  end
+
+  defp tags([]), do: @tags
+  defp tags([list | _]), do: String.split(list, ",", trim: true) |> Enum.filter(&(&1 in @tags))
+
+  defp up_opts(argv) do
+    {o, _} =
+      OptionParser.parse!(argv, strict: [only: :string, auto_rollback_after: :string])
+
+    %{only: o[:only] && tags([o[:only]]), auto_rollback: o[:auto_rollback_after]}
   end
 
   # -- start ----------------------------------------------------------------------------
@@ -95,14 +151,14 @@ defmodule Ctl do
     if File.exists?(run_file()) do
       run = read_run()
 
-      if alive?(run["node_pid"]),
-        do: fail("already running (node pid #{run["node_pid"]}); `elixir ctl.exs stop` first")
+      if Enum.any?(@tags, &alive?(pid(run, &1))),
+        do: fail("already running; `elixir ctl.exs stop` first")
 
       File.rm!(run_file())
     end
 
-    for p <- [@web, @feed, @deploy], not free?(p), do: fail("port #{p} is in use")
-    for t <- ~w(mix cargo initdb pg_ctl createdb), do: need(t)
+    for {_, n} <- @nodes, {_, p} <- n, not free?(p), do: fail("port #{p} is in use")
+    for t <- ~w(mix cargo initdb pg_ctl createdb epmd), do: need(t)
 
     suffix = :crypto.strong_rand_bytes(4) |> Base.encode16(case: :lower)
     work = Path.join(System.tmp_dir!(), "hotcode_pulse_#{suffix}")
@@ -112,22 +168,29 @@ defmodule Ctl do
       "work" => work,
       "pg_port" => pg_port,
       "pg_dir" => Path.join(work, "pg"),
-      "web" => @web,
-      "feed" => @feed,
-      "deploy" => @deploy,
+      "cookie" => "pulse_" <> (:crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)),
+      "nodes" =>
+        Map.new(@nodes, fn {t, ports} -> {t, Map.put(ports, "name", "pulse_#{t}@127.0.0.1")} end),
       "current" => 1,
       "stack" => [],
       "refused" => [],
-      "skipped" => []
+      "skipped" => [],
+      "behind" => %{}
     }
 
     File.mkdir_p!(work)
+    for t <- @tags, do: File.mkdir_p!(node_work(run, t))
     write_run(run)
 
-    step("Postgres: a throwaway cluster on port #{pg_port} (#{run["pg_dir"]})")
+    step(
+      "Postgres: a throwaway cluster on port #{pg_port} (#{run["pg_dir"]}), shared by the nodes"
+    )
+
     start_postgres(run)
 
-    step("two checkouts of v1: #{work}/node (what runs) and #{work}/dev (what you deploy from)")
+    step(
+      "two checkouts of v1: #{work}/node (what the three nodes run) and #{work}/dev (what you deploy from)"
+    )
 
     for dir <- [node_dir(run), dev_dir(run)] do
       sync_tree(dir, files_for(1))
@@ -144,46 +207,68 @@ defmodule Ctl do
 
     mix!(["ecto.migrate"], node_dir(run), run)
 
-    step("two signing keys, alice and bob: the node is told only their public halves")
+    # one build, copied to each node's own directory, as three hosts get one release image
+    # (the copies are byte for byte the same, so a patch built against one fits all three)
+    for t <- @tags, do: {_, 0} = System.cmd("cp", ["-R", node_dir(run), app_dir(run, t)])
+
+    step("two signing keys, alice and bob: the nodes are told only their public halves")
 
     for who <- ["alice", "bob"],
         do: mix!(["hotcode.gen_key", who, "--dir", keys(run)], dev_dir(run), run)
 
-    run = launch_node(run)
+    run = launch_nodes(run)
+
+    lines =
+      for t <- @tags do
+        n = run["nodes"][t]
+
+        "  #{n["name"]}  os pid #{n["pid"]}  ws://127.0.0.1:#{n["web"]}/socket/websocket  " <>
+          "feed 127.0.0.1:#{n["feed"]}  deploys http://127.0.0.1:#{n["deploy"]}"
+      end
 
     IO.puts("""
 
-    node up (os pid #{run["node_pid"]}): v1, needs 2 signatures (alice and bob) per deploy
-      websocket  ws://127.0.0.1:#{@web}/socket/websocket?vsn=2.0.0   (topic room:lobby)
-      tcp feed   127.0.0.1:#{@feed}   (send a line, get "<n> <line> <pid>")
-      deploys    http://127.0.0.1:#{@deploy}
+    three nodes up, v1, each needs 2 signatures (alice and bob) per deploy:
+    #{Enum.join(lines, "\n")}
       postgres   psql -h 127.0.0.1 -p #{pg_port} -U postgres pulse
+      a shell    iex --name you@127.0.0.1 --cookie #{run["cookie"]} --remsh pulse_a@127.0.0.1
 
     next: `elixir check.exs` in another terminal, then `elixir ctl.exs up`
     """)
   end
 
-  # the node: `mix run --no-halt` in the node checkout, detached
-  defp launch_node(run, flags \\ []) do
-    step("the node: mix run --no-halt (log: #{run["work"]}/node.log)")
-    log = Path.join(run["work"], "node.log")
-    pub = fn who -> run |> keys() |> Path.join("#{who}.pub") |> File.read!() |> String.trim() end
+  # the nodes: `mix run --no-halt` in the shared node checkout, detached, one per node
+  defp launch_nodes(run, flags \\ ["--no-compile", "--no-deps-check"]) do
+    step("the nodes: mix run --no-halt (logs: #{run["work"]}/nodes/*/node.log)")
+    run = Enum.reduce(@tags, run, &launch_node(&2, &1, flags))
 
-    node_env =
-      [
-        {"PULSE_ALICE_PUB", pub.("alice")},
-        {"PULSE_BOB_PUB", pub.("bob")},
-        {"PULSE_STORE", Path.join(run["work"], "store")},
-        {"PULSE_MAINTENANCE", maintenance_flag(run)},
-        {"PULSE_HOOK_LOG", hook_log(run)},
-        {"WEB_PORT", "#{@web}"},
-        {"FEED_PORT", "#{@feed}"},
-        {"DEPLOY_PORT", "#{@deploy}"}
-      ] ++
-        if(opts = System.get_env("PULSE_NODE_ERL_OPTIONS"),
-          do: [{"ELIXIR_ERL_OPTIONS", opts}],
-          else: []
-        )
+    for t <- @tags,
+        {k, p} <- run["nodes"][t],
+        k in ["web", "feed", "deploy"],
+        do: wait_port(p, pid(run, t), node_log(run, t))
+
+    mesh!(run)
+    run
+  end
+
+  defp launch_node(run, t, flags) do
+    pub = fn who -> run |> keys() |> Path.join("#{who}.pub") |> File.read!() |> String.trim() end
+    n = run["nodes"][t]
+    peers = Enum.map_join(@tags, ",", &run["nodes"][&1]["name"])
+
+    node_env = [
+      {"ELIXIR_ERL_OPTIONS", "-name #{n["name"]} -setcookie #{run["cookie"]}"},
+      {"PULSE_ALICE_PUB", pub.("alice")},
+      {"PULSE_BOB_PUB", pub.("bob")},
+      {"PULSE_STORE", Path.join(node_work(run, t), "store")},
+      {"PULSE_MAINTENANCE", flag(run, t, "MAINTENANCE")},
+      {"PULSE_UNHEALTHY", flag(run, t, "UNHEALTHY")},
+      {"PULSE_HOOK_LOG", hook_log(run, t)},
+      {"PULSE_PEERS", peers},
+      {"WEB_PORT", "#{n["web"]}"},
+      {"FEED_PORT", "#{n["feed"]}"},
+      {"DEPLOY_PORT", "#{n["deploy"]}"}
+    ]
 
     # detached, so it outlives this command; `exec` all the way down (mix, elixir, erl), so the
     # pid printed by `$!` is the VM itself, and `stop` kills exactly that pid
@@ -192,38 +277,62 @@ defmodule Ctl do
         "sh",
         [
           "-c",
-          "nohup mix run --no-halt #{Enum.join(flags, " ")} >> '#{log}' 2>&1 < /dev/null & echo $!"
+          "nohup mix run --no-halt #{Enum.join(flags, " ")} >> '#{node_log(run, t)}' 2>&1 < /dev/null & echo $!"
         ],
-        cd: node_dir(run),
+        cd: app_dir(run, t),
         env: env(run) ++ node_env
       )
 
-    pid = String.trim(out)
-    run = Map.put(run, "node_pid", pid)
+    run = put_in(run, ["nodes", t, "pid"], String.trim(out))
     write_run(run)
-    for p <- [@web, @feed, @deploy], do: wait_port(p, pid, log)
     run
+  end
+
+  # every node sees the other two, and its version table knows all three
+  defp mesh!(run) do
+    connect!(run)
+    deadline = now() + 30_000
+
+    wait_until(deadline, "the three nodes did not connect to each other", fn ->
+      Enum.all?(@tags, fn t ->
+        others = for o <- @tags, o != t, do: String.to_atom(name(run, o))
+
+        with peers when is_list(peers) <- rpc(run, t, Node, :list, []),
+             true <- Enum.all?(others, &(&1 in peers)),
+             rows when is_list(rows) <- rpc(run, t, Hotcode.Cluster, :members, []) do
+          Enum.count(rows, &(&1.status == :up)) == 3
+        else
+          _ -> false
+        end
+      end)
+    end)
+
+    IO.puts("  connected: every node sees the other two, and its version table lists all three")
   end
 
   # -- moving between versions ----------------------------------------------------------
 
-  defp up(run) do
+  defp up(run, opts) do
     case next_up(run) do
       nil -> fail("already at the last version (v#{@last})")
-      v -> deploy(run, v)
+      v -> deploy(run, v, opts)
     end
   end
 
-  defp down(%{"stack" => []}), do: fail("nothing to roll back: the node runs v1 as it booted")
+  defp down(%{"stack" => []}), do: fail("nothing to roll back: the nodes run v1 as they booted")
 
   defp down(%{"stack" => [from | rest]} = run) do
     to = List.first(rest, 1)
-    step("down: v#{from} -> v#{to}  (mix hotcode.rollback, signed by alice and bob)")
+
+    step(
+      "down: v#{from} -> v#{to}  (mix hotcode.rollback, signed by alice and bob, on every node)"
+    )
+
     t0 = System.monotonic_time(:millisecond)
     hooks = hook_mark(run)
 
     {out, status} =
-      mix(["hotcode.rollback", deploy_url()] ++ both_keys(run), dev_dir(run), run)
+      mix(["hotcode.rollback", deploy_url(run)] ++ both_keys(run), dev_dir(run), run)
 
     log(run, "rollback-v#{from}", out)
     if status != 0, do: fail("rollback failed (exit #{status}):\n#{out}")
@@ -238,8 +347,10 @@ defmodule Ctl do
     print_hooks(run, hooks)
 
     skipped = if from in @regression, do: Enum.uniq([from | run["skipped"]]), else: run["skipped"]
-    write_run(%{run | "current" => to, "stack" => rest, "skipped" => skipped})
-    IO.puts("node now on v#{to} (#{System.monotonic_time(:millisecond) - t0} ms)")
+    run = %{run | "current" => to, "stack" => rest, "skipped" => skipped}
+    write_run(run)
+    version_table(run, to)
+    IO.puts("cluster now on v#{to} (#{System.monotonic_time(:millisecond) - t0} ms)")
   end
 
   defp goto(_run, n) when n < 1 or n > @last, do: fail("versions are 1..#{@last}")
@@ -249,30 +360,35 @@ defmodule Ctl do
 
     cond do
       run["current"] == n ->
-        IO.puts("the node runs v#{n}")
+        IO.puts("the cluster runs v#{n}")
 
       n < run["current"] ->
         down(run)
         goto(read_run(), n)
 
-      # `up` skips a release the node has already refused, so it may overshoot: stop here
+      # `up` skips a release the nodes have already refused, so it may overshoot: stop here
       v == nil or v > n ->
-        IO.puts("the node runs v#{run["current"]}; v#{n} was refused or rolled back")
+        IO.puts("the cluster runs v#{run["current"]}; v#{n} was refused or rolled back")
 
       true ->
-        deploy(run, v)
+        deploy(run, v, %{only: nil, auto_rollback: nil})
         if read_run()["current"] == run["current"], do: fail("v#{v} was not deployed")
         goto(read_run(), n)
     end
   end
 
-  # the next version above the current one that the node has not refused (or seen rolled
+  # the next version above the current one that the nodes have not refused (or seen rolled
   # back as a regression) yet
   defp next_up(%{"current" => c} = run),
     do: Enum.find((c + 1)..@last//1, &(&1 not in run["refused"] and &1 not in run["skipped"]))
 
-  defp deploy(run, v) do
-    step("up: v#{run["current"]} -> v#{v}  #{@changes[v]}")
+  defp deploy(run, v, opts) do
+    where =
+      if opts.only,
+        do: "pushed to #{Enum.join(opts.only, ", ")} only",
+        else: "rolled across a, b, c"
+
+    step("up: v#{run["current"]} -> v#{v}  #{@changes[v]}  (#{where})")
     dev = dev_dir(run)
     changed = sync_tree(dev, files_for(v))
     build_nifs(dev)
@@ -285,64 +401,171 @@ defmodule Ctl do
     if Enum.any?(changed, &String.starts_with?(&1, "priv/repo/migrations")) do
       # EXPAND: the schema change goes in BEFORE the code that uses it. A deploy ships
       # beams, never migrations, and a rollback leaves the (nullable) column in place.
-      IO.puts("  new migration: mix ecto.migrate, BEFORE the deploy")
+      IO.puts("  new migration: mix ecto.migrate, BEFORE the deploy (one database for all nodes)")
       mix!(["ecto.migrate"], dev, run)
     end
 
-    # the build runs at low priority: on a real deploy it would not share the node's machine
+    # the build runs at low priority: on a real deploy it would not share the nodes' machine
     mix!(["compile"], dev, run)
     hooks = hook_mark(run)
     t0 = System.monotonic_time(:millisecond)
+    requires = requires_flags(run, v)
 
     {out, status} =
       cond do
-        v == @two_person -> two_person(run, v)
-        v == @requires -> with_requires(run)
-        true -> mix(["hotcode.deploy", deploy_url(), "--json"] ++ both_keys(run), dev, run)
+        opts.only ->
+          push_only(run, v, opts, requires)
+
+        v == @two_person ->
+          two_person(run, v)
+
+        v == @requires ->
+          with_requires(run)
+
+        true ->
+          mix(
+            ["hotcode.deploy", deploy_url(run), "--json"] ++ requires ++ both_keys(run),
+            dev,
+            run
+          )
       end
 
     ms = System.monotonic_time(:millisecond) - t0
     log(run, "deploy-v#{v}", out)
 
-    if v != @two_person do
+    if v != @two_person and opts.only == nil do
       print_deploy(last_attempt(out))
       IO.puts("  --json: " <> cli_result(last_attempt(out), status))
     end
+
+    failure = out |> last_attempt() |> json_line() |> find_key("failure")
 
     cond do
       status == 0 ->
         print_hooks(run, hooks)
         patches = Map.put(Map.get(run, "patches", %{}), "#{v}", patch_version(out))
+        behind = if opts.only, do: Map.new(@tags -- opts.only, &{&1, run["current"]}), else: %{}
 
-        write_run(
-          Map.merge(run, %{"current" => v, "stack" => [v | run["stack"]], "patches" => patches})
-        )
+        run =
+          Map.merge(run, %{
+            "current" => v,
+            "stack" => [v | run["stack"]],
+            "patches" => patches,
+            "behind" => behind
+          })
 
-        IO.puts("node now on v#{v} (#{ms} ms: build the patch, sign, send, apply)")
+        write_run(run)
+        if opts.only, do: show_table(run), else: version_table(run, v)
+        IO.puts("cluster head now v#{v} (#{ms} ms: build the patch, sign, send, apply)")
 
         if v in @bad,
-          do: fail("v#{v} was supposed to be REFUSED by the node, and it was deployed")
+          do: fail("v#{v} was supposed to be REFUSED by the nodes, and it was deployed")
 
       v in @bad and out =~ "migration_failed" ->
         run = %{run | "refused" => Enum.uniq([v | run["refused"]])}
         write_run(run)
 
         IO.puts(
-          "\e[33mREFUSED by the node, as intended\e[0m (#{ms} ms): everything was put back, it " <>
-            "still runs v#{run["current"]}. " <>
+          "\e[33mREFUSED by #{failure_node(failure)}, as intended\e[0m (#{ms} ms): everything was " <>
+            "put back, the cluster still runs v#{run["current"]}. " <>
             if(n = next_up(run), do: "`up` now goes to v#{n}.", else: "`up` has nothing left.")
+        )
+
+      out =~ "requires_not_applied" ->
+        IO.puts(
+          "\e[33mREFUSED at :plan by #{failure_node(failure)}\e[0m (#{ms} ms): " <>
+            "#{find_key(failure || %{}, "reason")}: the release it names is not live there " <>
+            "(live elsewhere: #{live_elsewhere(run, failure)}). No node ran v#{v}: the roll " <>
+            "stops before it touches any. `up` will try v#{v} again."
         )
 
       out =~ "vetoed_by_hook" ->
         IO.puts(
-          "\e[33mVETOED by the node's before_deploy hook (Pulse.Hooks: :maintenance_window)\e[0m " <>
-            "(#{ms} ms): nothing was loaded, it still runs v#{run["current"]}. " <>
-            "`elixir ctl.exs maintenance off`, then `up` again."
+          "\e[33mVETOED by #{failure_node(failure)}'s before_deploy hook (Pulse.Hooks: :maintenance_window)\e[0m " <>
+            "(#{ms} ms): the roll stopped at :plan, nothing was loaded on any node, the cluster " <>
+            "still runs v#{run["current"]}."
         )
+
+      failure && failure["stage"] == "health" ->
+        undone = Enum.map(failure["rolled_back"] || [], &undo_result/1)
+
+        IO.puts(
+          "\e[33mUNDONE: the health gate failed on #{failure_node(failure)}\e[0m " <>
+            "(#{failure["reason"]}); the nodes it had reached were rolled back: " <>
+            "#{Enum.join(undone, ", ")} (#{ms} ms). The cluster still runs v#{run["current"]}."
+        )
+
+        print_hooks(run, hooks)
+        version_table(run, run["current"])
 
       true ->
         fail("deploy of v#{v} failed (exit #{status}); full output in #{run["work"]}/logs")
     end
+  end
+
+  defp requires_flags(run, v) do
+    with r when is_integer(r) <- @requires_of[v],
+         p when is_binary(p) <- get_in(run, ["patches", "#{r}"]) do
+      IO.puts("  signed with --requires #{p} (v#{r}'s patch)")
+      ["--requires", p]
+    else
+      _ -> []
+    end
+  end
+
+  defp failure_node(nil), do: "a node"
+  defp failure_node(f), do: short_node(f["node"])
+  defp short_node(n), do: n |> to_string() |> String.replace("@127.0.0.1", "")
+
+  # one entry per node the failed roll had reached, `{node, result}` (inspected by the server)
+  defp undo_result([n, %{"ok" => true}]), do: "#{short_node(n)} undone"
+
+  defp undo_result(entry) do
+    text = if is_binary(entry), do: entry, else: inspect(entry)
+    node = Regex.run(~r/pulse_\w+/, text) |> List.wrap() |> List.first()
+    if text =~ ~r/\{:ok,/, do: "#{node} undone", else: "#{node} NOT undone: #{text}"
+  end
+
+  # Build once against pulse_a, both sign, push the same envelope to each node in `only` with
+  # `--local` (that node alone: no roll to its peers). The nodes left out are behind.
+  defp push_only(run, v, opts, requires) do
+    dev = dev_dir(run)
+    patch = Path.join(run["work"], "v#{v}-only.hcp")
+    alice = ["--key", key(run, "alice")]
+    deadman = if opts.auto_rollback, do: ["--auto-rollback-after", opts.auto_rollback], else: []
+    build = ["hotcode.build", deploy_url(run), "--out", patch] ++ alice ++ requires ++ deadman
+    sign = fn who -> ["hotcode.sign", patch, "--yes", "--key", key(run, who)] end
+
+    steps =
+      [
+        {"alice builds the patch#{if deadman != [], do: " with the deadman policy"}", build},
+        {"alice signs it", sign.("alice")},
+        {"bob signs it", sign.("bob")}
+      ] ++
+        for t <- opts.only do
+          {"pushed to #{name(run, t)} only",
+           ["hotcode.push", patch, deploy_url(run, t), "--local", "--json"] ++ alice}
+        end
+
+    Enum.reduce_while(steps, {"", 0}, fn {what, args}, {acc, _} ->
+      IO.puts("  \e[1m#{what}\e[0m: mix #{Enum.join(Enum.map(args, &short/1), " ")}")
+      {out, status} = mix(args, dev, run)
+      acc = acc <> "\n$ mix #{Enum.join(args, " ")}\n" <> out
+
+      for l <- String.split(out, "\n"),
+          l =~ ~r/^(patch |\s*AUTO-ROLLBACK|.*: \d signature)/,
+          do:
+            IO.puts(
+              "    " <>
+                (l
+                 |> String.replace(run_prefix(), "WORK/")
+                 |> String.trim()
+                 |> String.slice(0, 160))
+            )
+
+      if "--json" in args, do: IO.puts("    --json: " <> cli_result(out, status))
+      if status == 0, do: {:cont, {acc, 0}}, else: {:halt, {acc, status}}
+    end)
   end
 
   # Two people, two keys, one patch file: alice builds and signs, a push with ONE signature is
@@ -353,9 +576,9 @@ defmodule Ctl do
     dev = dev_dir(run)
     patch = Path.join(run["work"], "v#{v}.hcp")
     alice = ["--key", key(run, "alice")]
-    build = ["hotcode.build", deploy_url(), "--out", patch] ++ alice
+    build = ["hotcode.build", deploy_url(run), "--out", patch] ++ alice
     sign = fn who -> ["hotcode.sign", patch, "--yes", "--key", key(run, who)] end
-    push = ["hotcode.push", patch, deploy_url()] ++ alice
+    push = ["hotcode.push", patch, deploy_url(run)] ++ alice
 
     steps = [
       {"alice builds the patch", build, :ok},
@@ -397,9 +620,9 @@ defmodule Ctl do
     end)
   end
 
-  # v11 is signed with `--requires`, which names releases that must be live on the node. First
-  # it names v7's patch, which was rolled back (or a release that never existed): the node
-  # refuses it before anything is loaded (exit 4). Then it names v10's patch, which is live.
+  # v11 is signed with `--requires`, which names releases that must be live on every node.
+  # First it names v7's patch, which was rolled back (or a release that never existed): the
+  # nodes refuse it before anything is loaded (exit 4). Then it names v10's patch, which is live.
   defp with_requires(run) do
     patches = Map.get(run, "patches", %{})
     gone = if 7 in run["skipped"], do: patches["7"], else: nil
@@ -407,7 +630,7 @@ defmodule Ctl do
     live = patches["10"] || fail("v10's patch version is not known: deploy v10 with `up` first")
 
     deploy = fn req ->
-      ["hotcode.deploy", deploy_url(), "--json", "--requires", req] ++ both_keys(run)
+      ["hotcode.deploy", deploy_url(run), "--json", "--requires", req] ++ both_keys(run)
     end
 
     IO.puts("  \e[1mrequires #{gone}\e[0m (v7's patch, rolled back: not live)")
@@ -438,7 +661,8 @@ defmodule Ctl do
   defp cli_result(out, status) do
     case json_line(out) do
       %{"ok" => true} = j ->
-        "exit #{status}, ok true, status #{j["status"]}"
+        nodes = j |> find_key("nodes") |> then(&if is_map(&1), do: map_size(&1), else: "?")
+        "exit #{status}, ok true, status #{j["status"]}, #{nodes} node(s)"
 
       %{"ok" => false, "error" => e} ->
         "exit #{status}, ok false, error.kind #{e["kind"]} (exit_code #{e["exit_code"]})"
@@ -500,75 +724,358 @@ defmodule Ctl do
     end
   end
 
-  defp maintenance(run, on?) do
-    flag = maintenance_flag(run)
+  defp maintenance(run, on?, tags) do
+    for t <- tags do
+      if on?,
+        do:
+          File.write!(flag(run, t, "MAINTENANCE"), "deploys are vetoed while this file exists\n"),
+        else: File.rm(flag(run, t, "MAINTENANCE"))
+    end
 
-    if on? do
-      File.write!(flag, "deploys are vetoed while this file exists\n")
+    names = Enum.map_join(tags, ", ", &name(run, &1))
+
+    IO.puts(
+      if on?,
+        do:
+          "maintenance window ON on #{names}: the before_deploy hook (Pulse.Hooks) vetoes every deploy there",
+        else: "maintenance window OFF on #{names}: deploys are accepted again"
+    )
+  end
+
+  defp health(run, t, fail?) do
+    if fail?,
+      do: File.write!(flag(run, t, "UNHEALTHY"), "disk full (simulated by ctl.exs health)\n"),
+      else: File.rm(flag(run, t, "UNHEALTHY"))
+
+    IO.puts(
+      if fail?,
+        do:
+          "#{name(run, t)}: its health gate (Pulse.Health) FAILS from now on: a roll that reaches it is undone",
+        else: "#{name(run, t)}: its health gate passes again"
+    )
+  end
+
+  # -- the cluster: the version table, the convergence mode -----------------------------
+
+  defp cluster_show(run) do
+    connect!(run)
+    show_table(run)
+    for t <- @tags, do: IO.puts("  " <> converge_line(run, t))
+  end
+
+  defp cluster_mode(run, mode, tags) do
+    connect!(run)
+
+    for t <- tags do
+      conf = rpc(run, t, Application, :get_env, [:hotcode, :convergence, []])
+
+      :ok =
+        rpc(run, t, Application, :put_env, [
+          :hotcode,
+          :convergence,
+          Keyword.put(conf, :mode, mode)
+        ])
+    end
+
+    IO.puts(
+      "convergence mode #{inspect(mode)} on #{Enum.map_join(tags, ", ", &name(run, &1))} " <>
+        "(#{mode_text(mode)})"
+    )
+  end
+
+  defp mode_text(:report), do: "watches and reports, never pulls"
+  defp mode_text(:converge), do: "a node that is behind pulls the signed releases it lacks"
+
+  defp mode_text(:auto),
+    do: "converge, plus the deadman rollback of a release signed with a policy"
+
+  defp mode_text(:off), do: "nothing"
+
+  # every node runs one release again: the table, every node's converge report, and the state
+  # of this run brought in line with it
+  defp wait_converged(run) do
+    connect!(run)
+    step("waiting for the cluster to be on one release")
+    t0 = now()
+
+    versions =
+      wait_until(now() + 60_000, "the cluster did not converge within 60 s", fn ->
+        vs = for t <- @tags, do: rpc(run, t, Pulse, :version, [])
+        lin = for t <- @tags, do: rpc(run, t, Hotcode.Cluster.Members, :lineage, [])
+
+        if match?([v, v, v] when is_integer(v), vs) and
+             Enum.all?(lin, &match?(%{state: :converged}, &1)),
+           do: vs
+      end)
+
+    v = hd(versions)
+    IO.puts("  converged on v#{v} after #{now() - t0} ms")
+    for t <- @tags, do: IO.puts("  " <> converge_line(run, t))
+    # the head of the stack is what the cluster runs now (a release the deadman undid is gone)
+    stack = Enum.drop_while(run["stack"], &(&1 != v))
+    run = %{run | "current" => v, "stack" => stack, "behind" => %{}}
+    write_run(run)
+    print_audit(run)
+    show_table(read_run())
+  end
+
+  # Every lagging node gave up pulling (its converge state is :failed), and the head release's
+  # deadman deadline has passed. In :converge mode that is all: nothing is undone.
+  defp wait_gave_up(run) do
+    connect!(run)
+    lagging = Map.keys(run["behind"])
+    if lagging == [], do: fail("no node is behind")
+    ahead = @tags -- lagging
+
+    step(
+      "waiting for #{Enum.join(lagging, ", ")} to give up pulling, and for the deadman deadline"
+    )
+
+    wait_until(now() + 60_000, "the lagging nodes did not give up within 60 s", fn ->
+      Enum.all?(lagging, &match?(%{converge: %{state: :failed}}, report(run, &1)))
+    end)
+
+    for t <- lagging, do: IO.puts("  " <> converge_line(run, t))
+    head = rpc(run, hd(ahead), Hotcode.Loader, :status, []).head
+    policy = head[:auto_rollback] || fail("the head release carries no auto_rollback policy")
+    deadline = head.applied_at_wall + policy.after_ms
+
+    IO.puts(
+      "  head #{head.version} on #{Enum.join(ahead, ", ")}: undo after #{policy.after_ms} ms (#{max(deadline - System.os_time(:millisecond), 0)} ms from now)"
+    )
+
+    Process.sleep(max(deadline - System.os_time(:millisecond), 0) + 2_000)
+
+    for t <- ahead do
+      mode = rpc(run, t, Application, :get_env, [:hotcode, :convergence, []])[:mode]
+      top = rpc(run, t, Hotcode.Loader, :status, []).head
 
       IO.puts(
-        "maintenance window ON: the node's before_deploy hook (Pulse.Hooks) vetoes every deploy while #{flag} exists"
+        "  #{name(run, t)}: mode #{inspect(mode)}, deadline passed, still runs #{top && top.version}: " <>
+          if(top && top.version == head.version, do: "NOT undone", else: "undone")
       )
-    else
-      File.rm(flag)
-      IO.puts("maintenance window OFF: deploys are accepted again")
+    end
+
+    print_audit(run)
+  end
+
+  defp report(run, t), do: rpc(run, t, Hotcode.Cluster.Members, :report, [])
+
+  defp live_elsewhere(run, _failure) do
+    case @tags -- Map.keys(run["behind"]) do
+      [] -> "nowhere"
+      ts -> Enum.map_join(ts, ", ", &short_node(name(run, &1)))
     end
   end
 
-  # Persistence: the node is stopped and started again from the SAME checkout, which still
-  # holds v1 on disk. What it runs afterwards comes from its store: every patch it had applied
-  # (and not rolled back) is verified again and re-applied before the application starts.
+  # What each node's audit trail (WORK/nodes/X/store/audit.log, written by Hotcode.Audit) says
+  # about the cluster since the last time this was printed.
+  @cluster_events ~w(cluster_converge_attempt cluster_converge_failed cluster_auto_rollback
+                     cluster_auto_rollback_failed cluster_diverged cluster_converged)
+  defp print_audit(run) do
+    marks = Map.get(run, "audit_marks", %{})
+
+    marks =
+      Map.new(@tags, fn t ->
+        file = Path.join([node_work(run, t), "store", "audit.log"])
+        from = Map.get(marks, t, 0)
+
+        case File.read(file) do
+          {:ok, body} when byte_size(body) >= from ->
+            body
+            |> binary_part(from, byte_size(body) - from)
+            |> String.split("\n", trim: true)
+            |> Enum.map(&JSON.decode!/1)
+            |> Enum.filter(&(&1["event"] in @cluster_events))
+            |> Enum.each(&IO.puts("  #{t} audit: #{audit_text(&1)}"))
+
+            {t, byte_size(body)}
+
+          _ ->
+            {t, from}
+        end
+      end)
+
+    write_run(Map.put(run, "audit_marks", marks))
+  end
+
+  defp audit_text(%{"event" => "cluster_converge_attempt"} = e),
+    do:
+      "cluster_converge_attempt #{e["attempt"]}: #{e["result"]}, source #{short_node(e["source"])}" <>
+        if(e["reason"], do: ", reason #{String.slice(e["reason"], 0, 90)}", else: "") <>
+        if(e["versions"], do: ", versions #{Enum.join(List.wrap(e["versions"]), ",")}", else: "")
+
+  defp audit_text(%{"event" => "cluster_converge_failed"} = e),
+    do:
+      "cluster_converge_failed after #{e["attempts"]} attempt(s): #{String.slice(to_string(e["reason"]), 0, 90)}"
+
+  defp audit_text(%{"event" => "cluster_auto_rollback" <> _} = e) do
+    why = e["why"] || ""
+
+    "#{e["event"]}: coordinator #{short_node(e["coordinator"])}, release #{e["version"]}, " <>
+      "undone on #{Enum.map_join(List.wrap(e["nodes"]), ",", &short_node/1)}, laggards " <>
+      "#{Enum.map_join(List.wrap(e["laggards"]), ",", &short_node/1)}, why #{String.slice(to_string(why), 0, 160)}"
+  end
+
+  defp audit_text(e), do: "#{e["event"]} #{e["version"] || e["majority"] || ""}"
+
+  defp converge_line(run, t) do
+    case report(run, t) do
+      %{converge: cv, mode: mode} ->
+        base =
+          "#{name(run, t)}: mode #{inspect(mode)}, converge state #{inspect(cv.state)}, attempts #{cv.attempts}" <>
+            if(cv.last_error, do: ", last error #{inspect(cv.last_error, limit: 6)}", else: "")
+
+        case cv[:auto_rollback] do
+          %{} = ar ->
+            why = ar[:why] || %{}
+
+            base <>
+              "; deadman: coordinator #{short_node(ar[:coordinator])} undid #{ar[:version]} " <>
+              "on #{Enum.map_join(ar[:nodes] || [], ",", &short_node/1)}, laggards " <>
+              "#{Enum.map_join(ar[:laggards] || [], ",", &short_node/1)}, result #{ar[:result]}, " <>
+              "after_ms #{why[:after_ms]}, elapsed_ms #{why[:elapsed_ms]}, up #{why[:up]} of known #{why[:known]}"
+
+          _ ->
+            base
+        end
+
+      other ->
+        "#{name(run, t)}: no report (#{inspect(other)})"
+    end
+  end
+
+  # the version table as pulse_a sees it, and how the releases relate
+  defp show_table(run) do
+    connect!(run)
+    rows = rpc(run, @entry, Hotcode.Cluster, :members, [])
+    lin = rpc(run, @entry, Hotcode.Cluster.Members, :lineage, [])
+    vs = Map.new(@tags, &{name(run, &1), rpc(run, &1, Pulse, :version, [])})
+
+    IO.puts("  version table on #{name(run, @entry)}: #{lin.state}, #{lin.up} of #{lin.known} up")
+
+    for r <- List.wrap(rows), is_map(r) do
+      IO.puts(
+        "    #{r.node}  #{r.status}  pulse v#{vs[to_string(r.node)]}  patch #{r.version || "none"}  " <>
+          "on it #{r.on_version_ms} ms"
+      )
+    end
+  end
+
+  # after a roll: wait (a few seconds at most) for pulse_a's table to show every node on the
+  # new release, and say so; demo.exs checks this line
+  defp version_table(run, v) do
+    connect!(run)
+
+    result =
+      try do
+        wait_until(now() + 8_000, "", fn ->
+          vs = for t <- @tags, do: rpc(run, t, Pulse, :version, [])
+          lin = rpc(run, @entry, Hotcode.Cluster.Members, :lineage, [])
+          rows = rpc(run, @entry, Hotcode.Cluster, :members, [])
+
+          if vs == [v, v, v] and match?(%{state: :converged, up: 3}, lin) and
+               is_list(rows) and Enum.all?(rows, &(&1.status == :up)),
+             do: {lin, rows}
+        end)
+      catch
+        :timeout -> nil
+      end
+
+    case result do
+      {_lin, rows} ->
+        patches = rows |> Enum.map(& &1.version) |> Enum.uniq()
+
+        IO.puts(
+          "  version table on #{name(run, @entry)}: converged, 3 of 3 up, every node on pulse v#{v} (patch #{Enum.join(patches, ",")})"
+        )
+
+      nil ->
+        IO.puts("  version table on #{name(run, @entry)}: NOT converged on v#{v}")
+        show_table(run)
+    end
+  end
+
+  # -- restart --------------------------------------------------------------------------
+
+  # Persistence: the nodes are stopped and started again from the SAME checkout, which still
+  # holds v1 on disk. What they run afterwards comes from their stores: every patch a node had
+  # applied (and not rolled back) is verified again and re-applied before the application starts.
   defp restart(run) do
-    step("restart: the node's VM is stopped and started again (its checkout on disk is still v1)")
+    step(
+      "restart: the three VMs are stopped and started again (the checkout on disk is still v1)"
+    )
+
     t0 = System.monotonic_time(:millisecond)
     hooks = hook_mark(run)
     # a feed connection open across the stop: a real shutdown, so Pulse.Feed says bye
-    probe = feed_open()
+    probe = feed_open(run)
 
-    if alive?(run["node_pid"]) do
-      System.cmd("kill", [run["node_pid"]], stderr_to_stdout: true)
-      wait_dead(run["node_pid"], 100)
-    end
+    for t <- @tags,
+        alive?(pid(run, t)),
+        do: System.cmd("kill", [pid(run, t)], stderr_to_stdout: true)
+
+    for t <- @tags, do: wait_dead(pid(run, t), 100)
 
     IO.puts("  feed: a connection open across the stop #{feed_after_stop(probe)}")
 
-    for p <- [@web, @feed, @deploy], do: wait_free(p, 100)
-    IO.puts("  stopped os pid #{run["node_pid"]}")
-    stored = Path.wildcard(Path.join([run["work"], "store", "*.hcp"]))
-    IO.puts("  store: #{length(stored)} signed patch(es) on disk, re-verified at boot")
+    for t <- @tags,
+        {k, p} <- run["nodes"][t],
+        k in ["web", "feed", "deploy"],
+        do: wait_free(p, 100)
+
+    IO.puts("  stopped os pids #{Enum.map_join(@tags, ", ", &pid(run, &1))}")
+
+    for t <- @tags do
+      stored = Path.wildcard(Path.join([node_work(run, t), "store", "*.hcp"]))
+
+      IO.puts(
+        "  #{name(run, t)} store: #{length(stored)} signed patch(es) on disk, re-verified at boot"
+      )
+    end
+
     # the same build as before: nothing is compiled, and the dependencies are not re-checked
     # (the dev checkout shares the deps directory and has moved it on)
-    run = launch_node(run, ["--no-compile", "--no-deps-check"])
+    run = launch_nodes(run)
 
     print_hooks(run, hooks)
 
     {out, st} =
       mix(
-        ["hotcode.status", deploy_url(), "--json", "--key", key(run, "alice")],
+        ["hotcode.status", deploy_url(run), "--json", "--key", key(run, "alice")],
         dev_dir(run),
         run
       )
 
     history = out |> json_line() |> find_key("history")
     IO.puts("  hotcode.status --json (exit #{st}): history #{JSON.encode!(history)}")
+    version_table(run, run["current"])
 
     IO.puts(
-      "node restarted (os pid #{run["node_pid"]}, #{System.monotonic_time(:millisecond) - t0} ms); " <>
-        "it should answer as v#{run["current"]} without any deploy"
+      "nodes restarted (os pids #{Enum.map_join(@tags, ", ", &pid(run, &1))}, " <>
+        "#{System.monotonic_time(:millisecond) - t0} ms); they should answer as v#{run["current"]} without any deploy"
     )
   end
 
   defp status(run) do
-    IO.puts("node runs v#{run["current"]}: #{@changes[run["current"]]}")
+    IO.puts("cluster head v#{run["current"]}: #{@changes[run["current"]]}")
     IO.puts("deployed on top of v1: #{inspect(Enum.reverse(run["stack"]))}")
+    for {t, v} <- run["behind"], do: IO.puts("behind: #{name(run, t)} was left on v#{v}")
 
     if run["refused"] != [],
-      do: IO.puts("refused by the node: #{Enum.join(run["refused"], ", ")}")
+      do: IO.puts("refused by the nodes: #{Enum.join(run["refused"], ", ")}")
 
     if run["skipped"] != [],
       do: IO.puts("rolled back for good: #{Enum.join(run["skipped"], ", ")}")
 
-    if File.exists?(maintenance_flag(run)), do: IO.puts("maintenance window ON")
+    for t <- @tags do
+      flags = for f <- ["MAINTENANCE", "UNHEALTHY"], File.exists?(flag(run, t, f)), do: f
+
+      IO.puts(
+        "#{name(run, t)}: os pid #{pid(run, t)} #{if alive?(pid(run, t)), do: "alive", else: "NOT RUNNING"}" <>
+          if(flags == [], do: "", else: ", " <> Enum.join(flags, ", "))
+      )
+    end
 
     case next_up(run) do
       nil -> IO.puts("up:   nothing, v#{@last} is the last")
@@ -576,13 +1083,9 @@ defmodule Ctl do
     end
 
     case run["stack"] do
-      [] -> IO.puts("down: nothing, v1 is what the node booted")
+      [] -> IO.puts("down: nothing, v1 is what the nodes booted")
       [_ | rest] -> IO.puts("down: back to v#{List.first(rest, 1)}")
     end
-
-    IO.puts(
-      "node pid #{run["node_pid"]} #{if alive?(run["node_pid"]), do: "alive", else: "NOT RUNNING"}"
-    )
 
     IO.puts("work dir #{run["work"]}")
   end
@@ -590,11 +1093,11 @@ defmodule Ctl do
   # -- stop -----------------------------------------------------------------------------
 
   defp stop(run, keep?) do
-    for pid <- [run["node_pid"]], alive?(pid) do
-      System.cmd("kill", [pid], stderr_to_stdout: true)
-    end
+    for t <- @tags,
+        alive?(pid(run, t)),
+        do: System.cmd("kill", [pid(run, t)], stderr_to_stdout: true)
 
-    wait_dead(run["node_pid"], 50)
+    for t <- @tags, do: wait_dead(pid(run, t), 50)
 
     if File.exists?(Path.join(run["pg_dir"], "postmaster.pid")),
       do: pg(["pg_ctl", "-D", run["pg_dir"], "-m", "fast", "-w", "stop"])
@@ -721,6 +1224,40 @@ defmodule Ctl do
     end
   end
 
+  # -- distribution: ctl.exs as a hidden node ---------------------------------------------
+
+  defp connect!(run) do
+    unless Node.alive?() do
+      {:ok, _} =
+        :net_kernel.start(:"pulse_ctl_#{System.pid()}@127.0.0.1", %{
+          name_domain: :longnames,
+          hidden: true
+        })
+
+      Node.set_cookie(String.to_atom(run["cookie"]))
+    end
+  end
+
+  defp rpc(run, t, m, f, a) do
+    :erpc.call(String.to_atom(name(run, t)), m, f, a, 5_000)
+  catch
+    kind, reason -> {:rpc_failed, kind, reason}
+  end
+
+  defp wait_until(deadline, message, fun) do
+    cond do
+      result = fun.() ->
+        result
+
+      now() > deadline ->
+        if message == "", do: throw(:timeout), else: fail(message)
+
+      true ->
+        Process.sleep(250)
+        wait_until(deadline, message, fun)
+    end
+  end
+
   # -- plumbing -------------------------------------------------------------------------
 
   def run_file,
@@ -737,12 +1274,18 @@ defmodule Ctl do
 
   defp node_dir(run), do: Path.join(run["work"], "node")
   defp dev_dir(run), do: Path.join(run["work"], "dev")
+  defp node_work(run, t), do: Path.join([run["work"], "nodes", t])
+  defp app_dir(run, t), do: Path.join(node_work(run, t), "app")
+  defp node_log(run, t), do: Path.join(node_work(run, t), "node.log")
   defp keys(run), do: Path.join(run["work"], "keys")
   defp key(run, who), do: Path.join(keys(run), "#{who}.key")
   defp both_keys(run), do: ["--key", key(run, "alice"), "--key", key(run, "bob")]
-  defp maintenance_flag(run), do: Path.join(run["work"], "MAINTENANCE")
-  defp hook_log(run), do: Path.join(run["work"], "hooks.log")
-  defp deploy_url, do: "http://127.0.0.1:#{@deploy}"
+  defp flag(run, t, what), do: Path.join(node_work(run, t), what)
+  defp hook_log(run, t), do: Path.join(node_work(run, t), "hooks.log")
+  defp name(run, t), do: run["nodes"][t]["name"]
+  defp pid(run, t), do: run["nodes"][t]["pid"]
+  defp deploy_url(run, t \\ @entry), do: "http://127.0.0.1:#{run["nodes"][t]["deploy"]}"
+  defp now, do: System.monotonic_time(:millisecond)
 
   defp env(run),
     do: [
@@ -751,7 +1294,7 @@ defmodule Ctl do
       {"DATABASE_URL", "ecto://postgres@127.0.0.1:#{run["pg_port"]}/pulse"}
     ]
 
-  # nice: the compiler shares this machine with the node; it must not steal the node's CPU
+  # nice: the compiler shares this machine with the nodes; it must not steal their CPU
   defp mix(args, dir, run),
     do:
       System.cmd("nice", ["-n", "15", "mix" | args],
@@ -790,27 +1333,41 @@ defmodule Ctl do
     if m = Regex.run(~r/message: \\"(.*?)\\", /, out),
       do: IO.puts("  \e[33mnode: #{Enum.at(m, 1)}\e[0m")
 
-    if m = Regex.run(~r/"migrated" => (\d+)/, out),
-      do: IO.puts("  deployed: #{Enum.at(m, 1)} process(es) migrated")
-  end
+    # one answer per node: the roll went through each of them
+    case json_line(out) |> find_key("nodes") do
+      %{} = nodes when map_size(nodes) > 0 ->
+        IO.puts(
+          "  rolled across #{map_size(nodes)} node(s): #{nodes |> Map.keys() |> Enum.sort() |> Enum.map_join(", ", &short_node/1)}"
+        )
 
-  # Pulse.Hooks writes a line for every deploy and rollback it is told about
-  defp hook_mark(run) do
-    case File.stat(hook_log(run)) do
-      {:ok, %{size: size}} -> size
-      _ -> 0
+      _ ->
+        :ok
     end
   end
 
-  defp print_hooks(run, from) do
-    with {:ok, body} <- File.read(hook_log(run)) do
+  # Pulse.Hooks writes a line for every deploy and rollback it is told about, one log per node
+  defp hook_mark(run) do
+    Map.new(@tags, fn t ->
+      case File.stat(hook_log(run, t)) do
+        {:ok, %{size: size}} -> {t, size}
+        _ -> {t, 0}
+      end
+    end)
+  end
+
+  defp print_hooks(run, marks) do
+    for t <- @tags, {:ok, body} <- [File.read(hook_log(run, t))] do
+      from = Map.get(marks, t, 0)
+
       body
       |> binary_part(from, byte_size(body) - from)
       |> String.split("\n", trim: true)
       |> Enum.each(fn l ->
         text = l |> String.split(" ", parts: 2) |> List.last()
         # Pulse.Feed.terminate/2 writes to the same log
-        IO.puts("  " <> if(String.starts_with?(text, "feed: "), do: text, else: "hook: " <> text))
+        IO.puts(
+          "  #{t} " <> if(String.starts_with?(text, "feed: "), do: text, else: "hook: " <> text)
+        )
       end)
     end
   end
@@ -821,10 +1378,10 @@ defmodule Ctl do
     File.write!(Path.join(dir, "#{System.os_time(:millisecond)}-#{name}.log"), out)
   end
 
-  defp feed_open do
+  defp feed_open(run) do
     opts = [:binary, packet: :line, active: false]
 
-    with {:ok, s} <- :gen_tcp.connect(~c"127.0.0.1", @feed, opts, 2_000),
+    with {:ok, s} <- :gen_tcp.connect(~c"127.0.0.1", run["nodes"][@entry]["feed"], opts, 2_000),
          :ok <- :gen_tcp.send(s, "ctl:1\n"),
          {:ok, "1 ctl:1 " <> _} <- :gen_tcp.recv(s, 0, 2_000) do
       s
@@ -888,10 +1445,10 @@ defmodule Ctl do
         :ok
 
       not alive?(pid) ->
-        fail("the node exited while starting; its log (#{log}):\n#{File.read!(log)}")
+        fail("a node exited while starting; its log (#{log}):\n#{File.read!(log)}")
 
       tries == 0 ->
-        fail("the node did not open port #{port}; see #{log}")
+        fail("a node did not open port #{port}; see #{log}")
 
       true ->
         Process.sleep(200)

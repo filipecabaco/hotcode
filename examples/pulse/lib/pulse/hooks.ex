@@ -7,7 +7,8 @@ defmodule Pulse.Hooks do
     * `after_deploy/1` and `after_rollback/1` write a line to the hook log (what changed in
       the supervision tree, which application was restarted in place, which table's rows
       changed version) and announce the move
-      to every client in `room:lobby` (a `"notice"` event the checker counts).
+      to every client in `room:lobby`, on every node of the cluster (a `"notice"` event the
+      checker counts).
 
   They run inside the deploy, on the node, so they are quick and never raise.
   """
@@ -40,12 +41,14 @@ defmodule Pulse.Hooks do
       File.write!(log, line <> if(live?, do: "\n", else: " (while booting)\n"), [:append])
     end
 
+    # the PubSub is shared by the cluster: the clients of every node get this node's notice
     if live? do
       PulseWeb.Endpoint.broadcast("room:lobby", "notice", %{
         event: event,
         v: Pulse.version(),
         patch: patch,
-        id: System.unique_integer([:positive])
+        from: node(),
+        id: "#{node()}/#{System.unique_integer([:positive])}"
       })
     end
 

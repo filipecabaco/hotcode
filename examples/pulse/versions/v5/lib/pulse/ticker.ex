@@ -1,7 +1,8 @@
 defmodule Pulse.Ticker do
   @moduledoc """
   Broadcasts a numbered tick to every client in `room:lobby`, ten times a second. Each tick
-  also carries what the stats application reports (`PulseStats.info/0`).
+  also carries what the stats application reports (`PulseStats.info/0`) and the node that sent
+  it: the PubSub is shared by the cluster, so a client receives the ticks of every node.
   """
   use Hotcode.Versioned, vsn: 2
 
@@ -28,7 +29,7 @@ defmodule Pulse.Ticker do
   def handle_info(:tick, s) do
     seq = s.seq + 1
     up = DateTime.diff(DateTime.utc_now(), s.since)
-    tick = %{seq: seq, v: Pulse.version(), up: up, stats: PulseStats.info()}
+    tick = %{seq: seq, from: node(), v: Pulse.version(), up: up, stats: PulseStats.info()}
     PulseWeb.Endpoint.broadcast("room:lobby", "tick", tick)
     schedule()
     {:noreply, %{s | seq: seq}}
