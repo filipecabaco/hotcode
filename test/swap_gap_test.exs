@@ -72,9 +72,33 @@ defmodule Hotcode.SwapGapTest do
         strategy: :one_for_one
       )
 
+    # the supervisor is linked to the test process and stops after it; the next test must not
+    # start while the old worker still holds the name
+    on_exit(fn ->
+      ref = Process.monitor(sup)
+      Process.exit(sup, :shutdown)
+
+      receive do
+        {:DOWN, ^ref, :process, _, _} -> :ok
+      after
+        5_000 -> :ok
+      end
+
+      wait_gone(100)
+    end)
+
     GenServer.cast(@name, {:note, :before})
     assert Worker.log() == [:before]
     %{sup: sup}
+  end
+
+  defp wait_gone(0), do: :ok
+
+  defp wait_gone(tries) do
+    if Process.whereis(@name) do
+      Process.sleep(20)
+      wait_gone(tries - 1)
+    end
   end
 
   defp swap_async(sup), do: Task.async(fn -> Swap.child(sup, :w) end)
