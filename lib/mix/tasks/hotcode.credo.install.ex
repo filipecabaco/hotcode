@@ -47,26 +47,28 @@ defmodule Mix.Tasks.Hotcode.Credo.Install do
         do: patch(path, File.read!(path)),
         else: write_fresh(path)
 
-    case result do
-      {:ok, status} ->
-        Hotcode.CLI.say(message(status, path))
+    finish(result, path)
+  end
 
-        if File.exists?(path) and overrides_checks?(File.read!(path)) do
-          Hotcode.CLI.say(
-            "note: #{path} has a `checks: %{enabled: [...]}` list, which replaces the checks a plugin " <>
-              "registers. Add `extra: Hotcode.Credo.checks()` next to it, or run mix hotcode.check."
-          )
-        end
+  defp finish({:ok, status}, path) do
+    Hotcode.CLI.say(message(status, path))
 
-        Hotcode.CLI.ok(%{status: status, path: path})
-
-      :manual ->
-        Hotcode.CLI.fail(
-          :error,
-          "#{path} has no plugins list I can extend; add this to the `plugins:` of your " <>
-            "configuration: #{@plugin}"
-        )
+    if File.exists?(path) and overrides_checks?(File.read!(path)) do
+      Hotcode.CLI.say(
+        "note: #{path} has a `checks: %{enabled: [...]}` list, which replaces the checks a plugin " <>
+          "registers. Add `extra: Hotcode.Credo.checks()` next to it, or run mix hotcode.check."
+      )
     end
+
+    Hotcode.CLI.ok(%{status: status, path: path})
+  end
+
+  defp finish(:manual, path) do
+    Hotcode.CLI.fail(
+      :error,
+      "#{path} has no plugins list I can extend; add this to the `plugins:` of your " <>
+        "configuration: #{@plugin}"
+    )
   end
 
   @doc false
@@ -76,30 +78,26 @@ defmodule Mix.Tasks.Hotcode.Credo.Install do
   # exposed for tests: the new text of a configuration, or :manual
   def install_into(text) do
     lines = String.split(text, "\n")
-    code? = fn line -> not Regex.match?(~r/^\s*#/, line) end
 
-    if Enum.any?(lines, &(code?.(&1) and String.contains?(&1, "Hotcode.Credo.Plugin"))) do
+    if Enum.any?(lines, &(code?(&1) and String.contains?(&1, "Hotcode.Credo.Plugin"))) do
       {:already, text}
     else
       # every `plugins: [` outside a comment (each configuration of the file gets the plugin)
-      {out, patched} =
-        Enum.map_reduce(lines, 0, fn line, n ->
-          if code?.(line) and Regex.match?(~r/plugins:\s*\[/, line) do
-            line =
-              Regex.replace(~r/plugins:\s*\[(\s*\])?/, line, fn
-                _, "" -> "plugins: [#{@plugin}, "
-                _, _empty -> "plugins: [#{@plugin}]"
-              end)
-
-            {line, n + 1}
-          else
-            {line, n}
-          end
-        end)
-
+      {out, patched} = Enum.map_reduce(lines, 0, &add_plugin/2)
       if patched > 0, do: {:patched, Enum.join(out, "\n")}, else: :manual
     end
   end
+
+  defp code?(line), do: not Regex.match?(~r/^\s*#/, line)
+
+  defp add_plugin(line, n) do
+    if code?(line) and Regex.match?(~r/plugins:\s*\[/, line),
+      do: {Regex.replace(~r/plugins:\s*\[(\s*\])?/, line, &plugin_list/2), n + 1},
+      else: {line, n}
+  end
+
+  defp plugin_list(_, ""), do: "plugins: [#{@plugin}, "
+  defp plugin_list(_, _empty), do: "plugins: [#{@plugin}]"
 
   @doc false
   # a `checks: %{enabled: [...]}` list REPLACES the checks a plugin registers

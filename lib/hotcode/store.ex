@@ -98,6 +98,8 @@ defmodule Hotcode.Store do
   end
 
   @doc "Highest accepted `seq`, kept on disk so a restart cannot reopen the replay window."
+  # The path is `store_dir` (operator configuration) and a fixed file name.
+  # sobelow_skip ["Traversal.FileModule"]
   def read_seq do
     with dir when is_binary(dir) <- dir(),
          {:ok, text} <- File.read(Path.join(dir, "seq")),
@@ -125,20 +127,24 @@ defmodule Hotcode.Store do
   These files live in the store directory, so someone who can write there can delete
   them: protect the directory (see the module docs).
   """
+  # The path is `store_dir` (operator configuration) and a fixed file name.
+  # sobelow_skip ["Traversal.FileModule"]
   def revoked do
     with dir when is_binary(dir) <- dir(),
          {:ok, text} <- File.read(Path.join(dir, "revoked")) do
       text
       |> String.split("\n", trim: true)
-      |> Enum.flat_map(fn line ->
-        case Integer.parse(line) do
-          {n, ""} -> [n]
-          _ -> []
-        end
-      end)
+      |> Enum.flat_map(&revoked_seq/1)
       |> MapSet.new()
     else
       _ -> MapSet.new()
+    end
+  end
+
+  defp revoked_seq(line) do
+    case Integer.parse(line) do
+      {n, ""} -> [n]
+      _ -> []
     end
   end
 
@@ -171,6 +177,8 @@ defmodule Hotcode.Store do
   end
 
   # a crash mid-write must never leave a truncated number that LOWERS a counter
+  # The path is `store_dir` (operator configuration) and a name this module chose.
+  # sobelow_skip ["Traversal.FileModule"]
   defp atomic_write(path, bytes) do
     File.mkdir_p!(Path.dirname(path))
     File.write!(path <> ".tmp", bytes)
@@ -223,17 +231,20 @@ defmodule Hotcode.Store do
     end
   end
 
+  # The path is `store_dir` (operator configuration) and a file name listed from it.
+  # sobelow_skip ["Traversal.FileModule"]
   defp read_if(file, version, revoked) do
-    case label(file) do
-      {:ok, %{version: ^version, seq: seq}} ->
-        if MapSet.member?(revoked, seq), do: nil, else: File.read(file)
-
-      _ ->
-        nil
+    with {:ok, %{version: ^version, seq: seq}} <- label(file),
+         false <- MapSet.member?(revoked, seq) do
+      File.read(file)
+    else
+      _ -> nil
     end
   end
 
   # the version and seq a stored envelope's statement names; a label, not a verification
+  # The path is `store_dir` (operator configuration) and a file name listed from it.
+  # sobelow_skip ["Traversal.FileModule"]
   defp label(file) do
     with {:ok, bytes} <- File.read(file),
          {:ok, %{statement: statement}} <- Hotcode.Envelope.unpack(bytes),
@@ -248,6 +259,8 @@ defmodule Hotcode.Store do
   end
 
   @doc false
+  # The path is `store_dir` (operator configuration) and a file name listed from it.
+  # sobelow_skip ["Traversal.FileModule"]
   def drop_last do
     if enabled?(), do: files() |> List.last() |> then(&(&1 && File.rm(&1)))
     :ok
@@ -281,6 +294,9 @@ defmodule Hotcode.Store do
   replay order is the statements' `seq` anyway). `{:ok, []}` when the directory does not exist.
   """
   @spec fetch_dir(Path.t()) :: {:ok, [binary()]}
+  # The directory is the operator's own `store_fetch` configuration; only `*.hcp` names listed
+  # in it are read, and every envelope read is verified like a stored one.
+  # sobelow_skip ["Traversal.FileModule"]
   def fetch_dir(dir) do
     case File.ls(dir) do
       {:ok, names} ->
@@ -372,6 +388,8 @@ defmodule Hotcode.Store do
 
   defp do_reapply([], _prev_seq, _revoked), do: :ok
 
+  # The path is `store_dir` (operator configuration) and a file name listed from it.
+  # sobelow_skip ["Traversal.FileModule"]
   defp do_reapply([source | rest] = all, prev_seq, revoked) do
     with {:ok, bundle, force, seq, base, restart_apps, accept_major, signed} <- load(source),
          # rolled back since: forget it, but keep replaying anything that is still valid
@@ -401,7 +419,7 @@ defmodule Hotcode.Store do
           "hotcode: #{label_of(source)} patch #{name(source)} was rolled back; dropping it"
         )
 
-        with {:file, file} <- source, do: File.rm(file)
+        drop_revoked(source)
         do_reapply(rest, prev_seq, revoked)
 
       true ->
@@ -411,6 +429,12 @@ defmodule Hotcode.Store do
         discard(all, source, reason)
     end
   end
+
+  # a fetched envelope is not ours to delete
+  # The path is `store_dir` (operator configuration) and a file name listed from it.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp drop_revoked({:file, file}), do: File.rm(file)
+  defp drop_revoked(_fetched), do: :ok
 
   defp label_of({:file, _}), do: "stored"
   defp label_of({:fetched, _, _}), do: "fetched"
@@ -428,20 +452,20 @@ defmodule Hotcode.Store do
     end
   end
 
-  defp load({:file, file}) do
-    case Path.extname(file) do
-      ".hcp" ->
-        with {:ok, envelope} <- File.read(file),
-             {:ok, bundle, ctx} <- Hotcode.Trust.verify(envelope, mode: :stored) do
-          loaded(bundle, ctx)
-        else
-          {:error, reason} -> {:error, {:verification_failed, reason}}
-        end
+  defp load({:file, file}), do: load_file(Path.extname(file), file)
 
-      ".patch" ->
-        load_legacy(file)
+  # The path is `store_dir` (operator configuration) and a file name listed from it.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp load_file(".hcp", file) do
+    with {:ok, envelope} <- File.read(file),
+         {:ok, bundle, ctx} <- Hotcode.Trust.verify(envelope, mode: :stored) do
+      loaded(bundle, ctx)
+    else
+      {:error, reason} -> {:error, {:verification_failed, reason}}
     end
   end
+
+  defp load_file(".patch", file), do: load_legacy(file)
 
   defp loaded(bundle, ctx) do
     {:ok, bundle, ctx.force, ctx.seq, ctx.statement["base"] || %{},
@@ -451,7 +475,8 @@ defmodule Hotcode.Store do
 
   # Unsigned patches written by `Hotcode.Loader.deploy/2` itself, read back only when the node
   # runs with `unsafe_allow_unsigned` (tests and development).
-  # sobelow_skip ["Misc.BinToTerm"]
+  # The path is `store_dir` (operator configuration) and a file name listed from it.
+  # sobelow_skip ["Misc.BinToTerm", "Traversal.FileModule"]
   defp load_legacy(file) do
     if Application.get_env(:hotcode, :unsafe_allow_unsigned, false) do
       patch = file |> File.read!() |> :erlang.binary_to_term()
@@ -476,7 +501,9 @@ defmodule Hotcode.Store do
     end
   end
 
-  # verified statement, so creating an atom for an application name is safe here
+  # verified statement, so creating an atom for an application name is safe here: the names
+  # come from a statement whose signatures were checked against the trusted keys
+  # sobelow_skip ["DOS.StringToAtom"]
   defp existing_atoms(names), do: Enum.map(names, &String.to_atom/1)
 
   defp discard(all, source, reason) do
@@ -514,21 +541,22 @@ defmodule Hotcode.Store do
     mod = String.to_existing_atom(name)
 
     case :code.is_loaded(mod) do
-      {:file, _} ->
-        Base.encode16(mod.module_info(:md5))
-
-      false ->
-        case :code.get_object_code(mod) do
-          {^mod, bin, _} ->
-            {:ok, {_, md5}} = :beam_lib.md5(bin)
-            Base.encode16(md5)
-
-          :error ->
-            nil
-        end
+      {:file, _} -> Base.encode16(mod.module_info(:md5))
+      false -> object_md5(mod)
     end
   rescue
     ArgumentError -> nil
+  end
+
+  defp object_md5(mod) do
+    case :code.get_object_code(mod) do
+      {^mod, bin, _} ->
+        {:ok, {_, md5}} = :beam_lib.md5(bin)
+        Base.encode16(md5)
+
+      :error ->
+        nil
+    end
   end
 
   defp files do

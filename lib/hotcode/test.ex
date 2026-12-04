@@ -226,25 +226,9 @@ defmodule Hotcode.Test do
   def assert_roundtrip(module, %{__struct__: StreamData} = generator, opts) do
     {from, to} = vsns!(module, opts)
 
-    result =
-      check_all(generator, opts, fn state ->
-        case roundtrip(module, state, from, to) do
-          {:ok, _} -> {:ok, nil}
-          {:error, message} -> {:error, {state, message}}
-        end
-      end)
-
-    case result do
-      {:ok, _} ->
-        :ok
-
-      {:error, %{shrunk_failure: {state, message}, successful_runs: runs}} ->
-        flunk!(
-          message <>
-            "\n\nsmallest failing state (after #{runs} successful runs): " <>
-            inspect(state, pretty: true)
-        )
-    end
+    generator
+    |> check_all(opts, &property_roundtrip(module, &1, from, to))
+    |> property_result!()
   end
 
   def assert_roundtrip(module, state, opts) do
@@ -256,19 +240,29 @@ defmodule Hotcode.Test do
     end
   end
 
+  # one run of the property form: the failing state travels with the message, to be shrunk
+  defp property_roundtrip(module, state, from, to) do
+    case roundtrip(module, state, from, to) do
+      {:ok, _} -> {:ok, nil}
+      {:error, message} -> {:error, {state, message}}
+    end
+  end
+
+  defp property_result!({:ok, _}), do: :ok
+
+  defp property_result!({:error, %{shrunk_failure: {state, message}, successful_runs: runs}}) do
+    flunk!(
+      message <>
+        "\n\nsmallest failing state (after #{runs} successful runs): " <>
+        inspect(state, pretty: true)
+    )
+  end
+
   defp roundtrip(module, state, from, to) do
     with {:up, {:ok, migrated}} <- {:up, Versioned.code_change(module, to, from, state, [])},
          {:down, {:ok, back}} <-
            {:down, Versioned.code_change(module, to, {:down, from}, migrated, [])} do
-      if back == state do
-        {:ok, migrated}
-      else
-        {:error,
-         "rolling #{inspect(module)} back from v#{to} to v#{from} does not give back the state " <>
-           "it started from: a rollback would hand the old code a different state.\n\n" <>
-           "before the deploy: #{inspect(state, pretty: true)}\n" <>
-           "after deploy + rollback: #{inspect(back, pretty: true)}"}
-      end
+      roundtrip_result(module, state, migrated, back, from, to)
     else
       {:up, {:error, reason}} ->
         {:error,
@@ -282,22 +276,35 @@ defmodule Hotcode.Test do
     end
   end
 
+  defp roundtrip_result(_module, state, migrated, back, _from, _to) when back == state,
+    do: {:ok, migrated}
+
+  defp roundtrip_result(module, state, _migrated, back, from, to) do
+    {:error,
+     "rolling #{inspect(module)} back from v#{to} to v#{from} does not give back the state " <>
+       "it started from: a rollback would hand the old code a different state.\n\n" <>
+       "before the deploy: #{inspect(state, pretty: true)}\n" <>
+       "after deploy + rollback: #{inspect(back, pretty: true)}"}
+  end
+
   if Code.ensure_loaded?(StreamData) do
     defp check_all(generator, opts, fun) do
-      seed =
-        Keyword.get_lazy(opts, :seed, fn ->
-          exunit = Module.concat([ExUnit])
-
-          if Code.ensure_loaded?(exunit),
-            do: apply(exunit, :configuration, [])[:seed] || 0,
-            else: 0
-        end)
+      seed = Keyword.get_lazy(opts, :seed, &exunit_seed/0)
 
       StreamData.check_all(
         generator,
         [initial_seed: {0, 0, seed}, max_runs: Keyword.get(opts, :max_runs, 100)],
         fun
       )
+    end
+
+    # ExUnit's seed when ExUnit is there, without a compile-time dependency on it
+    defp exunit_seed do
+      exunit = Module.concat([ExUnit])
+
+      if Code.ensure_loaded?(exunit),
+        do: exunit.configuration()[:seed] || 0,
+        else: 0
     end
   else
     defp check_all(_generator, _opts, _fun) do
@@ -374,8 +381,20 @@ defmodule Hotcode.Test do
     report = deploy!(release, deploy_opts)
     alive!(pid, ref, label, "during the deploy")
     same_name!(server, pid, label)
+    not_lingering!(pid, report, label, own[:allow_lingering])
 
-    if pid in Enum.flat_map(report.lingering, &elem(&1, 1)) and !own[:allow_lingering] do
+    new_state = state_of(pid)
+    new_vsn = callback_vsn(pid)
+    check_state(label, before, new_state, old_vsn, new_vsn, own)
+
+    if own[:rollback], do: state_rolled_back!(pid, ref, label, before)
+
+    Process.demonitor(ref, [:flush])
+    %{pid: pid, before: unwrap(before), after: unwrap(new_state), report: report}
+  end
+
+  defp not_lingering!(pid, report, label, allow_lingering) do
+    if pid in Enum.flat_map(report.lingering, &elem(&1, 1)) and !allow_lingering do
       flunk!(
         "#{label} is still running the old code after the deploy: it loops through a local " <>
           "call (or sits in a long call) of the old module, so it never moved to the new code, " <>
@@ -383,42 +402,33 @@ defmodule Hotcode.Test do
           "loop call `__MODULE__.loop(...)` (a remote call), or use a GenServer."
       )
     end
+  end
 
-    new_state = state_of(pid)
-    new_vsn = callback_vsn(pid)
-    check_state(label, before, new_state, old_vsn, new_vsn, own)
+  defp state_rolled_back!(pid, ref, label, before) do
+    rollback!()
+    alive!(pid, ref, label, "during the rollback")
+    back = state_of(pid)
 
-    if own[:rollback] do
-      rollback!()
-      alive!(pid, ref, label, "during the rollback")
-      back = state_of(pid)
-
-      if back != before do
-        flunk!(
-          "rolling back did not give #{label} its state back: the old code now runs with a " <>
-            "state it did not write. Check the downgrade/2 clauses.\n\n" <>
-            "before the deploy: #{inspect(unwrap(before), pretty: true)}\n" <>
-            "after the rollback: #{inspect(unwrap(back), pretty: true)}"
-        )
-      end
+    if back != before do
+      flunk!(
+        "rolling back did not give #{label} its state back: the old code now runs with a " <>
+          "state it did not write. Check the downgrade/2 clauses.\n\n" <>
+          "before the deploy: #{inspect(unwrap(before), pretty: true)}\n" <>
+          "after the rollback: #{inspect(unwrap(back), pretty: true)}"
+      )
     end
-
-    Process.demonitor(ref, [:flush])
-    %{pid: pid, before: unwrap(before), after: unwrap(new_state), report: report}
   end
 
   # a process that is not an OTP process (a plain spawn) has no state to look at
-  defp state_of(pid) do
-    case Process.info(pid, :dictionary) do
-      {:dictionary, dict} ->
-        if Keyword.has_key?(dict, :"$initial_call"),
-          do: {:ok, :sys.get_state(pid, 5_000)},
-          else: :none
+  defp state_of(pid), do: pid |> Process.info(:dictionary) |> otp_state(pid)
 
-      nil ->
-        :none
-    end
+  defp otp_state({:dictionary, dict}, pid) do
+    if Keyword.has_key?(dict, :"$initial_call"),
+      do: {:ok, :sys.get_state(pid, 5_000)},
+      else: :none
   end
+
+  defp otp_state(nil, _pid), do: :none
 
   defp unwrap({:ok, state}), do: state
   defp unwrap(:none), do: nil
@@ -427,8 +437,7 @@ defmodule Hotcode.Test do
   defp check_state(_label, _before, :none, _old_vsn, _new_vsn, _own), do: :ok
 
   defp check_state(label, {:ok, before}, {:ok, new_state}, old_vsn, new_vsn, own) do
-    if new_state == before and is_integer(old_vsn) and is_integer(new_vsn) and old_vsn != new_vsn and
-         !own[:allow_same_state] do
+    if unmigrated?(new_state == before, old_vsn, new_vsn, own[:allow_same_state]) do
       flunk!(
         "state of #{label} was not migrated: the v#{old_vsn} shape was found after the deploy " <>
           "to v#{new_vsn}. Add an upgrade(#{old_vsn}, state) clause (use Hotcode.Versioned), or " <>
@@ -437,25 +446,41 @@ defmodule Hotcode.Test do
       )
     end
 
-    if check = own[:state] do
-      unless check.(new_state) do
-        flunk!(
-          if new_state == before do
-            "state of #{label} was not migrated: the state after the deploy is the one it had " <>
-              "before#{if old_vsn, do: " (v#{old_vsn} shape)", else: ""}, and state: rejects it. " <>
-              "Does the new code bump its vsn and migrate the old state?\n\n" <>
-              "state: #{inspect(new_state, pretty: true)}"
-          else
-            "state of #{label} after the deploy is not what state: expects: the migration " <>
-              "produced another shape.\n\nbefore: #{inspect(before, pretty: true)}\n" <>
-              "after:  #{inspect(new_state, pretty: true)}"
-          end
-        )
-      end
-    end
-
+    state_accepted!(own[:state], label, before, new_state, old_vsn)
     :ok
   end
+
+  # the state is unchanged although the vsn was bumped
+  defp unmigrated?(true, old_vsn, new_vsn, allow_same_state)
+       when is_integer(old_vsn) and is_integer(new_vsn) and old_vsn != new_vsn,
+       do: !allow_same_state
+
+  defp unmigrated?(_same, _old_vsn, _new_vsn, _allow_same_state), do: false
+
+  defp state_accepted!(check, _label, _before, _new_state, _old_vsn) when check in [nil, false],
+    do: :ok
+
+  defp state_accepted!(check, label, before, new_state, old_vsn) do
+    unless check.(new_state) do
+      flunk!(state_rejected(new_state == before, label, before, new_state, old_vsn))
+    end
+  end
+
+  defp state_rejected(true = _same, label, _before, new_state, old_vsn) do
+    "state of #{label} was not migrated: the state after the deploy is the one it had " <>
+      "before#{vsn_shape(old_vsn)}, and state: rejects it. " <>
+      "Does the new code bump its vsn and migrate the old state?\n\n" <>
+      "state: #{inspect(new_state, pretty: true)}"
+  end
+
+  defp state_rejected(false = _same, label, before, new_state, _old_vsn) do
+    "state of #{label} after the deploy is not what state: expects: the migration " <>
+      "produced another shape.\n\nbefore: #{inspect(before, pretty: true)}\n" <>
+      "after:  #{inspect(new_state, pretty: true)}"
+  end
+
+  defp vsn_shape(vsn) when vsn in [nil, false], do: ""
+  defp vsn_shape(vsn), do: " (v#{vsn} shape)"
 
   @doc """
   Deploys new code under `server` several times in a row (`times:`, default 2) and fails when
@@ -487,75 +512,75 @@ defmodule Hotcode.Test do
     {_, deploy_opts} = Keyword.split(opts, [:times, :probe, :then])
     releases = redeploys(release, times, opts[:then])
     ref = Process.monitor(pid)
+    run = %{pid: pid, ref: ref, label: label, probe: probe, count: length(releases)}
 
     reports =
       releases
       |> Enum.with_index(1)
-      |> Enum.map(fn {rel, i} ->
-        report =
-          case deploy(rel, deploy_opts) do
-            {:ok, report} ->
-              report
-
-            {:error, {:lingering_old_code, lingering}} ->
-              flunk!(
-                "deploy #{i} of #{length(releases)} was refused: " <>
-                  describe_lingering(lingering, pid) <>
-                  "\n\nHotcode refuses the deploy instead of letting the VM kill those processes."
-              )
-
-            {:error, reason} ->
-              flunk!("deploy #{i} of #{length(releases)} failed: #{describe(reason)}")
-          end
-
-        if probe do
-          try do
-            probe.(pid)
-          catch
-            kind, reason ->
-              alive!(pid, ref, label, "after deploy #{i}")
-
-              flunk!(
-                "probe: failed on #{label} after deploy #{i}: " <>
-                  Exception.format_banner(kind, reason)
-              )
-          end
-        end
-
-        alive!(pid, ref, label, "after deploy #{i}")
-        report
-      end)
+      |> Enum.map(fn {rel, i} -> redeploy(rel, i, deploy_opts, run) end)
 
     Process.demonitor(ref, [:flush])
     reports
   end
 
-  defp redeploys(release, times, nil) do
-    case release do
-      %Release{} ->
-        [release | Enum.map(1..(times - 1)//1, &Release.variant(release, &1))]
-
-      _ ->
-        raise ArgumentError,
-              "assert_survives_redeploy/3 can only rebuild a Hotcode.Test.Release: " <>
-                "pass the later releases with then: [...]"
-    end
+  # one deploy of assert_survives_redeploy/3: deploy, probe, and the process must still be there
+  defp redeploy(rel, i, deploy_opts, run) do
+    report = rel |> deploy(deploy_opts) |> redeployed!(i, run)
+    probe!(run.probe, i, run)
+    alive!(run.pid, run.ref, run.label, "after deploy #{i}")
+    report
   end
+
+  defp redeployed!({:ok, report}, _i, _run), do: report
+
+  defp redeployed!({:error, {:lingering_old_code, lingering}}, i, run) do
+    flunk!(
+      "deploy #{i} of #{run.count} was refused: " <>
+        describe_lingering(lingering, run.pid) <>
+        "\n\nHotcode refuses the deploy instead of letting the VM kill those processes."
+    )
+  end
+
+  defp redeployed!({:error, reason}, i, run),
+    do: flunk!("deploy #{i} of #{run.count} failed: #{describe(reason)}")
+
+  defp probe!(probe, _i, _run) when probe in [nil, false], do: nil
+
+  defp probe!(probe, i, %{pid: pid, ref: ref, label: label}) do
+    probe.(pid)
+  catch
+    kind, reason ->
+      alive!(pid, ref, label, "after deploy #{i}")
+
+      flunk!(
+        "probe: failed on #{label} after deploy #{i}: " <>
+          Exception.format_banner(kind, reason)
+      )
+  end
+
+  defp redeploys(%Release{} = release, times, nil),
+    do: [release | Enum.map(1..(times - 1)//1, &Release.variant(release, &1))]
 
   defp redeploys(release, _times, more) when is_list(more), do: [release | more]
 
+  defp redeploys(_release, _times, nil) do
+    raise ArgumentError,
+          "assert_survives_redeploy/3 can only rebuild a Hotcode.Test.Release: " <>
+            "pass the later releases with then: [...]"
+  end
+
   defp describe_lingering(lingering, under_test) do
     Enum.map_join(lingering, "; ", fn {mod, pids} ->
-      who =
-        Enum.map_join(pids, ", ", fn p ->
-          if p == under_test, do: "#{inspect(p)} (the process under test)", else: inspect(p)
-        end)
+      who = Enum.map_join(pids, ", ", &lingering_pid(&1, under_test))
 
       "#{who} still run#{if length(pids) == 1, do: "s", else: ""} the code of #{inspect(mod)} " <>
         "from two deploys ago: a process that loops through a local call (or holds a fun of the " <>
         "old code) never moves to new code"
     end)
   end
+
+  defp lingering_pid(p, p), do: "#{inspect(p)} (the process under test)"
+  defp lingering_pid(p, _under_test), do: inspect(p)
 
   defp pid!(pid) when is_pid(pid), do: pid
 
@@ -567,15 +592,11 @@ defmodule Hotcode.Test do
   end
 
   defp label(pid) do
-    case Process.info(pid, :dictionary) do
-      {:dictionary, dict} ->
-        case Keyword.get(dict, :"$initial_call") do
-          {mod, _, _} -> "#{inspect(mod)} (#{inspect(pid)})"
-          _ -> inspect(pid)
-        end
-
-      nil ->
-        inspect(pid)
+    with {:dictionary, dict} <- Process.info(pid, :dictionary),
+         {mod, _, _} <- Keyword.get(dict, :"$initial_call") do
+      "#{inspect(mod)} (#{inspect(pid)})"
+    else
+      _ -> inspect(pid)
     end
   end
 
@@ -644,39 +665,45 @@ defmodule Hotcode.Test do
     name = module.__hotcode_table__().name
 
     migrated =
-      case chain(module, :upgrade, Enum.to_list(from..(to - 1)//1), rows) do
-        {:ok, migrated} ->
-          migrated
-
-        {:error, reason} ->
-          flunk!(
-            "#{inspect(module)} cannot upgrade rows from v#{from} to v#{to}: " <>
-              Table.describe_failure(name, reason)
-          )
-      end
+      module
+      |> chain(:upgrade, Enum.to_list(from..(to - 1)//1), rows)
+      |> rows_upgraded!(module, name, from, to)
 
     if Keyword.get(opts, :roundtrip, true) do
-      case chain(module, :downgrade, Enum.to_list(to..(from + 1)//-1), migrated) do
-        {:ok, back} ->
-          if Enum.sort(back) != Enum.sort(rows) do
-            flunk!(
-              "rolling table #{inspect(name)} back from v#{to} to v#{from} does not give back " <>
-                "its rows: a rollback would hand the old code rows it did not write.\n\n" <>
-                "before: #{inspect(rows, pretty: true)}\n" <>
-                "after upgrade + downgrade: #{inspect(back, pretty: true)}"
-            )
-          end
-
-        {:error, reason} ->
-          flunk!(
-            "table #{inspect(name)} could not be rolled back from v#{to} to v#{from}: " <>
-              Table.describe_failure(name, reason) <>
-              ". A deploy refuses a release it cannot roll back"
-          )
-      end
+      module
+      |> chain(:downgrade, Enum.to_list(to..(from + 1)//-1), migrated)
+      |> rows_downgraded!(rows, name, from, to)
     end
 
     migrated
+  end
+
+  defp rows_upgraded!({:ok, migrated}, _module, _name, _from, _to), do: migrated
+
+  defp rows_upgraded!({:error, reason}, module, name, from, to) do
+    flunk!(
+      "#{inspect(module)} cannot upgrade rows from v#{from} to v#{to}: " <>
+        Table.describe_failure(name, reason)
+    )
+  end
+
+  defp rows_downgraded!({:ok, back}, rows, name, from, to) do
+    if Enum.sort(back) != Enum.sort(rows) do
+      flunk!(
+        "rolling table #{inspect(name)} back from v#{to} to v#{from} does not give back " <>
+          "its rows: a rollback would hand the old code rows it did not write.\n\n" <>
+          "before: #{inspect(rows, pretty: true)}\n" <>
+          "after upgrade + downgrade: #{inspect(back, pretty: true)}"
+      )
+    end
+  end
+
+  defp rows_downgraded!({:error, reason}, _rows, name, from, to) do
+    flunk!(
+      "table #{inspect(name)} could not be rolled back from v#{to} to v#{from}: " <>
+        Table.describe_failure(name, reason) <>
+        ". A deploy refuses a release it cannot roll back"
+    )
   end
 
   @doc """
@@ -691,20 +718,7 @@ defmodule Hotcode.Test do
   def assert_table_deploy(module, release, opts \\ []) do
     name = module.__hotcode_table__().name
     {own, deploy_opts} = Keyword.split(opts, [:rollback])
-
-    old_vsn =
-      case Table.versions() do
-        %{^name => %{vsn: vsn}} ->
-          vsn
-
-        _ ->
-          flunk!(
-            "table #{inspect(name)} is not registered with Hotcode.Table: create it with " <>
-              "#{inspect(module)}.create() (not :ets.new/2), or Hotcode.Table.adopt/3 it, so a " <>
-              "deploy migrates it"
-          )
-      end
-
+    old_vsn = registered_vsn!(module, name)
     before = rows(name)
     report = deploy!(release, deploy_opts)
     new_vsn = module.__hotcode_table__().vsn
@@ -717,12 +731,7 @@ defmodule Hotcode.Test do
       )
     end
 
-    expected =
-      case chain(module, :upgrade, Enum.to_list(old_vsn..(new_vsn - 1)//1), before) do
-        {:ok, rows} -> Enum.sort(rows)
-        {:error, reason} -> flunk!(Table.describe_failure(name, reason))
-      end
-
+    expected = expected_rows!(module, name, old_vsn, new_vsn, before)
     now = rows(name)
 
     if now != expected do
@@ -733,22 +742,46 @@ defmodule Hotcode.Test do
       )
     end
 
-    if own[:rollback] do
-      rollback!()
-      back = rows(name)
-      back_vsn = Table.versions()[name][:vsn]
-
-      if back != before or back_vsn != old_vsn do
-        flunk!(
-          "rolling back did not give table #{inspect(name)} its rows back (v#{inspect(back_vsn)}, " <>
-            "expected v#{old_vsn}): the old code would read rows it did not write.\n\n" <>
-            "before the deploy: #{inspect(before, pretty: true)}\n" <>
-            "after the rollback: #{inspect(back, pretty: true)}"
-        )
-      end
-    end
+    if own[:rollback], do: table_rolled_back!(name, before, old_vsn)
 
     %{before: before, after: now, report: report}
+  end
+
+  defp registered_vsn!(module, name) do
+    case Table.versions() do
+      %{^name => %{vsn: vsn}} ->
+        vsn
+
+      _ ->
+        flunk!(
+          "table #{inspect(name)} is not registered with Hotcode.Table: create it with " <>
+            "#{inspect(module)}.create() (not :ets.new/2), or Hotcode.Table.adopt/3 it, so a " <>
+            "deploy migrates it"
+        )
+    end
+  end
+
+  # the rows the table held before the deploy, run through the new upgrade/2 chain
+  defp expected_rows!(module, name, old_vsn, new_vsn, before) do
+    case chain(module, :upgrade, Enum.to_list(old_vsn..(new_vsn - 1)//1), before) do
+      {:ok, rows} -> Enum.sort(rows)
+      {:error, reason} -> flunk!(Table.describe_failure(name, reason))
+    end
+  end
+
+  defp table_rolled_back!(name, before, old_vsn) do
+    rollback!()
+    back = rows(name)
+    back_vsn = Table.versions()[name][:vsn]
+
+    if back != before or back_vsn != old_vsn do
+      flunk!(
+        "rolling back did not give table #{inspect(name)} its rows back (v#{inspect(back_vsn)}, " <>
+          "expected v#{old_vsn}): the old code would read rows it did not write.\n\n" <>
+          "before the deploy: #{inspect(before, pretty: true)}\n" <>
+          "after the rollback: #{inspect(back, pretty: true)}"
+      )
+    end
   end
 
   defp rows(name), do: name |> :ets.tab2list() |> Enum.sort()
@@ -771,27 +804,34 @@ defmodule Hotcode.Test do
 
   defp step(module, fun, step, rows) do
     Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, acc} ->
-      if function_exported?(module, fun, 2) do
-        try do
-          case apply(module, fun, [step, row]) do
-            :delete -> {:cont, {:ok, acc}}
-            list when is_list(list) -> {:cont, {:ok, acc ++ list}}
-            new -> {:cont, {:ok, acc ++ [new]}}
-          end
-        rescue
-          e in FunctionClauseError ->
-            if match?(%{module: ^module, function: ^fun, arity: 2}, e),
-              do: {:halt, {:error, {:no_step, fun, step, row}}},
-              else: {:halt, {:error, {:step_failed, fun, step, Exception.message(e)}}}
-
-          e ->
-            {:halt, {:error, {:step_failed, fun, step, Exception.message(e)}}}
-        end
-      else
-        {:halt, {:error, {:no_step, fun, step, row}}}
-      end
+      if function_exported?(module, fun, 2),
+        do: step_row(module, fun, step, row, acc),
+        else: {:halt, {:error, {:no_step, fun, step, row}}}
     end)
   end
+
+  defp step_row(module, fun, step, row, acc) do
+    module |> apply(fun, [step, row]) |> add_rows(acc)
+  rescue
+    e -> {:halt, step_error(e, module, fun, step, row)}
+  end
+
+  defp add_rows(:delete, acc), do: {:cont, {:ok, acc}}
+  defp add_rows(list, acc) when is_list(list), do: {:cont, {:ok, acc ++ list}}
+  defp add_rows(new, acc), do: {:cont, {:ok, acc ++ [new]}}
+
+  # no clause of the step itself: the chain has no step for this row
+  defp step_error(
+         %FunctionClauseError{module: module, function: fun, arity: 2},
+         module,
+         fun,
+         step,
+         row
+       ),
+       do: {:error, {:no_step, fun, step, row}}
+
+  defp step_error(e, _module, fun, step, _row),
+    do: {:error, {:step_failed, fun, step, Exception.message(e)}}
 
   # -- load -----------------------------------------------------------------------------------
 

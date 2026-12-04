@@ -95,13 +95,7 @@ defmodule Mix.Tasks.Hotcode.Push do
         fleet(read!(file), opts)
 
       {[file, target], false} ->
-        if Enum.any?(@fleet_flags, &Keyword.has_key?(opts, &1)),
-          do:
-            Hotcode.CLI.fail(
-              :usage,
-              "--max-parallel, --soak, --max-failures, --health-url, --region-order and the rollback flags go with --targets/--target"
-            )
-
+        no_fleet_flags!(opts)
         push(read!(file), target, opts)
 
       {[_, _], true} ->
@@ -119,57 +113,72 @@ defmodule Mix.Tasks.Hotcode.Push do
     end
   end
 
+  defp no_fleet_flags!(opts) do
+    if Enum.any?(@fleet_flags, &Keyword.has_key?(opts, &1)),
+      do:
+        Hotcode.CLI.fail(
+          :usage,
+          "--max-parallel, --soak, --max-failures, --health-url, --region-order and the rollback flags go with --targets/--target"
+        )
+  end
+
   # --canary / --canary-region: only the canaries of a release that spreads itself
   @doc false
   def scope_opts(opts) do
-    scope =
-      cond do
-        opts[:local] && (opts[:canary] || opts[:canary_region]) ->
-          Hotcode.CLI.fail(:usage, "--local and --canary/--canary-region exclude each other")
+    scope = scope(opts[:local], opts[:canary] || opts[:canary_region], opts)
+    with_wait(scope, Hotcode.CLI.wait_opt(opts))
+  end
 
-        opts[:local] ->
-          [scope: :local]
+  defp scope(local, canary, opts) do
+    cond do
+      local && canary ->
+        Hotcode.CLI.fail(:usage, "--local and --canary/--canary-region exclude each other")
 
-        opts[:canary] || opts[:canary_region] ->
-          [scope: :canary, canary: opts[:canary], canary_region: opts[:canary_region]]
-          |> Enum.reject(fn {_, v} -> is_nil(v) end)
+      local ->
+        [scope: :local]
 
-        true ->
-          []
-      end
+      canary ->
+        [scope: :canary, canary: opts[:canary], canary_region: opts[:canary_region]]
+        |> Enum.reject(fn {_, v} -> is_nil(v) end)
 
-    case Hotcode.CLI.wait_opt(opts) do
-      nil -> scope
-      ms -> scope ++ [wait_for_old_code: ms]
+      true ->
+        []
     end
   end
+
+  defp with_wait(scope, nil), do: scope
+  defp with_wait(scope, ms), do: scope ++ [wait_for_old_code: ms]
 
   @doc false
   def push(envelope, target, opts) do
     deploy_opts = scope_opts(opts)
     client = Hotcode.CLI.client(target, opts)
+    plan = plan!(client, envelope)
 
-    plan =
-      case Hotcode.Client.plan(client, envelope) do
-        {:ok, plan} ->
-          Hotcode.CLI.print_plan(plan)
-          plan
+    if opts[:dry_run],
+      do: Hotcode.CLI.ok(%{status: :planned, plan: plan}),
+      else: deploy(client, envelope, plan, deploy_opts)
+  end
 
-        {:error, reason} ->
-          Hotcode.CLI.fail_reason("plan refused", reason)
-      end
+  defp plan!(client, envelope) do
+    case Hotcode.Client.plan(client, envelope) do
+      {:ok, plan} ->
+        Hotcode.CLI.print_plan(plan)
+        plan
 
-    if opts[:dry_run] do
-      Hotcode.CLI.ok(%{status: :planned, plan: plan})
-    else
-      case Hotcode.Client.deploy(client, envelope, deploy_opts) do
-        {:ok, result} ->
-          Hotcode.CLI.say("deployed: #{Hotcode.CLI.show(result)}")
-          Hotcode.CLI.ok(%{status: :deployed, plan: plan, result: result})
+      {:error, reason} ->
+        Hotcode.CLI.fail_reason("plan refused", reason)
+    end
+  end
 
-        {:error, reason} ->
-          Hotcode.CLI.fail_reason("deploy refused", reason)
-      end
+  defp deploy(client, envelope, plan, deploy_opts) do
+    case Hotcode.Client.deploy(client, envelope, deploy_opts) do
+      {:ok, result} ->
+        Hotcode.CLI.say("deployed: #{Hotcode.CLI.show(result)}")
+        Hotcode.CLI.ok(%{status: :deployed, plan: plan, result: result})
+
+      {:error, reason} ->
+        Hotcode.CLI.fail_reason("deploy refused", reason)
     end
   end
 
@@ -190,54 +199,63 @@ defmodule Mix.Tasks.Hotcode.Push do
     if keys == [],
       do: Hotcode.CLI.fail(:usage, "--key is required: it signs every request to every target")
 
-    rollback =
-      cond do
-        opts[:rollback_file] && opts[:rollback] == false ->
-          Hotcode.CLI.fail(:usage, "--rollback-file and --no-rollback exclude each other")
+    rollback = rollback_opt(opts, keys)
+    counts!(opts)
 
-        opts[:rollback_file] ->
-          {:envelope, read!(opts[:rollback_file])}
+    envelope
+    |> Hotcode.Fleet.run(targets, run_opts(opts, keys, rollback))
+    |> report()
+  end
 
-        opts[:rollback] == false ->
-          :none
+  defp rollback_opt(opts, keys) do
+    cond do
+      opts[:rollback_file] && opts[:rollback] == false ->
+        Hotcode.CLI.fail(:usage, "--rollback-file and --no-rollback exclude each other")
 
-        true ->
-          {:keys, keys}
-      end
+      opts[:rollback_file] ->
+        {:envelope, read!(opts[:rollback_file])}
 
+      opts[:rollback] == false ->
+        :none
+
+      true ->
+        {:keys, keys}
+    end
+  end
+
+  defp counts!(opts) do
     if (opts[:max_parallel] || 1) < 1, do: Hotcode.CLI.fail(:usage, "--max-parallel: 1 or more")
     if (opts[:max_failures] || 0) < 0, do: Hotcode.CLI.fail(:usage, "--max-failures: 0 or more")
     if (opts[:canary] || 0) < 0, do: Hotcode.CLI.fail(:usage, "--canary: 0 or more")
-
-    run_opts =
-      [
-        max_parallel: opts[:max_parallel],
-        canary: opts[:canary],
-        soak_ms: Hotcode.CLI.duration_opt(opts, :soak, 0),
-        max_failures: opts[:max_failures],
-        health_url: opts[:health_url],
-        health_timeout_ms: Hotcode.CLI.duration_opt(opts, :health_timeout, 1_000),
-        region_order: String.split(opts[:region_order] || "", ",", trim: true),
-        rollback: rollback,
-        dry_run: opts[:dry_run] || false,
-        wait_for_old_code: Hotcode.CLI.wait_opt(opts),
-        ctx: [key: hd(keys), cacertfile: opts[:cacert] || System.get_env("HOTCODE_CACERT")],
-        log: log_fun()
-      ]
-      |> Enum.reject(fn {_, v} -> is_nil(v) end)
-
-    case Hotcode.Fleet.run(envelope, targets, run_opts) do
-      {:ok, report} ->
-        Hotcode.CLI.say(summary(report))
-        Hotcode.CLI.ok(report)
-
-      {:error, :usage, %{message: why}} ->
-        Hotcode.CLI.fail(:usage, why)
-
-      {:error, kind, report} ->
-        Hotcode.CLI.fail(kind, "fleet push: " <> summary(report), report)
-    end
   end
+
+  defp run_opts(opts, keys, rollback) do
+    [
+      max_parallel: opts[:max_parallel],
+      canary: opts[:canary],
+      soak_ms: Hotcode.CLI.duration_opt(opts, :soak, 0),
+      max_failures: opts[:max_failures],
+      health_url: opts[:health_url],
+      health_timeout_ms: Hotcode.CLI.duration_opt(opts, :health_timeout, 1_000),
+      region_order: String.split(opts[:region_order] || "", ",", trim: true),
+      rollback: rollback,
+      dry_run: opts[:dry_run] || false,
+      wait_for_old_code: Hotcode.CLI.wait_opt(opts),
+      ctx: [key: hd(keys), cacertfile: opts[:cacert] || System.get_env("HOTCODE_CACERT")],
+      log: log_fun()
+    ]
+    |> Enum.reject(fn {_, v} -> is_nil(v) end)
+  end
+
+  defp report({:ok, report}) do
+    Hotcode.CLI.say(summary(report))
+    Hotcode.CLI.ok(report)
+  end
+
+  defp report({:error, :usage, %{message: why}}), do: Hotcode.CLI.fail(:usage, why)
+
+  defp report({:error, kind, report}),
+    do: Hotcode.CLI.fail(kind, "fleet push: " <> summary(report), report)
 
   # progress lines come from the per-target tasks too, which do not know about --json: decide here
   defp log_fun do

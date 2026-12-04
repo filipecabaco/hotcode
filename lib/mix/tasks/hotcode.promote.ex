@@ -34,42 +34,40 @@ defmodule Mix.Tasks.Hotcode.Promote do
       )
 
     client = Hotcode.CLI.client(target, opts)
+    envelope = envelope(opts[:file], client, opts)
 
-    envelope =
-      case opts[:file] do
-        nil ->
-          build(client, opts)
+    if opts[:out],
+      do: write_out(opts[:out], envelope),
+      else: promote(client, envelope)
+  end
 
-        path ->
-          case File.read(path) do
-            {:ok, bin} ->
-              bin
+  defp envelope(nil, client, opts), do: build(client, opts)
 
-            {:error, r} ->
-              Hotcode.CLI.fail(:usage, "cannot read #{path}: #{:file.format_error(r)}")
-          end
-      end
+  defp envelope(path, _client, _opts) do
+    case File.read(path) do
+      {:ok, bin} -> bin
+      {:error, r} -> Hotcode.CLI.fail(:usage, "cannot read #{path}: #{:file.format_error(r)}")
+    end
+  end
 
-    if opts[:out] do
-      case File.write(opts[:out], envelope) do
-        :ok ->
-          :ok
+  defp write_out(out, envelope) do
+    case File.write(out, envelope) do
+      :ok -> :ok
+      {:error, r} -> Hotcode.CLI.fail(:usage, "cannot write #{out}: #{:file.format_error(r)}")
+    end
 
-        {:error, r} ->
-          Hotcode.CLI.fail(:usage, "cannot write #{opts[:out]}: #{:file.format_error(r)}")
-      end
+    Hotcode.CLI.say("wrote #{out}; sign it with hotcode.sign, then --file")
+    Hotcode.CLI.ok(%{status: :built, out: out})
+  end
 
-      Hotcode.CLI.say("wrote #{opts[:out]}; sign it with hotcode.sign, then --file")
-      Hotcode.CLI.ok(%{status: :built, out: opts[:out]})
-    else
-      case Hotcode.Client.promote(client, envelope) do
-        {:ok, info} ->
-          Hotcode.CLI.say("promoted: #{Hotcode.CLI.show(info)}")
-          Hotcode.CLI.ok(%{status: :promoted, result: info})
+  defp promote(client, envelope) do
+    case Hotcode.Client.promote(client, envelope) do
+      {:ok, info} ->
+        Hotcode.CLI.say("promoted: #{Hotcode.CLI.show(info)}")
+        Hotcode.CLI.ok(%{status: :promoted, result: info})
 
-        {:error, reason} ->
-          Hotcode.CLI.fail_reason("promote refused", reason)
-      end
+      {:error, reason} ->
+        Hotcode.CLI.fail_reason("promote refused", reason)
     end
   end
 

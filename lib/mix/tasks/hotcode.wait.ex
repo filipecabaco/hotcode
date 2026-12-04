@@ -83,26 +83,28 @@ defmodule Mix.Tasks.Hotcode.Wait do
         Hotcode.CLI.fail(:pending, "the spread finished without halting", st)
 
       _ ->
-        if System.monotonic_time(:millisecond) >= deadline do
-          Hotcode.CLI.fail(
-            :pending,
-            "timed out waiting (phase #{inspect(phase)}): the spread is still going",
-            st
-          )
-        else
-          Process.sleep(interval)
-
-          st =
-            case Hotcode.Client.spread_status(client) do
-              {:ok, st} -> st
-              # one missed answer is not the end: ask again until the deadline
-              {:error, _} -> st
-            end
-
-          loop(client, st, until, interval, deadline, line)
-        end
+        wait_more(client, st, until, interval, deadline, line)
     end
   end
+
+  # not final yet: ask again after `interval`, unless the time is up
+  defp wait_more(client, st, until, interval, deadline, line) do
+    if System.monotonic_time(:millisecond) >= deadline do
+      Hotcode.CLI.fail(
+        :pending,
+        "timed out waiting (phase #{inspect(phase(st))}): the spread is still going",
+        st
+      )
+    else
+      Process.sleep(interval)
+      st = latest(Hotcode.Client.spread_status(client), st)
+      loop(client, st, until, interval, deadline, line)
+    end
+  end
+
+  defp latest({:ok, st}, _previous), do: st
+  # one missed answer is not the end: ask again until the deadline
+  defp latest({:error, _}, previous), do: previous
 
   defp phase(st), do: to_string(get(st, :phase))
 

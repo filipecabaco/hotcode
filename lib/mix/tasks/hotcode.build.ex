@@ -159,12 +159,7 @@ defmodule Mix.Tasks.Hotcode.Build do
   defp remote_manifest(nil, opts) do
     case Hotcode.Manifest.read(opts[:manifest]) do
       {:ok, m} ->
-        if m["otp"] && m["otp"] != System.otp_release(),
-          do:
-            Hotcode.CLI.say(
-              "warning: the manifest is of OTP #{m["otp"]}, this build runs OTP #{System.otp_release()}: the node will refuse the patch (:otp_mismatch)"
-            )
-
+        warn_otp(m["otp"])
         {:ok, m}
 
       {:error, why} ->
@@ -174,6 +169,14 @@ defmodule Mix.Tasks.Hotcode.Build do
 
   defp remote_manifest(target, opts),
     do: target |> Hotcode.CLI.client(opts) |> Hotcode.Client.manifest()
+
+  defp warn_otp(otp) do
+    if otp && otp != System.otp_release(),
+      do:
+        Hotcode.CLI.say(
+          "warning: the manifest is of OTP #{otp}, this build runs OTP #{System.otp_release()}: the node will refuse the patch (:otp_mismatch)"
+        )
+  end
 
   defp no_audience(nil),
     do: Hotcode.CLI.fail(:usage, "the manifest names no audience: pass --audience NAME")

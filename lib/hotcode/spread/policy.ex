@@ -55,18 +55,26 @@ defmodule Hotcode.Spread.Policy do
   def valid?(nil), do: true
 
   def valid?(%{} = p) do
-    Enum.all?(Map.keys(p), &(&1 in @keys)) and
-      ms?(p["soak_ms"]) and
-      (is_nil(p["deadline_ms"]) or (ms?(p["deadline_ms"]) and p["deadline_ms"] >= p["soak_ms"])) and
-      is_number(p["success"]) and p["success"] > 0 and p["success"] <= 1 and
-      canary?(p["canary"]) and
-      opt_count?(p["min_canaries"]) and
-      (is_nil(p["require_promote"]) or is_boolean(p["require_promote"])) and
-      spread?(p["spread"]) and
-      halt?(p["halt_failures"])
+    known_keys?(p, @keys) and timing?(p) and canary?(p["canary"]) and
+      opt_count?(p["min_canaries"]) and opt_boolean?(p["require_promote"]) and
+      spread?(p["spread"]) and halt?(p["halt_failures"])
   end
 
   def valid?(_), do: false
+
+  defp known_keys?(map, keys), do: Enum.all?(Map.keys(map), &(&1 in keys))
+
+  # the soak, the deadline (never before the soak ends) and the share of good samples
+  defp timing?(p),
+    do: ms?(p["soak_ms"]) and deadline?(p["deadline_ms"], p["soak_ms"]) and success?(p["success"])
+
+  defp deadline?(nil, _soak), do: true
+  defp deadline?(deadline, soak), do: ms?(deadline) and deadline >= soak
+
+  defp success?(x), do: is_number(x) and x > 0 and x <= 1
+
+  defp opt_boolean?(x), do: is_nil(x) or is_boolean(x)
+  defp opt_in?(x, range), do: is_nil(x) or (is_integer(x) and x in range)
 
   defp ms?(ms), do: is_integer(ms) and ms >= @min_ms and ms <= @max_ms
   defp count?(n), do: is_integer(n) and n >= 1 and n <= @max_count
@@ -85,17 +93,15 @@ defmodule Hotcode.Spread.Policy do
   defp spread?(nil), do: true
 
   defp spread?(%{} = s) do
-    Enum.all?(Map.keys(s), &(&1 in @spread_keys)) and
-      (is_nil(s["fanout"]) or (is_integer(s["fanout"]) and s["fanout"] in 1..100)) and
-      (is_nil(s["push_after_attempts"]) or
-         (is_integer(s["push_after_attempts"]) and s["push_after_attempts"] in 1..100)) and
-      (is_nil(s["max_unavailable_pct"]) or
-         (is_integer(s["max_unavailable_pct"]) and s["max_unavailable_pct"] in 1..100)) and
-      (is_nil(s["per_region"]) or is_boolean(s["per_region"])) and
-      (is_nil(s["order"]) or Map.has_key?(@orders, s["order"]))
+    known_keys?(s, @spread_keys) and
+      Enum.all?(~w(fanout push_after_attempts max_unavailable_pct), &opt_in?(s[&1], 1..100)) and
+      opt_boolean?(s["per_region"]) and order?(s["order"])
   end
 
   defp spread?(_), do: false
+
+  defp order?(nil), do: true
+  defp order?(order), do: Map.has_key?(@orders, order)
 
   defp halt?(nil), do: true
   defp halt?(n) when is_integer(n), do: n >= 1 and n <= 100_000
@@ -104,14 +110,13 @@ defmodule Hotcode.Spread.Policy do
 
   defp parse_pct(text) do
     case Regex.run(~r/\A(\d{1,3})%\z/, text) do
-      [_, n] ->
-        n = String.to_integer(n)
-        if n in 1..100, do: {:pct, n}, else: :error
-
-      _ ->
-        :error
+      [_, n] -> n |> String.to_integer() |> pct_in_range()
+      _ -> :error
     end
   end
+
+  defp pct_in_range(n) when n in 1..100, do: {:pct, n}
+  defp pct_in_range(_n), do: :error
 
   @doc "The policy of a verified statement, with defaults filled in: `nil` or `t:t/0`."
   @spec normalize(map() | nil) :: t() | nil
@@ -122,12 +127,7 @@ defmodule Hotcode.Spread.Policy do
     soak = p["soak_ms"]
 
     %{
-      canary:
-        case p["canary"] do
-          nil -> {:count, 1}
-          n when is_integer(n) -> {:count, n}
-          regions -> {:regions, regions}
-        end,
+      canary: normalize_canary(p["canary"]),
       min_canaries: p["min_canaries"] || 1,
       soak_ms: soak,
       deadline_ms: p["deadline_ms"] || min(2 * soak, @max_ms),
@@ -138,14 +138,17 @@ defmodule Hotcode.Spread.Policy do
       max_unavailable_pct: s["max_unavailable_pct"] || 10,
       per_region: s["per_region"] != false,
       order: Map.get(@orders, s["order"] || "region_by_region"),
-      halt_failures:
-        case p["halt_failures"] do
-          nil -> {:count, 1}
-          n when is_integer(n) -> {:count, n}
-          pct -> parse_pct(pct)
-        end
+      halt_failures: normalize_halt(p["halt_failures"])
     }
   end
+
+  defp normalize_canary(nil), do: {:count, 1}
+  defp normalize_canary(n) when is_integer(n), do: {:count, n}
+  defp normalize_canary(regions), do: {:regions, regions}
+
+  defp normalize_halt(nil), do: {:count, 1}
+  defp normalize_halt(n) when is_integer(n), do: {:count, n}
+  defp normalize_halt(pct), do: parse_pct(pct)
 
   @doc """
   The JSON field for `Hotcode.Envelope.build/2` from options: `canary:` (count or region list),

@@ -24,31 +24,35 @@ defmodule Hotcode.Spread.Plan do
   carries a rollout policy, as `%{version:, seq:, policy:, auto_rollback:}`, else `nil` (no
   release, a release without a policy, or a fork, which is never spread).
   """
-  def release(rows) do
-    lin = Hotcode.Cluster.Members.lineage_of(rows)
+  def release(rows), do: rows |> Hotcode.Cluster.Members.lineage_of() |> release_of(rows)
 
-    if lin.state in [:behind, :converged] and lin.head != nil do
-      head = lin.head
+  defp release_of(%{state: state, head: head}, rows)
+       when state in [:behind, :converged] and head != nil,
+       do: Enum.find_value(rows, &policy_head(&1, head))
 
-      Enum.find_value(rows, fn {_n, r} ->
-        case r.status == :up and Map.get(r, :head) do
-          %{version: ^head, seq: seq, rollout: %{} = policy} = h ->
-            %{version: head, seq: seq, policy: policy, auto_rollback: h[:auto_rollback]}
+  defp release_of(_lin, _rows), do: nil
 
-          _ ->
-            nil
-        end
-      end)
+  # the head's entry on a reachable node, when its signed statement carries a rollout policy
+  defp policy_head({_n, %{status: :up} = r}, head) do
+    case Map.get(r, :head) do
+      %{version: ^head, seq: seq, rollout: %{} = policy} = h ->
+        %{version: head, seq: seq, policy: policy, auto_rollback: h[:auto_rollback]}
+
+      _ ->
+        nil
     end
   end
+
+  defp policy_head(_row, _head), do: nil
 
   @doc "The role a row says it has for `rel` (`:pending` when it says nothing about it)."
-  def role_of(row, %{version: v, seq: s}) do
-    case Map.get(row, :spread) do
-      %{version: ^v, seq: ^s, role: role} when role != nil -> role
-      _ -> if row.version == v, do: :holder, else: :pending
-    end
-  end
+  def role_of(row, %{version: _, seq: _} = rel), do: said_role(Map.get(row, :spread), row, rel)
+
+  defp said_role(%{version: v, seq: s, role: role}, _row, %{version: v, seq: s}) when role != nil,
+    do: role
+
+  defp said_role(_spread, row, %{version: v}) when row.version == v, do: :holder
+  defp said_role(_spread, _row, _rel), do: :pending
 
   def stage_of(row, %{version: v, seq: s}) do
     case Map.get(row, :spread) do
@@ -83,50 +87,13 @@ defmodule Hotcode.Spread.Plan do
           do: n
 
     upgrading = for {n, r} <- up, stage_of(r, rel) == :upgrading, do: n
-
-    passed =
-      for {n, r} <- up,
-          r.version == rel.version,
-          role_of(r, rel) == :spreader or
-            (role_of(r, rel) == :canary and stage_of(r, rel) == :passed),
-          do: n
+    passed = for {n, r} <- up, r.version == rel.version, passed?(r, rel), do: n
 
     # reachable canaries without a verdict yet: none of them may be overruled by another passing
-    soaking =
-      for {n, r} <- up,
-          role_of(r, rel) == :canary and stage_of(r, rel) in [nil, :soaking],
-          do: n
+    soaking = for {n, r} <- up, soaking?(r, rel), do: n
 
-    promoted? =
-      Enum.any?(up, fn {_n, r} -> r.version == rel.version and role_of(r, rel) in @sources end)
-
-    said_halted =
-      Enum.find_value(rows, fn {_n, r} ->
-        case Map.get(r, :spread) do
-          %{version: v, seq: s, stage: :halted} = m when v == rel.version and s == rel.seq ->
-            if Map.get(m, :epoch, 0) >= epoch, do: Map.get(m, :reason) || :halted
-
-          _ ->
-            nil
-        end
-      end)
-
+    said_halted = Enum.find_value(rows, fn {_n, r} -> said_halted(r, rel, epoch) end)
     limit = Policy.halt_limit(rel.policy, length(rows))
-
-    # what every node can count for itself first; else what one said (a canary's deadline)
-    halted =
-      cond do
-        length(failed_now) >= limit -> {:failures, length(failed_now), limit}
-        said_halted != nil -> said_halted
-        true -> nil
-      end
-
-    failed_set = MapSet.new(failed)
-
-    # a node still in its health gate runs the release but may yet roll it back: not done
-    done? =
-      up != [] and upgrading == [] and
-        Enum.all?(up, fn {n, r} -> r.version == rel.version or MapSet.member?(failed_set, n) end)
 
     %{
       up: up,
@@ -136,12 +103,47 @@ defmodule Hotcode.Spread.Plan do
       wants_push: wants_push,
       passed_canaries: passed,
       soaking_canaries: soaking,
-      promoted?: promoted?,
-      done?: done?,
-      halted: halted,
+      promoted?: Enum.any?(up, fn {_n, r} -> source?(r, rel) end),
+      done?: done?(up, upgrading, MapSet.new(failed), rel),
+      halted: halted(length(failed_now), limit, said_halted),
       known: length(rows)
     }
   end
+
+  # a canary that passed, or one that already promoted itself
+  defp passed?(r, rel), do: passed_role?(role_of(r, rel), r, rel)
+
+  defp passed_role?(:spreader, _r, _rel), do: true
+  defp passed_role?(:canary, r, rel), do: stage_of(r, rel) == :passed
+  defp passed_role?(_role, _r, _rel), do: false
+
+  defp soaking?(r, rel), do: role_of(r, rel) == :canary and stage_of(r, rel) in [nil, :soaking]
+
+  # runs the release and serves it
+  defp source?(r, rel), do: r.version == rel.version and role_of(r, rel) in @sources
+
+  # what a node said about the release: halted (since the last resume), with its reason
+  defp said_halted(r, rel, epoch), do: halt_said(Map.get(r, :spread), rel, epoch)
+
+  defp halt_said(%{version: v, seq: s, stage: :halted} = m, rel, epoch)
+       when v == rel.version and s == rel.seq do
+    if Map.get(m, :epoch, 0) >= epoch, do: Map.get(m, :reason) || :halted
+  end
+
+  defp halt_said(_spread, _rel, _epoch), do: nil
+
+  # what every node can count for itself first; else what one said (a canary's deadline)
+  defp halted(failed_now, limit, _said_halted) when failed_now >= limit,
+    do: {:failures, failed_now, limit}
+
+  defp halted(_failed_now, _limit, said_halted), do: said_halted
+
+  # a node still in its health gate runs the release but may yet roll it back: not done
+  defp done?([], _upgrading, _failed_set, _rel), do: false
+  defp done?(_up, [_ | _], _failed_set, _rel), do: false
+
+  defp done?(up, [], failed_set, rel),
+    do: Enum.all?(up, fn {n, r} -> r.version == rel.version or MapSet.member?(failed_set, n) end)
 
   @doc """
   The canary verdict from its health samples (`[{at_ms, weight}]`, weight 1.0 for a good
@@ -262,82 +264,99 @@ defmodule Hotcode.Spread.Plan do
     * `:done`: every reachable node runs it (or failed)
     * `:idle`
   """
-  def decide(me, rows, local, now) do
-    case release(rows) do
-      nil ->
-        :none
+  def decide(me, rows, local, now), do: decide_release(release(rows), me, rows, local, now)
 
-      rel ->
-        if local.rel != {rel.version, rel.seq},
-          do: {:reset, rel},
-          else: decide_for(me, rows, local, now, rel, summary(rows, rel, local[:epoch] || 0))
+  defp decide_release(nil, _me, _rows, _local, _now), do: :none
+
+  defp decide_release(%{version: v, seq: s} = rel, _me, _rows, %{rel: mine}, _now)
+       when mine != {v, s},
+       do: {:reset, rel}
+
+  defp decide_release(rel, me, rows, local, now) do
+    sum = summary(rows, rel, local[:epoch] || 0)
+
+    case List.keyfind(rows, me, 0) do
+      nil ->
+        :idle
+
+      {_me, row} ->
+        decide_for(%{me: me, row: row, rows: rows, now: now, rel: rel, sum: sum}, local)
     end
   end
 
-  defp decide_for(me, rows, local, now, rel, sum) do
-    row = rows |> List.keyfind(me, 0) |> then(&(&1 && elem(&1, 1)))
-    # what this node did itself counts even before its own row in the table says so (the table
-    # hears of it a moment later): an upgraded node never pulls again
-    mine? = row != nil and (row.version == rel.version or local.role in @sources)
-    region = if row, do: region_of(row), else: "default"
-    halted = local.halted || sum.halted
+  # `ctx`: this node's name and row, the rows, the clock, the release and its summary. Each rule
+  # of the state machine is one clause below, tried in the order the rules apply.
+  defp decide_for(ctx, local) do
+    halted = local.halted || ctx.sum.halted
 
     cond do
-      row == nil ->
-        :idle
-
-      halted != nil and local.halted == nil ->
-        {:halt, halted}
-
-      halted != nil ->
-        case undo_plan(me, rows, local, now, rel) do
-          {:act, plan} -> {:undo, plan}
-          {:no, _} -> :idle
-        end
-
-      mine? and local.role in [nil, :pending] ->
-        if sum.promoted?, do: {:become, :upgraded}, else: {:become, :canary}
-
-      local.role == :canary and local.stage == :soaking ->
-        case verdict(local.samples, local.soak_from, now, rel.policy) do
-          :soaking -> :sample
-          {:passed, ratio} -> {:canary_passed, ratio}
-          {:halt, ratio} -> {:halt, {:canary_failed, ratio}}
-        end
-
-      # every reachable canary has passed (one still soaking may yet fail: it is not overruled),
-      # at least min_canaries of them, and the signed promote when the policy asks for one
-      local.role == :canary and local.stage == :passed ->
-        enough? =
-          length(sum.passed_canaries) >= rel.policy.min_canaries and sum.soaking_canaries == []
-
-        signed? = not rel.policy.require_promote or local.promote_signed
-
-        if enough? and signed?, do: :promote, else: :idle
-
-      mine? and sum.done? and local.stage != :done ->
-        :done
-
-      # a spreader or upgraded node pushes to a pending node that asked for it, when it is the one
-      # designated for that node (one pusher per node, no stampede)
-      mine? and local.role in @sources ->
-        case push_target(me, rows, local, now, rel, sum) do
-          nil -> :idle
-          {target, slot} -> {:push, target, slot}
-        end
-
-      mine? ->
-        :idle
-
-      local.role == :failed or local.busy ->
-        :idle
-
-      true ->
-        pending(me, region, rows, local, now, rel, sum)
+      halted != nil -> decide_halted(halted, ctx, local)
+      mine?(ctx, local) -> decide_mine(ctx, local)
+      true -> decide_other(ctx, local)
     end
   end
 
-  defp pending(me, region, rows, local, now, rel, sum) do
+  # what this node did itself counts even before its own row in the table says so (the table
+  # hears of it a moment later): an upgraded node never pulls again
+  defp mine?(%{row: row, rel: rel}, local),
+    do: row.version == rel.version or local.role in @sources
+
+  defp decide_halted(halted, _ctx, %{halted: nil}), do: {:halt, halted}
+
+  defp decide_halted(_halted, ctx, local),
+    do: ctx.me |> undo_plan(ctx.rows, local, ctx.now, ctx.rel) |> undo_decision()
+
+  defp undo_decision({:act, plan}), do: {:undo, plan}
+  defp undo_decision({:no, _reason}), do: :idle
+
+  # a node that runs the release (or did its part for it)
+  defp decide_mine(%{sum: sum}, %{role: role}) when role in [nil, :pending],
+    do: if(sum.promoted?, do: {:become, :upgraded}, else: {:become, :canary})
+
+  defp decide_mine(ctx, %{role: :canary, stage: stage} = local) when stage in [:soaking, :passed],
+    do: decide_canary(ctx, local)
+
+  defp decide_mine(%{sum: %{done?: true}}, %{stage: stage}) when stage != :done, do: :done
+
+  # a spreader or upgraded node pushes to a pending node that asked for it, when it is the one
+  # designated for that node (one pusher per node, no stampede)
+  defp decide_mine(ctx, %{role: role} = local) when role in @sources,
+    do: ctx.me |> push_target(ctx.rows, local, ctx.now, ctx.rel, ctx.sum) |> push_decision()
+
+  defp decide_mine(_ctx, _local), do: :idle
+
+  defp push_decision(nil), do: :idle
+  defp push_decision({target, slot}), do: {:push, target, slot}
+
+  # a node that does not run the release
+  defp decide_other(ctx, %{role: :canary, stage: stage} = local)
+       when stage in [:soaking, :passed],
+       do: decide_canary(ctx, local)
+
+  defp decide_other(_ctx, %{role: :failed}), do: :idle
+  defp decide_other(_ctx, %{busy: busy}) when busy not in [nil, false], do: :idle
+  defp decide_other(ctx, local), do: pending(ctx, local)
+
+  defp decide_canary(ctx, %{stage: :soaking} = local),
+    do: local.samples |> verdict(local.soak_from, ctx.now, ctx.rel.policy) |> soak_decision()
+
+  # every reachable canary has passed (one still soaking may yet fail: it is not overruled),
+  # at least min_canaries of them, and the signed promote when the policy asks for one
+  defp decide_canary(%{rel: rel, sum: sum}, %{stage: :passed} = local) do
+    enough? =
+      length(sum.passed_canaries) >= rel.policy.min_canaries and sum.soaking_canaries == []
+
+    signed? = not rel.policy.require_promote or local.promote_signed
+
+    if enough? and signed?, do: :promote, else: :idle
+  end
+
+  defp soak_decision(:soaking), do: :sample
+  defp soak_decision({:passed, ratio}), do: {:canary_passed, ratio}
+  defp soak_decision({:halt, ratio}), do: {:halt, {:canary_failed, ratio}}
+
+  defp pending(%{me: me, row: row, rows: rows, now: now, rel: rel, sum: sum}, local) do
+    region = region_of(row)
     slot = slot(me, region, rel, sum)
     sources = sources(region, rel, sum)
 
@@ -350,11 +369,14 @@ defmodule Hotcode.Spread.Plan do
       # it asked to be pushed (it cannot pull): a spreader does it, under the same caps
       local[:wants_push] == true -> {:wait, :push}
       slot.busy >= slot.cap -> {:wait, :cap}
-      local.next_at != nil and now < local.next_at -> {:wait, :backoff}
+      backing_off?(local, now) -> {:wait, :backoff}
       sources == [] -> {:wait, :no_source}
       true -> {:pull, sources, slot}
     end
   end
+
+  defp backing_off?(%{next_at: nil}, _now), do: false
+  defp backing_off?(%{next_at: next_at}, now), do: now < next_at
 
   @doc """
   The pending node `me` pushes to now, with the slot of its group: a node that asked for a push
@@ -370,18 +392,22 @@ defmodule Hotcode.Spread.Plan do
 
       sum.wants_push
       |> Enum.sort()
-      |> Enum.find_value(fn n ->
-        r = by_node[n]
-        region = region_of(r)
-        srcs = region |> sources(rel, sum) |> Enum.sort()
-        slot = slot(n, region, rel, sum)
-
-        if srcs != [] and Enum.at(srcs, :erlang.phash2(n, length(srcs))) == me and
-             region_turn?(region, rows, rel, sum) and slot.busy < slot.cap,
-           do: {n, slot}
-      end)
+      |> Enum.find_value(fn n -> push_slot(n, by_node[n], me, {rows, rel, sum}) end)
     end
   end
+
+  # `{n, slot}` when `me` is the designated pusher of `n` (row `r`) and may push to it now
+  defp push_slot(n, r, me, {rows, rel, sum}) do
+    region = region_of(r)
+    srcs = region |> sources(rel, sum) |> Enum.sort()
+    slot = slot(n, region, rel, sum)
+
+    if designated?(srcs, n, me) and region_turn?(region, rows, rel, sum) and slot.busy < slot.cap,
+      do: {n, slot}
+  end
+
+  defp designated?([], _n, _me), do: false
+  defp designated?(srcs, n, me), do: Enum.at(srcs, :erlang.phash2(n, length(srcs))) == me
 
   @doc """
   Whether `me` undoes a halted release now, and with which plan: only when the release's signed

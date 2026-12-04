@@ -101,23 +101,22 @@ defmodule Hotcode.Swap do
          state = :sys.get_state(old),
          :ok <- safe?(old, state, opts) do
       key = {:swap, sup, id, System.unique_integer([:positive])}
-
-      case Handoff.extract(old, key) do
-        :ok ->
-          swap_out(sup, id, old, key, targets)
-
-        {:error, reason} ->
-          # extraction failed before anything was terminated: put the old one back to work
-          safe_resume(old)
-          Hotcode.Holder.drop(key)
-          {:error, reason}
-      end
+      old |> Handoff.extract(key) |> extracted(sup, id, old, key, targets)
     else
       {:error, _} = e ->
         e
     end
   catch
     :exit, reason -> {:error, {:exit, reason}}
+  end
+
+  defp extracted(:ok, sup, id, old, key, targets), do: swap_out(sup, id, old, key, targets)
+
+  defp extracted({:error, reason}, _sup, _id, old, key, _targets) do
+    # extraction failed before anything was terminated: put the old one back to work
+    safe_resume(old)
+    Hotcode.Holder.drop(key)
+    {:error, reason}
   end
 
   # Marks the old process (suspended, so this runs inside it) so its terminate/2 can tell.
@@ -159,31 +158,36 @@ defmodule Hotcode.Swap do
       finish(sup, id, new, key, targets, pending)
     else
       {:error, reason} ->
-        # the old process is still there (it was not terminated, or was not restarted): it gets
-        # back what was taken from it, instead of being resumed with sockets the holder closes
-        if Process.alive?(old) do
-          _ = signal(old, false)
-          _ = Handoff.restore(old, key, targets)
-          safe_resume(old)
-        else
-          # terminated, and the new one did not start: nothing can take the state any more
-          Hotcode.Holder.drop(key)
-        end
-
+        give_back(Process.alive?(old), old, key, targets)
         {:error, reason}
     end
   end
+
+  # the old process is still there (it was not terminated, or was not restarted): it gets
+  # back what was taken from it, instead of being resumed with sockets the holder closes
+  defp give_back(true = _alive?, old, key, targets) do
+    _ = signal(old, false)
+    _ = Handoff.restore(old, key, targets)
+    safe_resume(old)
+  end
+
+  # terminated, and the new one did not start: nothing can take the state any more
+  defp give_back(false = _alive?, _old, key, _targets), do: Hotcode.Holder.drop(key)
 
   defp finish(sup, id, new, key, targets, pending) do
     :sys.suspend(new, 5_000)
 
     try do
-      case closed_in_terminate(key) do
-        [] -> restore(sup, id, new, key, targets, pending)
-        closed -> closed_error(sup, id, key, closed)
-      end
+      restore_unless_closed(sup, id, new, key, targets, pending)
     after
       safe_resume(new)
+    end
+  end
+
+  defp restore_unless_closed(sup, id, new, key, targets, pending) do
+    case closed_in_terminate(key) do
+      [] -> restore(sup, id, new, key, targets, pending)
+      closed -> closed_error(sup, id, key, closed)
     end
   end
 
@@ -261,7 +265,7 @@ defmodule Hotcode.Swap do
   end
 
   defp safe?(pid, state, opts) do
-    case if(Keyword.get(opts, :force, false), do: [], else: Handoff.unsafe(pid, state)) do
+    case unsafe_reasons(pid, state, Keyword.get(opts, :force, false)) do
       [] ->
         :ok
 
@@ -270,6 +274,11 @@ defmodule Hotcode.Swap do
         {:error, {:unsafe_state, reasons}}
     end
   end
+
+  defp unsafe_reasons(pid, state, force) when force in [nil, false],
+    do: Handoff.unsafe(pid, state)
+
+  defp unsafe_reasons(_pid, _state, _force), do: []
 
   defp safe_resume(pid) do
     :sys.resume(pid)

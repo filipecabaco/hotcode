@@ -43,6 +43,9 @@ defmodule Hotcode.Credo.Funs do
 
   @doc false
   # `{:__aliases__, _, [:Jason, :Encoder]}` or an atom -> module name, else nil
+  # The parts are atoms already, from the AST of the project's own source that Credo reads: one
+  # module name per alias written in that code.
+  # sobelow_skip ["DOS.ModuleConcat"]
   def module_name({:__aliases__, _, parts}) when is_list(parts) do
     if Enum.all?(parts, &is_atom/1), do: Module.concat(parts), else: nil
   end

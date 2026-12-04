@@ -2,9 +2,9 @@
 # installed the way a user does it, run over this repository's own code (the pulse example
 # contains deliberate cases, see the static-analysis guide).
 #
-# The complexity, nesting and alias-usage checks are switched off: they report on the shape of
-# functions that are long on purpose (the loader and the CLI mirror a sequence of steps) and
-# would block every commit that touches such a file.
+# Nesting (depth 2) and cyclomatic complexity (9) are on: chained and nested `case` blocks are
+# split into named steps, multi-clause functions and `with` chains. Only the alias-usage style
+# check is off.
 %{
   configs: [
     %{
@@ -16,8 +16,6 @@
       plugins: [{Hotcode.Credo.Plugin, []}],
       checks: %{
         disabled: [
-          {Credo.Check.Refactor.Nesting, []},
-          {Credo.Check.Refactor.CyclomaticComplexity, []},
           {Credo.Check.Design.AliasUsage, []}
         ]
       }

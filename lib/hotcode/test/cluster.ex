@@ -83,6 +83,8 @@ defmodule Hotcode.Test.Cluster do
     cluster
   end
 
+  # `name` is an atom the test chose for the node (one atom per node a test starts).
+  # sobelow_skip ["DOS.BinToAtom"]
   defp start_node(name, cluster, opts) do
     peer_name = :"hc_#{name}_#{System.unique_integer([:positive])}"
 

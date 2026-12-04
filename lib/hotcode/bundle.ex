@@ -70,15 +70,27 @@ defmodule Hotcode.Bundle do
     tmp = Path.join(System.tmp_dir!(), "hotcode_#{System.unique_integer([:positive])}.tgz")
 
     try do
-      with :ok <- :erl_tar.create(String.to_charlist(tmp), files, [:compressed]) do
-        {:ok, File.read!(tmp)}
-      end
+      create_tar(tmp, files)
     after
-      File.rm(tmp)
+      remove_tmp(tmp)
     end
   end
 
+  # The path is a fresh name `build/3` makes under the system temp directory.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp create_tar(tmp, files) do
+    with :ok <- :erl_tar.create(String.to_charlist(tmp), files, [:compressed]) do
+      {:ok, File.read!(tmp)}
+    end
+  end
+
+  # The path is a fresh name `build/3` makes under the system temp directory.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp remove_tmp(tmp), do: File.rm(tmp)
+
   @doc "Packs every `*.beam` in `dir`."
+  # The directory is the caller's own build output (`mix hotcode.build`, tests).
+  # sobelow_skip ["Traversal.FileModule"]
   def build_from_beams(dir, version, opts \\ []) do
     entries =
       for path <- Path.wildcard(Path.join(dir, "*.beam")) do

@@ -41,30 +41,28 @@ defmodule Mix.Tasks.Hotcode.Rollback do
       Hotcode.CLI.say("wrote #{opts[:out]}; sign it with hotcode.sign, then --file")
       Hotcode.CLI.ok(%{status: :built, out: opts[:out]})
     else
-      case Hotcode.Client.rollback(
-             client,
-             envelope,
-             if(opts[:local], do: [scope: :local], else: [])
-           ) do
-        {:ok, result} ->
-          Hotcode.CLI.say(Hotcode.CLI.show(result))
-
-          # the cluster answers with one result per node: a refusal is in there, not in the status
-          if refused = refused_nodes(result) do
-            Hotcode.CLI.fail(
-              :refused,
-              "rollback refused by: #{Hotcode.CLI.show_failure(refused)}",
-              result
-            )
-          end
-
-          Hotcode.CLI.ok(%{status: :rolled_back, result: result})
-
-        {:error, reason} ->
-          Hotcode.CLI.fail_reason("rollback failed", reason)
-      end
+      client
+      |> Hotcode.Client.rollback(envelope, if(opts[:local], do: [scope: :local], else: []))
+      |> rolled_back()
     end
   end
+
+  defp rolled_back({:ok, result}) do
+    Hotcode.CLI.say(Hotcode.CLI.show(result))
+
+    # the cluster answers with one result per node: a refusal is in there, not in the status
+    if refused = refused_nodes(result) do
+      Hotcode.CLI.fail(
+        :refused,
+        "rollback refused by: #{Hotcode.CLI.show_failure(refused)}",
+        result
+      )
+    end
+
+    Hotcode.CLI.ok(%{status: :rolled_back, result: result})
+  end
+
+  defp rolled_back({:error, reason}), do: Hotcode.CLI.fail_reason("rollback failed", reason)
 
   @doc false
   def refused_nodes(result) do
@@ -102,17 +100,7 @@ defmodule Mix.Tasks.Hotcode.Rollback do
 
     with {:ok, manifest} <- Hotcode.Client.manifest(client),
          {:ok, status} <- Hotcode.Client.status(client) do
-      # HTTP answers with string keys, distribution with the node name as an atom
-      entry =
-        status
-        |> Map.get("nodes", status)
-        |> Enum.find_value(fn {n, v} -> if to_string(n) == to_string(manifest["node"]), do: v end)
-
-      version =
-        case entry do
-          %{} = e -> e["version"] || Map.get(e, :version)
-          _ -> nil
-        end
+      version = status |> node_entry(manifest["node"]) |> entry_version()
 
       unless version,
         do: Hotcode.CLI.fail(:refused, "the node reports no hot-deployed version to roll back")
@@ -128,4 +116,16 @@ defmodule Mix.Tasks.Hotcode.Rollback do
       {:error, reason} -> Hotcode.CLI.fail_reason("rollback failed", reason)
     end
   end
+
+  # HTTP answers with string keys, distribution with the node name as an atom
+  defp node_entry(status, node) do
+    status
+    |> Map.get("nodes", status)
+    |> Enum.find_value(&entry_of(&1, to_string(node)))
+  end
+
+  defp entry_of({n, v}, node), do: if(to_string(n) == node, do: v)
+
+  defp entry_version(%{} = e), do: e["version"] || Map.get(e, :version)
+  defp entry_version(_), do: nil
 end

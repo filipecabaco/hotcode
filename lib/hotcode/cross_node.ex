@@ -108,38 +108,40 @@ defmodule Hotcode.CrossNode do
   # regs: %{x_index => {:atom, a} | {:len, n}}
   defp scan([], _regs, _caller, acc), do: acc
 
-  defp scan([instruction | rest], regs, caller, acc) do
-    case instruction do
-      {:move, {:atom, a}, {:x, n}} ->
-        scan(rest, Map.put(regs, n, {:atom, a}), caller, acc)
+  defp scan([{:move, {:atom, a}, {:x, n}} | rest], regs, caller, acc),
+    do: scan(rest, Map.put(regs, n, {:atom, a}), caller, acc)
 
-      {:move, nil, {:x, n}} ->
-        scan(rest, Map.put(regs, n, {:len, 0}), caller, acc)
+  defp scan([{:move, nil, {:x, n}} | rest], regs, caller, acc),
+    do: scan(rest, Map.put(regs, n, {:len, 0}), caller, acc)
 
-      {:move, {:literal, list}, {:x, n}} when is_list(list) ->
-        scan(rest, Map.put(regs, n, list_len(list)), caller, acc)
+  defp scan([{:move, {:literal, list}, {:x, n}} | rest], regs, caller, acc) when is_list(list),
+    do: scan(rest, Map.put(regs, n, list_len(list)), caller, acc)
 
-      {:move, {:x, from}, {:x, n}} ->
-        scan(rest, put_or_delete(regs, n, Map.get(regs, from)), caller, acc)
+  defp scan([{:move, {:x, from}, {:x, n}} | rest], regs, caller, acc),
+    do: scan(rest, put_or_delete(regs, n, Map.get(regs, from)), caller, acc)
 
-      {:put_list, _head, tail, {:x, n}} ->
-        scan(rest, put_or_delete(regs, n, cons(tail, regs)), caller, acc)
+  defp scan([{:put_list, _head, tail, {:x, n}} | rest], regs, caller, acc),
+    do: scan(rest, put_or_delete(regs, n, cons(tail, regs)), caller, acc)
 
-      {:swap, {:x, a}, {:x, b}} ->
-        regs = regs |> put_or_delete(a, Map.get(regs, b)) |> put_or_delete(b, Map.get(regs, a))
-        scan(rest, regs, caller, acc)
-
-      {call, arity, {:extfunc, m, f, arity}}
-      when call in [:call_ext, :call_ext_only, :call_ext_last] ->
-        scan(rest, %{}, caller, remote(caller, {m, f, arity}, regs) ++ acc)
-
-      {:call_ext_last, arity, {:extfunc, m, f, arity}, _dealloc} ->
-        scan(rest, %{}, caller, remote(caller, {m, f, arity}, regs) ++ acc)
-
-      other ->
-        scan(rest, forget(regs, other), caller, acc)
-    end
+  defp scan([{:swap, {:x, a}, {:x, b}} | rest], regs, caller, acc) do
+    regs = regs |> put_or_delete(a, Map.get(regs, b)) |> put_or_delete(b, Map.get(regs, a))
+    scan(rest, regs, caller, acc)
   end
+
+  defp scan([{call, arity, {:extfunc, m, f, arity}} | rest], regs, caller, acc)
+       when call in [:call_ext, :call_ext_only, :call_ext_last],
+       do: scan(rest, %{}, caller, remote(caller, {m, f, arity}, regs) ++ acc)
+
+  defp scan(
+         [{:call_ext_last, arity, {:extfunc, m, f, arity}, _dealloc} | rest],
+         regs,
+         caller,
+         acc
+       ),
+       do: scan(rest, %{}, caller, remote(caller, {m, f, arity}, regs) ++ acc)
+
+  defp scan([other | rest], regs, caller, acc),
+    do: scan(rest, forget(regs, other), caller, acc)
 
   defp list_len(list) do
     if :proper == proper(list), do: {:len, length(list)}, else: nil
@@ -188,28 +190,30 @@ defmodule Hotcode.CrossNode do
   defp x_regs(_, acc), do: acc
 
   defp remote(caller, mfa, regs) do
-    positions =
-      case @remote do
-        %{^mfa => pos} -> [pos]
-        _ -> Map.get(@ambiguous, mfa, [])
-      end
-
-    Enum.find_value(positions, [], fn [pm, pf, pa] ->
-      with {:atom, m} when m != nil <- Map.get(regs, pm),
-           {:atom, f} when f != nil <- Map.get(regs, pf) do
-        arity =
-          case Map.get(regs, pa) do
-            {:len, n} -> n
-            _ -> nil
-          end
-
-        {rm, rf, ra} = mfa
-        [%{caller: caller, module: m, function: f, arity: arity, via: "#{rm}:#{rf}/#{ra}"}]
-      else
-        _ -> nil
-      end
-    end)
+    mfa
+    |> positions()
+    |> Enum.find_value([], &remote_at(&1, caller, mfa, regs))
   end
+
+  defp positions(mfa) do
+    case @remote do
+      %{^mfa => pos} -> [pos]
+      _ -> Map.get(@ambiguous, mfa, [])
+    end
+  end
+
+  defp remote_at([pm, pf, pa], caller, {rm, rf, ra}, regs) do
+    with {:atom, m} when m != nil <- Map.get(regs, pm),
+         {:atom, f} when f != nil <- Map.get(regs, pf) do
+      arity = known_len(Map.get(regs, pa))
+      [%{caller: caller, module: m, function: f, arity: arity, via: "#{rm}:#{rf}/#{ra}"}]
+    else
+      _ -> nil
+    end
+  end
+
+  defp known_len({:len, n}), do: n
+  defp known_len(_), do: nil
 
   @doc false
   # The `:cross_node_contract` findings of a patch. `callers` is a list of `{module, binary}`:
@@ -249,21 +253,26 @@ defmodule Hotcode.CrossNode do
   # %{module => [{fun, arity}]} for exports removed from loaded modules and exports added
   # (every export of a new module)
   defp export_changes(bundle, changed) do
-    Enum.reduce(changed, {%{}, %{}}, fn mod, {removed, added} ->
-      case :beam_lib.chunks(bundle.modules[mod].binary, [:exports]) do
-        {:ok, {_, [exports: new]}} ->
-          old = if :erlang.module_loaded(mod), do: mod.module_info(:exports), else: []
-          skip = [module_info: 0, module_info: 1, __info__: 1]
-          gone = (old -- new) -- skip
-          fresh = (new -- old) -- skip
-
-          {put_unless_empty(removed, mod, gone), put_unless_empty(added, mod, fresh)}
-
-        _ ->
-          {removed, added}
-      end
-    end)
+    Enum.reduce(changed, {%{}, %{}}, &export_change(&1, &2, bundle))
   end
+
+  defp export_change(mod, {removed, added}, bundle) do
+    case :beam_lib.chunks(bundle.modules[mod].binary, [:exports]) do
+      {:ok, {_, [exports: new]}} ->
+        old = loaded_exports(mod)
+        skip = [module_info: 0, module_info: 1, __info__: 1]
+        gone = (old -- new) -- skip
+        fresh = (new -- old) -- skip
+
+        {put_unless_empty(removed, mod, gone), put_unless_empty(added, mod, fresh)}
+
+      _ ->
+        {removed, added}
+    end
+  end
+
+  defp loaded_exports(mod),
+    do: if(:erlang.module_loaded(mod), do: mod.module_info(:exports), else: [])
 
   defp put_unless_empty(map, _mod, []), do: map
   defp put_unless_empty(map, mod, list), do: Map.put(map, mod, list)
@@ -275,16 +284,7 @@ defmodule Hotcode.CrossNode do
   defp finding({kind, call, {f, a}}) do
     target = "#{inspect(call.module)}.#{f}/#{a}"
 
-    what =
-      case kind do
-        :removed ->
-          "#{inspect(call.caller)} calls #{target} on other nodes (#{call.via}) and this patch removes it: " <>
-            "while the roll runs, a node on the old release calling an upgraded one gets :undef"
-
-        :added ->
-          "#{inspect(call.caller)} calls #{target} on other nodes (#{call.via}) and this patch adds it: " <>
-            "an upgraded node calling one still on the old release gets :undef"
-      end
+    what = contract_change(kind, call, target)
 
     arity =
       if call.arity == nil, do: " (the call's arity is not known: matched by name)", else: ""
@@ -299,5 +299,15 @@ defmodule Hotcode.CrossNode do
         "gated by Hotcode.Cluster.applied?/1, remove the old one"
     )
     |> Map.merge(%{caller: call.caller, function: "#{f}/#{a}", change: kind})
+  end
+
+  defp contract_change(:removed, call, target) do
+    "#{inspect(call.caller)} calls #{target} on other nodes (#{call.via}) and this patch removes it: " <>
+      "while the roll runs, a node on the old release calling an upgraded one gets :undef"
+  end
+
+  defp contract_change(:added, call, target) do
+    "#{inspect(call.caller)} calls #{target} on other nodes (#{call.via}) and this patch adds it: " <>
+      "an upgraded node calling one still on the old release gets :undef"
   end
 end

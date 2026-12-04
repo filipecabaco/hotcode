@@ -61,6 +61,16 @@ defmodule Hotcode.Spread do
     tick_ms: 500,
     pull: true
   ]
+  # the audit event of each spread event (a fixed list: no atom is made at run time)
+  @audit_events %{
+    canary_passed: :spread_canary_passed,
+    promoted: :spread_promoted,
+    infected: :spread_infected,
+    failed: :spread_failed,
+    halted: :spread_halted,
+    resumed: :spread_resumed,
+    done: :spread_done
+  }
   # only used to describe a release that is gone (see last_release/1)
   @status_policy Hotcode.Spread.Policy.normalize(%{"soak_ms" => 1_000, "success" => 1})
 
@@ -132,75 +142,60 @@ defmodule Hotcode.Spread do
     live = Plan.release(rows)
     rel = live || last_release(rows)
     base = %{node: node(), mode: mode(), up: count_up(rows), known: length(rows), local: local}
-
-    case rel do
-      nil ->
-        Map.merge(base, %{phase: :idle, release: nil, counts: %{}, regions: %{}, halted: nil})
-
-      rel ->
-        sum = Plan.summary(rows, rel, local[:epoch] || 0)
-        counts = count_roles(rows, rel)
-
-        phase =
-          cond do
-            sum.halted != nil -> :halted
-            live == nil and sum.holders == [] -> :idle
-            sum.done? -> :done
-            sum.promoted? -> :spreading
-            true -> :canary
-          end
-
-        Map.merge(base, %{
-          phase: phase,
-          undone: phase == :halted and sum.holders == [],
-          release: %{version: rel.version, seq: rel.seq},
-          policy: Map.get(rel, :policy),
-          counts: counts.total,
-          regions: counts.regions,
-          versions:
-            rows
-            |> Enum.filter(&(elem(&1, 1).status == :up))
-            |> Enum.frequencies_by(&elem(&1, 1).version),
-          canary: canary_view(rows, rel, sum),
-          halted: sum.halted,
-          failed: sum.failed,
-          eta_ms: eta(rows, rel, sum)
-        })
-    end
+    Map.merge(base, release_view(rel, live, rows, local))
   end
+
+  defp release_view(nil, _live, _rows, _local),
+    do: %{phase: :idle, release: nil, counts: %{}, regions: %{}, halted: nil}
+
+  defp release_view(rel, live, rows, local) do
+    sum = Plan.summary(rows, rel, local[:epoch] || 0)
+    counts = count_roles(rows, rel)
+    phase = phase(sum, live)
+
+    %{
+      phase: phase,
+      undone: phase == :halted and sum.holders == [],
+      release: %{version: rel.version, seq: rel.seq},
+      policy: Map.get(rel, :policy),
+      counts: counts.total,
+      regions: counts.regions,
+      versions:
+        rows
+        |> Enum.filter(&(elem(&1, 1).status == :up))
+        |> Enum.frequencies_by(&elem(&1, 1).version),
+      canary: canary_view(rows, rel, sum),
+      halted: sum.halted,
+      failed: sum.failed,
+      eta_ms: eta(rows, rel, sum)
+    }
+  end
+
+  defp phase(%{halted: halted}, _live) when halted != nil, do: :halted
+  defp phase(%{holders: []}, nil), do: :idle
+  defp phase(%{done?: true}, _live), do: :done
+  defp phase(%{promoted?: true}, _live), do: :spreading
+  defp phase(_sum, _live), do: :canary
 
   # A halted release that no node runs any more (undone) is still described by what the nodes
   # said about it, so `status` and `hotcode wait` can report how it ended. Its policy is gone
   # with the stack entries; the summary only needs one to count failures, and a node already
   # said it is halted.
   defp last_release(rows) do
-    rows
-    |> Enum.flat_map(fn {_n, r} ->
-      case Map.get(r, :spread) do
-        %{version: v, seq: s, stage: :halted} when is_binary(v) and is_integer(s) ->
-          [%{version: v, seq: s, auto_rollback: nil, policy: @status_policy}]
+    said_halted =
+      for {_n, r} <- rows,
+          %{version: v, seq: s, stage: :halted} when is_binary(v) and is_integer(s) <-
+            [Map.get(r, :spread)],
+          do: %{version: v, seq: s, auto_rollback: nil, policy: @status_policy}
 
-        _ ->
-          []
-      end
-    end)
-    |> Enum.max_by(& &1.seq, fn -> nil end)
+    Enum.max_by(said_halted, & &1.seq, fn -> nil end)
   end
 
   defp count_up(rows), do: Enum.count(rows, fn {_n, r} -> r.status == :up end)
 
   defp count_roles(rows, rel) do
     entries =
-      for {_n, r} <- rows, r.status == :up do
-        role =
-          case Plan.role_of(r, rel) do
-            :holder -> :upgraded
-            role -> role
-          end
-
-        role = if Plan.stage_of(r, rel) == :upgrading, do: :upgrading, else: role
-        {Plan.region_of(r), role}
-      end
+      for {_n, r} <- rows, r.status == :up, do: {Plan.region_of(r), shown_role(r, rel)}
 
     %{
       total: Enum.frequencies_by(entries, &elem(&1, 1)),
@@ -210,6 +205,14 @@ defmodule Hotcode.Spread do
         |> Map.new(fn {region, roles} -> {region, Enum.frequencies(roles)} end)
     }
   end
+
+  # a node upgrading shows as such, whatever its role; a node that runs it without a role is
+  # upgraded
+  defp shown_role(r, rel), do: role_shown(Plan.role_of(r, rel), Plan.stage_of(r, rel))
+
+  defp role_shown(_role, :upgrading), do: :upgrading
+  defp role_shown(:holder, _stage), do: :upgraded
+  defp role_shown(role, _stage), do: role
 
   defp canary_view(rows, rel, sum) do
     canaries =
@@ -255,20 +258,7 @@ defmodule Hotcode.Spread do
   def promote(envelope, forward?) do
     with {:ok, p} <- Hotcode.Trust.verify_promote(envelope),
          :ok <- GenServer.call(__MODULE__, {:promote_signed, p.version, p.release_seq}) do
-      forwarded =
-        if forward? do
-          rel = %{version: p.version, seq: p.release_seq}
-
-          for {n, r} <- Members.rows(),
-              n != node(),
-              r.status == :up,
-              Plan.role_of(r, rel) == :canary do
-            Members.remote(n, __MODULE__, :promote, [envelope, false])
-            n
-          end
-        else
-          []
-        end
+      forwarded = forward_promote(envelope, p, forward?)
 
       Hotcode.Audit.record(:spread_promote_signed, %{
         version: p.version,
@@ -277,6 +267,21 @@ defmodule Hotcode.Spread do
       })
 
       {:ok, Map.put(Map.take(p, [:version, :release_seq]), :forwarded, forwarded)}
+    end
+  end
+
+  # to every node this one sees as a canary of the release, each verifying it itself
+  defp forward_promote(_envelope, _p, false), do: []
+
+  defp forward_promote(envelope, p, _forward?) do
+    rel = %{version: p.version, seq: p.release_seq}
+
+    for {n, r} <- Members.rows(),
+        n != node(),
+        r.status == :up,
+        Plan.role_of(r, rel) == :canary do
+      Members.remote(n, __MODULE__, :promote, [envelope, false])
+      n
     end
   end
 
@@ -302,58 +307,67 @@ defmodule Hotcode.Spread do
            local.rel == {r.version, r.release_seq} or
              {:error, {:not_current_release, local.rel}} do
       nodes = Enum.uniq([node() | for({n, %{status: :up}} <- Members.rows(), do: n)])
-      lock = {Hotcode.Rollout, self()}
+      with_roll_lock(nodes, fn -> resume_locked(envelope, r, nodes, local) end)
+    end
+  end
 
-      if :global.set_lock(lock, nodes, 0) do
-        try do
-          resume_locked(envelope, r, nodes, local)
-        after
-          :global.del_lock(lock, nodes)
-        end
-      else
-        {:error, {:busy, :roll_lock}}
+  # the roll lock on every node of `nodes`, without waiting, held while `fun` runs
+  defp with_roll_lock(nodes, fun) do
+    lock = {Hotcode.Rollout, self()}
+
+    if :global.set_lock(lock, nodes, 0) do
+      try do
+        fun.()
+      after
+        :global.del_lock(lock, nodes)
       end
+    else
+      {:error, {:busy, :roll_lock}}
     end
   end
 
   defp resume_locked(envelope, r, nodes, local) do
     rows = Members.refresh(nodes)
-    live = Plan.release(rows)
 
+    with :ok <- resumable(rows, Plan.release(rows), r, local.epoch) do
+      results = Map.new(nodes, &{&1, resume_on(&1, envelope)})
+      resumed = for {n, {:ok, _}} <- results, do: n
+      refused = for {n, other} <- results, not match?({:ok, _}, other), into: %{}, do: {n, other}
+
+      Hotcode.Audit.record(:spread_resume_signed, %{
+        version: r.version,
+        release_seq: r.release_seq,
+        signers: r.signers,
+        resumed: resumed
+      })
+
+      {:ok, %{version: r.version, release_seq: r.release_seq, resumed: resumed, refused: refused}}
+    end
+  end
+
+  # read under the lock: the release still runs somewhere, is still the one at the head, and is
+  # still halted
+  defp resumable(rows, live, r, epoch) do
     cond do
       not Enum.any?(rows, fn {_n, row} -> row.status == :up and row.version == r.version end) ->
         {:error, :undone}
 
-      live == nil or {live.version, live.seq} != {r.version, r.release_seq} ->
+      not same_release?(live, r) ->
         {:error, :superseded}
 
-      Plan.summary(rows, live, local.epoch).halted == nil ->
+      Plan.summary(rows, live, epoch).halted == nil ->
         {:error, :not_halted}
 
       true ->
-        results =
-          Map.new(nodes, fn n ->
-            if n == node(),
-              do: {n, resume_local(envelope)},
-              else: {n, Members.remote(n, __MODULE__, :resume_local, [envelope])}
-          end)
-
-        resumed = for {n, {:ok, _}} <- results, do: n
-
-        refused =
-          for {n, other} <- results, not match?({:ok, _}, other), into: %{}, do: {n, other}
-
-        Hotcode.Audit.record(:spread_resume_signed, %{
-          version: r.version,
-          release_seq: r.release_seq,
-          signers: r.signers,
-          resumed: resumed
-        })
-
-        {:ok,
-         %{version: r.version, release_seq: r.release_seq, resumed: resumed, refused: refused}}
+        :ok
     end
   end
+
+  defp same_release?(nil, _r), do: false
+  defp same_release?(live, r), do: {live.version, live.seq} == {r.version, r.release_seq}
+
+  defp resume_on(n, envelope) when n == node(), do: resume_local(envelope)
+  defp resume_on(n, envelope), do: Members.remote(n, __MODULE__, :resume_local, [envelope])
 
   @doc false
   # one node's part of a resume: verified and applied by this node's spread process
@@ -385,18 +399,24 @@ defmodule Hotcode.Spread do
   def push(rel, target) do
     with %{} = row <- Enum.find_value(Members.rows(), fn {n, r} -> n == target && r end),
          fanout when is_integer(fanout) <- lookup(:fanout) do
-      if :ets.update_counter(@table, :serving, {2, 1}, {:serving, 0}) > fanout do
-        :ets.update_counter(@table, :serving, {2, -1})
-        {:skip, :busy}
-      else
-        try do
-          push_envelopes(rel, target, row)
-        after
-          :ets.update_counter(@table, :serving, {2, -1})
-        end
-      end
+      within_fanout(fanout, {:skip, :busy}, fn -> push_envelopes(rel, target, row) end)
     else
       _ -> {:skip, :no_target}
+    end
+  end
+
+  # one of the `fanout` envelopes this node serves at once (a serve or a push), held while `fun`
+  # runs; `busy` when all are taken
+  defp within_fanout(fanout, busy, fun) do
+    if :ets.update_counter(@table, :serving, {2, 1}, {:serving, 0}) > fanout do
+      :ets.update_counter(@table, :serving, {2, -1})
+      busy
+    else
+      try do
+        fun.()
+      after
+        :ets.update_counter(@table, :serving, {2, -1})
+      end
     end
   end
 
@@ -449,41 +469,36 @@ defmodule Hotcode.Spread do
         emitted: st.emitted |> MapSet.delete(:halted) |> MapSet.delete(:done)
     }
 
-    st =
-      cond do
-        # refused before loading: retried
-        st.role == :failed and match?({:refused, _, _}, st.last_error) ->
-          %{st | role: :pending, stage: :idle}
-
-        # loaded it and rolled it back after its own health gate: that statement's seq is used
-        # up, so the loader arms ONE retry of exactly that statement (`Hotcode.Loader.allow_retry/2`,
-        # only for a rollback this node made itself for that reason); otherwise it stays failed,
-        # settled, and its failure no longer counts
-        st.role == :failed ->
-          {v, s} = st.rel
-
-          case Hotcode.Loader.allow_retry(v, s) do
-            :ok -> %{st | role: :pending, stage: :idle, retry: true}
-            _ -> %{st | stage: :idle}
-          end
-
-        st.role == :canary and st.stage in [:halted, :soaking] ->
-          %{st | stage: :soaking, soak_from: now, samples: [], last_sample: nil}
-
-        st.stage == :halted and st.role in [:spreader, :upgraded] ->
-          %{st | stage: :live}
-
-        st.stage == :halted ->
-          %{st | stage: :idle}
-
-        true ->
-          st
-      end
-
+    st = resume_role(st, now)
     :ets.insert(@table, {:active, true})
     st = event(st, :resumed, %{epoch: r.seq, signers: r.signers})
     publish(st)
   end
+
+  # refused before loading: retried
+  defp resume_role(%{role: :failed, last_error: {:refused, _, _}} = st, _now),
+    do: %{st | role: :pending, stage: :idle}
+
+  # loaded it and rolled it back after its own health gate: that statement's seq is used
+  # up, so the loader arms ONE retry of exactly that statement (`Hotcode.Loader.allow_retry/2`,
+  # only for a rollback this node made itself for that reason); otherwise it stays failed,
+  # settled, and its failure no longer counts
+  defp resume_role(%{role: :failed} = st, _now) do
+    {v, s} = st.rel
+    retry_armed(st, Hotcode.Loader.allow_retry(v, s))
+  end
+
+  defp resume_role(%{role: :canary, stage: stage} = st, now) when stage in [:halted, :soaking],
+    do: %{st | stage: :soaking, soak_from: now, samples: [], last_sample: nil}
+
+  defp resume_role(%{stage: :halted, role: role} = st, _now) when role in [:spreader, :upgraded],
+    do: %{st | stage: :live}
+
+  defp resume_role(%{stage: :halted} = st, _now), do: %{st | stage: :idle}
+  defp resume_role(st, _now), do: st
+
+  defp retry_armed(st, :ok), do: %{st | role: :pending, stage: :idle, retry: true}
+  defp retry_armed(st, _refused), do: %{st | stage: :idle}
 
   @doc """
   The canaries a canary deploy targets (`Hotcode.Rollout.deploy_cluster/2` with
@@ -492,35 +507,34 @@ defmodule Hotcode.Spread do
   `:canary_region`) or else the policy (`canary`: a count or regions).
   """
   def pick_canaries(policy, opts) do
-    regions =
-      case {opts[:canary_region], policy && policy.canary} do
-        {r, _} when is_binary(r) -> [r]
-        {_, {:regions, rs}} -> rs
-        _ -> nil
-      end
-
-    count =
-      case {opts[:canary], policy && policy.canary} do
-        {n, _} when is_integer(n) and n > 0 -> n
-        {_, {:count, n}} -> n
-        _ -> 1
-      end
+    canary = policy && policy.canary
+    regions = canary_regions(opts[:canary_region], canary)
+    count = canary_count(opts[:canary], canary)
 
     up =
       for {n, %{status: :up} = r} <- Members.rows(),
           do: {n, Plan.region_of(r), get_in(r, [:spread, :canary]) == true}
 
-    ordered = Enum.sort_by(up, fn {n, _r, canary?} -> {not canary?, n} end)
+    up
+    |> Enum.sort_by(fn {n, _r, canary?} -> {not canary?, n} end)
+    |> take_canaries(regions, count)
+  end
 
-    case regions do
-      nil ->
-        ordered |> Enum.take(count) |> Enum.map(&elem(&1, 0))
+  defp canary_regions(region, _canary) when is_binary(region), do: [region]
+  defp canary_regions(_region, {:regions, rs}), do: rs
+  defp canary_regions(_region, _canary), do: nil
 
-      rs ->
-        for r <- rs,
-            {n, ^r, _} <- Enum.take(Enum.filter(ordered, &(elem(&1, 1) == r)), count),
-            do: n
-    end
+  defp canary_count(n, _canary) when is_integer(n) and n > 0, do: n
+  defp canary_count(_n, {:count, n}), do: n
+  defp canary_count(_n, _canary), do: 1
+
+  defp take_canaries(ordered, nil, count),
+    do: ordered |> Enum.take(count) |> Enum.map(&elem(&1, 0))
+
+  defp take_canaries(ordered, regions, count) do
+    for r <- regions,
+        {n, ^r, _} <- Enum.take(Enum.filter(ordered, &(elem(&1, 1) == r)), count),
+        do: n
   end
 
   @doc """
@@ -534,16 +548,7 @@ defmodule Hotcode.Spread do
     with %{role: role, stage: stage} when role in [:spreader, :upgraded] and stage != :halted <-
            lookup(:meta),
          fanout when is_integer(fanout) <- lookup(:fanout) do
-      if :ets.update_counter(@table, :serving, {2, 1}, {:serving, 0}) > fanout do
-        :ets.update_counter(@table, :serving, {2, -1})
-        {:error, :busy}
-      else
-        try do
-          Hotcode.Store.envelope(version)
-        after
-          :ets.update_counter(@table, :serving, {2, -1})
-        end
-      end
+      within_fanout(fanout, {:error, :busy}, fn -> Hotcode.Store.envelope(version) end)
     else
       _ -> {:error, :not_serving}
     end
@@ -633,24 +638,7 @@ defmodule Hotcode.Spread do
         {:reply, {:error, {:not_current_release, st.rel}}, st}
 
       true ->
-        case Plan.decide(node(), rows, local, now) do
-          {:pull, _sources, slot} ->
-            ref = Process.monitor(pid)
-            release = st.release |> Map.put(:epoch, st.epoch) |> Map.put(:retry, st.retry)
-            {:reply, {:ok, release, slot}, %{st | busy: true, task: :pushed, pid: pid, ref: ref}}
-
-          {:halt, _} ->
-            {:reply, {:error, :halted}, st}
-
-          :idle when st.halted != nil ->
-            {:reply, {:error, :halted}, st}
-
-          {:wait, why} ->
-            {:reply, {:error, why}, st}
-
-          other ->
-            {:reply, {:error, {:would_not_pull, other}}, st}
-        end
+        node() |> Plan.decide(rows, local, now) |> accept_decision(pid, st)
     end
   end
 
@@ -673,6 +661,21 @@ defmodule Hotcode.Spread do
       do: {:reply, :ok, %{st | promote_signed: true}},
       else: {:reply, {:error, {:not_current_release, st.rel}}, st}
   end
+
+  # what this node would do now, for a push: only a pull of that release takes it
+  defp accept_decision({:pull, _sources, slot}, pid, st) do
+    ref = Process.monitor(pid)
+    release = st.release |> Map.put(:epoch, st.epoch) |> Map.put(:retry, st.retry)
+    {:reply, {:ok, release, slot}, %{st | busy: true, task: :pushed, pid: pid, ref: ref}}
+  end
+
+  defp accept_decision({:halt, _}, _pid, st), do: {:reply, {:error, :halted}, st}
+
+  defp accept_decision(:idle, _pid, %{halted: halted} = st) when halted != nil,
+    do: {:reply, {:error, :halted}, st}
+
+  defp accept_decision({:wait, why}, _pid, st), do: {:reply, {:error, why}, st}
+  defp accept_decision(other, _pid, st), do: {:reply, {:error, {:would_not_pull, other}}, st}
 
   @impl true
   def handle_info(:tick, st) do
@@ -705,28 +708,21 @@ defmodule Hotcode.Spread do
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{ref: ref} = st) do
-    result =
-      case reason do
-        {:spread, result} -> result
-        other -> {:error, {:crashed, other}}
-      end
-
-    st = %{st | ref: nil, pid: nil, busy: false}
-
-    st =
-      case st.task do
-        :pull -> pulled(st, result)
-        # the pusher's call ended (it timed out, or went away) before an outcome: nothing failed here
-        :pushed -> pulled(st, {:skip, {:push_ended, result}})
-        :push -> pushed(st, result)
-        :undo -> undone(st, result)
-        :check -> checked(st, result)
-      end
-
+    st = task_ended(st.task, %{st | ref: nil, pid: nil, busy: false}, task_result(reason))
     {:noreply, %{st | task: nil}}
   end
 
   def handle_info(_other, st), do: {:noreply, st}
+
+  defp task_result({:spread, result}), do: result
+  defp task_result(other), do: {:error, {:crashed, other}}
+
+  defp task_ended(:pull, st, result), do: pulled(st, result)
+  # the pusher's call ended (it timed out, or went away) before an outcome: nothing failed here
+  defp task_ended(:pushed, st, result), do: pulled(st, {:skip, {:push_ended, result}})
+  defp task_ended(:push, st, result), do: pushed(st, result)
+  defp task_ended(:undo, st, result), do: undone(st, result)
+  defp task_ended(:check, st, result), do: checked(st, result)
 
   # -- one step of the state machine ----------------------------------------------------------
 
@@ -734,72 +730,80 @@ defmodule Hotcode.Spread do
 
   defp step(st, now) do
     rows = Members.rows()
+    node() |> Plan.decide(rows, st, now) |> act(st, now)
+  end
 
-    case Plan.decide(node(), rows, st, now) do
-      :none ->
-        # nothing with a policy at the head (none yet, undone, or superseded by a release without
-        # one): Members judges the cluster as usual again
-        if active?(), do: :ets.insert(@table, {:active, false})
-        st
+  # carries out what `Plan.decide/4` answered, one clause per answer
+  defp act(:none, st, _now) do
+    # nothing with a policy at the head (none yet, undone, or superseded by a release without
+    # one): Members judges the cluster as usual again
+    if active?(), do: :ets.insert(@table, {:active, false})
+    st
+  end
 
-      {:reset, rel} ->
-        :ets.insert(@table, {:active, true})
-        :ets.insert(@table, {:fanout, rel.policy.fanout})
-        publish(%{fresh({rel.version, rel.seq}) | release: rel, role: :pending})
+  defp act({:reset, rel}, _st, _now) do
+    :ets.insert(@table, {:active, true})
+    :ets.insert(@table, {:fanout, rel.policy.fanout})
+    publish(%{fresh({rel.version, rel.seq}) | release: rel, role: :pending})
+  end
 
-      {:halt, reason} ->
-        halted(st, reason)
+  defp act({:halt, reason}, st, _now), do: halted(st, reason)
 
-      {:become, :canary} ->
-        publish(%{st | role: :canary, stage: :soaking, soak_from: now, samples: []})
+  defp act({:become, :canary}, st, now),
+    do: publish(%{st | role: :canary, stage: :soaking, soak_from: now, samples: []})
 
-      {:become, :upgraded} ->
-        # a node that came back with the release (a restart replays its store) checks itself
-        run(st, :check, fn -> {:spread, health_gate(st.release)} end)
+  # a node that came back with the release (a restart replays its store) checks itself
+  defp act({:become, :upgraded}, st, _now),
+    do: run(st, :check, fn -> {:spread, health_gate(st.release)} end)
 
-      :sample ->
-        sample(st, now)
+  defp act(:sample, st, now), do: sample(st, now)
 
-      {:canary_passed, ratio} ->
-        event(st, :canary_passed, %{health: ratio})
-        publish(%{st | stage: :passed, health: ratio})
+  defp act({:canary_passed, ratio}, st, _now) do
+    event(st, :canary_passed, %{health: ratio})
+    publish(%{st | stage: :passed, health: ratio})
+  end
 
-      :promote ->
-        event(st, :promoted, %{})
-        publish(%{st | role: :spreader, stage: :live})
+  defp act(:promote, st, _now) do
+    event(st, :promoted, %{})
+    publish(%{st | role: :spreader, stage: :live})
+  end
 
-      {:pull, sources, slot} ->
-        if setting(:pull) == false,
-          # this node may not fetch (no route out): it asks to be pushed instead, at once
-          do: if(st.wants_push, do: st, else: publish(%{st | wants_push: true, stage: :waiting})),
-          else: start_pull(st, sources, slot, now)
+  defp act({:pull, sources, slot}, st, now) do
+    if setting(:pull) == false,
+      # this node may not fetch (no route out): it asks to be pushed instead, at once
+      do: ask_push(st),
+      else: start_pull(st, sources, slot, now)
+  end
 
-      {:push, target, _slot} ->
-        st = %{st | push_next_at: now + setting(:backoff_ms)}
-        rel = st.release |> Map.put(:epoch, st.epoch) |> Map.put(:retry, st.retry)
-        run(st, :push, fn -> {:spread, push(rel, target)} end)
+  defp act({:push, target, _slot}, st, now) do
+    st = %{st | push_next_at: now + setting(:backoff_ms)}
+    rel = st.release |> Map.put(:epoch, st.epoch) |> Map.put(:retry, st.retry)
+    run(st, :push, fn -> {:spread, push(rel, target)} end)
+  end
 
-      {:wait, why} ->
-        %{st | waiting: why}
+  defp act({:wait, why}, st, _now), do: %{st | waiting: why}
 
-      {:undo, plan} ->
-        st = %{st | undo_attempts: st.undo_attempts + 1}
-        # under the lock the holders are read again (a pull that ended a moment ago is included),
-        # and the halt is checked again: a resume takes the same lock, so either it was applied
-        # before (nothing is undone) or it is refused after (the release is gone)
-        guard = fn -> GenServer.call(__MODULE__, :halted?, 5_000) end
-        plan = plan |> Map.put(:refresh, true) |> Map.put(:guard, guard)
-        run(st, :undo, fn -> {:spread, Members.undo_locked(plan)} end)
+  defp act({:undo, plan}, st, _now) do
+    st = %{st | undo_attempts: st.undo_attempts + 1}
+    # under the lock the holders are read again (a pull that ended a moment ago is included),
+    # and the halt is checked again: a resume takes the same lock, so either it was applied
+    # before (nothing is undone) or it is refused after (the release is gone)
+    guard = fn -> GenServer.call(__MODULE__, :halted?, 5_000) end
+    plan = plan |> Map.put(:refresh, true) |> Map.put(:guard, guard)
+    run(st, :undo, fn -> {:spread, Members.undo_locked(plan)} end)
+  end
 
-      # every node sees it; none needs to tell the others (that would be N x N messages)
-      :done ->
-        st = once(st, :done, %{})
-        :ets.insert(@table, {:active, false})
-        %{st | stage: :done}
+  # every node sees it; none needs to tell the others (that would be N x N messages)
+  defp act(:done, st, _now) do
+    st = once(st, :done, %{})
+    :ets.insert(@table, {:active, false})
+    %{st | stage: :done}
+  end
 
-      :idle ->
-        st
-    end
+  defp act(:idle, st, _now), do: st
+
+  defp ask_push(st) do
+    if st.wants_push, do: st, else: publish(%{st | wants_push: true, stage: :waiting})
   end
 
   defp run(st, task, fun) do
@@ -836,23 +840,20 @@ defmodule Hotcode.Spread do
   @doc false
   # one canary sample: 1.0 good, 0.0 bad, or the ratio a canary_check returned (clamped)
   def canary_sample do
-    result =
-      case Application.get_env(:hotcode, :canary_check) do
-        nil -> Hotcode.Health.check()
-        {m, f, a} -> apply(m, f, a)
-        {m, f} -> apply(m, f, [])
-      end
-
-    case result do
-      r when r in [:ok, true] -> 1.0
-      x when is_number(x) -> x |> max(0.0) |> min(1.0) |> Kernel.*(1.0)
-      _ -> 0.0
-    end
+    :hotcode |> Application.get_env(:canary_check) |> run_canary_check() |> sample_weight()
   rescue
     _ -> 0.0
   catch
     _, _ -> 0.0
   end
+
+  defp run_canary_check(nil), do: Hotcode.Health.check()
+  defp run_canary_check({m, f, a}), do: apply(m, f, a)
+  defp run_canary_check({m, f}), do: apply(m, f, [])
+
+  defp sample_weight(r) when r in [:ok, true], do: 1.0
+  defp sample_weight(x) when is_number(x), do: x |> max(0.0) |> min(1.0) |> Kernel.*(1.0)
+  defp sample_weight(_other), do: 0.0
 
   defp checked(st, :ok) do
     st = event(st, :infected, %{via: :restart})
@@ -867,24 +868,21 @@ defmodule Hotcode.Spread do
 
   # -- pulling ---------------------------------------------------------------------------------
 
-  defp start_pull(st, sources, slot, now) do
-    cond do
-      # the first eligible moment waits a random part of jitter_ms: the nodes of a region that
-      # become eligible together do not all ask at once
-      st.next_at == nil ->
-        %{st | next_at: now + :rand.uniform(max(setting(:jitter_ms), 1)), waiting: :jitter}
+  # the first eligible moment waits a random part of jitter_ms: the nodes of a region that
+  # become eligible together do not all ask at once
+  defp start_pull(%{next_at: nil} = st, _sources, _slot, now),
+    do: %{st | next_at: now + :rand.uniform(max(setting(:jitter_ms), 1)), waiting: :jitter}
 
-      true ->
-        parent = self()
-        rel = st.release |> Map.put(:epoch, st.epoch) |> Map.put(:retry, st.retry)
+  defp start_pull(st, sources, slot, _now) do
+    parent = self()
+    rel = st.release |> Map.put(:epoch, st.epoch) |> Map.put(:retry, st.retry)
 
-        {pid, ref} =
-          spawn_monitor(fn ->
-            exit({:spread, pull(parent, rel, Enum.shuffle(sources), slot)})
-          end)
+    {pid, ref} =
+      spawn_monitor(fn ->
+        exit({:spread, pull(parent, rel, Enum.shuffle(sources), slot)})
+      end)
 
-        %{st | ref: ref, pid: pid, busy: true, task: :pull, waiting: nil}
-    end
+    %{st | ref: ref, pid: pid, busy: true, task: :pull, waiting: nil}
   end
 
   @doc false
@@ -902,49 +900,57 @@ defmodule Hotcode.Spread do
            :ok <- take_slot(slot),
            :ok <- roll_lock() do
         try do
-          # the decision was made on a view that may be a moment old: under the slot, the
-          # group's latest word (the node that held the slot before published its outcome
-          # before it gave the slot up) decides whether the release is still going
-          rows = fresh_rows(slot.nodes)
-
-          if Plan.summary(rows, rel, rel[:epoch] || 0).halted != nil do
-            {:skip, :halted}
-          else
-            # said before the loader gets busy with the deploy (the status read for it goes
-            # through the loader)
-            send(parent, {:upgrading, self()})
-            await_published()
-
-            with {:ok, source, versions, fetch} <- fetch_plan(sources, rel, mine),
-                 :ok <- deploy_each(source, versions, rel, fetch) do
-              case health_gate(rel) do
-                :ok ->
-                  {:ok, %{source: source, versions: versions, via: via(sources)}}
-
-                {:error, reason} ->
-                  {:failed, {:unhealthy, reason}, local_rollback(rel.version, rel.seq)}
-              end
-            end
-          end
+          pull_locked(parent, rel, sources, slot, mine)
         after
           :global.del_lock({Hotcode.Rollout, self()}, [node()])
         end
       end
 
-    result =
-      case {sources, result} do
-        {{:pushed, _, _}, {:failed, {:refused, v, reason}, nil}} ->
-          {:skip, {:push_refused, v, reason}}
-
-        _ ->
-          result
-      end
+    result = push_outcome(sources, result)
 
     # the slot (held by this process) is given up only once the outcome is published
     send(parent, {:outcome, self(), result})
     await_published()
     result
   end
+
+  defp pull_locked(parent, rel, sources, slot, mine) do
+    # the decision was made on a view that may be a moment old: under the slot, the
+    # group's latest word (the node that held the slot before published its outcome
+    # before it gave the slot up) decides whether the release is still going
+    rows = fresh_rows(slot.nodes)
+
+    if Plan.summary(rows, rel, rel[:epoch] || 0).halted != nil,
+      do: {:skip, :halted},
+      else: deploy_pulled(parent, rel, sources, mine)
+  end
+
+  defp deploy_pulled(parent, rel, sources, mine) do
+    # said before the loader gets busy with the deploy (the status read for it goes
+    # through the loader)
+    send(parent, {:upgrading, self()})
+    await_published()
+
+    with {:ok, source, versions, fetch} <- fetch_plan(sources, rel, mine),
+         :ok <- deploy_each(source, versions, rel, fetch),
+         :ok <- health_verdict(rel) do
+      {:ok, %{source: source, versions: versions, via: via(sources)}}
+    end
+  end
+
+  # healthy, or rolled back here
+  defp health_verdict(rel) do
+    case health_gate(rel) do
+      :ok -> :ok
+      {:error, reason} -> {:failed, {:unhealthy, reason}, local_rollback(rel.version, rel.seq)}
+    end
+  end
+
+  # a pushed envelope the loader refused costs this node nothing
+  defp push_outcome({:pushed, _, _}, {:failed, {:refused, v, reason}, nil}),
+    do: {:skip, {:push_refused, v, reason}}
+
+  defp push_outcome(_sources, result), do: result
 
   # The table, with what each node of the group says about the spread read from that node itself
   # (its `meta/0`, an ETS read there), whatever the backend: the node that held this slot before
@@ -959,13 +965,13 @@ defmodule Hotcode.Spread do
           into: %{},
           do: {n, Map.delete(m, :canary)}
 
-    Enum.map(rows, fn {n, r} ->
-      case fresh do
-        %{^n => m} -> {n, %{r | spread: Map.merge(r.spread || %{}, m)}}
-        _ -> {n, r}
-      end
-    end)
+    Enum.map(rows, &said_fresh(&1, fresh))
   end
+
+  defp said_fresh({n, r}, fresh) when is_map_key(fresh, n),
+    do: {n, %{r | spread: Map.merge(r.spread || %{}, Map.fetch!(fresh, n))}}
+
+  defp said_fresh(row, _fresh), do: row
 
   defp via({:pushed, _, _}), do: :push
   defp via(_), do: :pull
@@ -1015,18 +1021,20 @@ defmodule Hotcode.Spread do
         if(last?, do: [expect: {rel.version, rel.seq}], else: []) ++
         if(last? and rel[:retry] == true, do: [retry: {rel.version, rel.seq}], else: [])
 
-    case fetch.(version) do
-      {:ok, bytes} when is_binary(bytes) ->
-        case Hotcode.Loader.deploy_binary(bytes, opts) do
-          {:ok, _} -> deploy_each(source, rest, rel, fetch)
-          {:error, reason} -> {:failed, {:refused, version, reason}, nil}
-        end
+    with {:ok, bytes} <- fetched(fetch.(version), source),
+         :ok <- deploy_fetched(bytes, version, opts) do
+      deploy_each(source, rest, rel, fetch)
+    end
+  end
 
-      {:error, :busy} ->
-        {:skip, {:busy, source}}
+  defp fetched({:ok, bytes}, _source) when is_binary(bytes), do: {:ok, bytes}
+  defp fetched({:error, :busy}, source), do: {:skip, {:busy, source}}
+  defp fetched(other, source), do: {:skip, {:source, source, other}}
 
-      other ->
-        {:skip, {:source, source, other}}
+  defp deploy_fetched(bytes, version, opts) do
+    case Hotcode.Loader.deploy_binary(bytes, opts) do
+      {:ok, _} -> :ok
+      {:error, reason} -> {:failed, {:refused, version, reason}, nil}
     end
   end
 
@@ -1173,12 +1181,7 @@ defmodule Hotcode.Spread do
          stage: st.stage,
          health: st.health,
          # text (what another node said is already text: not quoted twice)
-         reason:
-           cond do
-             st.reason == nil -> nil
-             is_binary(st.reason) -> st.reason
-             true -> inspect(st.reason, limit: 6)
-           end,
+         reason: reason_text(st.reason),
          updated_at: st.updated_at,
          epoch: if(st.role == :failed, do: st.failed_epoch, else: st.epoch),
          push: st.wants_push
@@ -1186,11 +1189,15 @@ defmodule Hotcode.Spread do
     )
   end
 
+  defp reason_text(nil), do: nil
+  defp reason_text(reason) when is_binary(reason), do: reason
+  defp reason_text(reason), do: inspect(reason, limit: 6)
+
   defp event(st, name, extra) do
     {v, s} = st.rel
     meta = Map.merge(%{version: v, seq: s, node: node()}, extra)
     :telemetry.execute([:hotcode, :spread, name], %{}, meta)
-    Hotcode.Audit.record(:"spread_#{name}", meta)
+    Hotcode.Audit.record(Map.fetch!(@audit_events, name), meta)
     st
   end
 

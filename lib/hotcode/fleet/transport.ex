@@ -32,18 +32,7 @@ defmodule Hotcode.Fleet.HTTP do
   def status(t, ctx) do
     case Client.status(client(t, ctx), scope: :local) do
       {:ok, %{"nodes" => nodes}} when is_map(nodes) and map_size(nodes) > 0 ->
-        case nodes |> Map.values() |> hd() do
-          %{} = st ->
-            {:ok,
-             %{
-               version: st["version"],
-               history: st["history"] || [],
-               accepting: st["accepting"] != false
-             }}
-
-          other ->
-            {:error, {:bad_status, other}}
-        end
+        nodes |> Map.values() |> hd() |> node_status()
 
       {:ok, other} ->
         {:error, {:bad_status, other}}
@@ -52,6 +41,17 @@ defmodule Hotcode.Fleet.HTTP do
         error
     end
   end
+
+  defp node_status(%{} = st) do
+    {:ok,
+     %{
+       version: st["version"],
+       history: st["history"] || [],
+       accepting: st["accepting"] != false
+     }}
+  end
+
+  defp node_status(other), do: {:error, {:bad_status, other}}
 
   @impl true
   def plan(t, envelope, ctx), do: Client.plan(client(t, ctx), envelope)
@@ -67,15 +67,15 @@ defmodule Hotcode.Fleet.HTTP do
     # the node answers per node; a refusal is inside the 200, not in the status
     case Client.rollback(client(t, ctx), envelope, scope: :local) do
       {:ok, %{"nodes" => nodes} = body} when is_map(nodes) ->
-        case Enum.find(Map.values(nodes), &refused?/1) do
-          nil -> {:ok, body}
-          refused -> {:error, {:rollback_refused, refused}}
-        end
+        nodes |> Map.values() |> Enum.find(&refused?/1) |> rolled_back(body)
 
       other ->
         other
     end
   end
+
+  defp rolled_back(nil, body), do: {:ok, body}
+  defp rolled_back(refused, _body), do: {:error, {:rollback_refused, refused}}
 
   defp refused?(%{"ok" => false}), do: true
   defp refused?(%{"error" => _}), do: true
@@ -84,27 +84,22 @@ defmodule Hotcode.Fleet.HTTP do
   @impl true
   def health(_t, url, ctx) do
     profile = Client.profile()
-
-    http_opts =
-      if String.starts_with?(url, "https") do
-        trust =
-          if ctx[:cacertfile],
-            do: [cacertfile: String.to_charlist(ctx[:cacertfile])],
-            else: [cacerts: :public_key.cacerts_get()]
-
-        [timeout: 5_000, ssl: [verify: :verify_peer, depth: 3] ++ trust]
-      else
-        [timeout: 5_000]
-      end
-
     request = {String.to_charlist(url), Client.host_header(url)}
 
-    case :httpc.request(:get, request, http_opts, [], profile) do
+    case :httpc.request(:get, request, http_opts(url, ctx), [], profile) do
       {:ok, {{_, status, _}, _, _}} when status in 200..299 -> :ok
       {:ok, {{_, status, _}, _, _}} -> {:error, {:http_status, status}}
       {:error, reason} -> {:error, {:request_failed, reason}}
     end
   end
+
+  defp http_opts("https" <> _, ctx),
+    do: [timeout: 5_000, ssl: [verify: :verify_peer, depth: 3] ++ trust(ctx[:cacertfile])]
+
+  defp http_opts(_url, _ctx), do: [timeout: 5_000]
+
+  defp trust(none) when none in [nil, false], do: [cacerts: :public_key.cacerts_get()]
+  defp trust(cacertfile), do: [cacertfile: String.to_charlist(cacertfile)]
 
   defp client(t, ctx),
     do: Client.new(t.url, key: Keyword.fetch!(ctx, :key), cacertfile: ctx[:cacertfile])

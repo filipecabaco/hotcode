@@ -56,57 +56,77 @@ defmodule Hotcode.Patch do
     prefixes = Keyword.get(opts, :allowed_prefixes, remote["allowed_prefixes"] || [])
 
     {changed, skipped_changed} = split_allowed(changed, local, prefixes)
-    removed_mods = Map.new(removed, &{&1, %{module: String.to_atom(&1)}})
+    removed_mods = Map.new(removed, &{&1, %{module: module_atom(&1)}})
     {removed, skipped_removed} = split_allowed(removed, removed_mods, prefixes)
     skipped = Enum.sort(skipped_changed ++ skipped_removed)
     findings = not_shipped_impls(skipped_changed, local)
     warn(findings)
 
-    if changed == [] and removed == [] do
-      if skipped == [], do: :no_changes, else: {:no_changes, skipped}
-    else
-      entries = for name <- changed, do: {local[name].module, local[name].binary}
-      removed_atoms = Enum.map(removed, &String.to_atom/1)
-      version = Keyword.get_lazy(opts, :version, &default_version/0)
+    package(changed, removed, skipped, %{
+      local: local,
+      remote: remote,
+      dirs: dirs,
+      opts: opts,
+      findings: findings
+    })
+  end
 
-      apps =
-        for name <- changed,
-            (app = local[name].app) != :consolidated,
-            into: %{},
-            do: {local[name].module, app}
+  defp package([], [], [], _ctx), do: :no_changes
+  defp package([], [], skipped, _ctx), do: {:no_changes, skipped}
 
-      versions = app_versions(changed, local, dirs)
+  defp package(changed, removed, skipped, %{local: local, dirs: dirs, opts: opts} = ctx) do
+    entries = for name <- changed, do: {local[name].module, local[name].binary}
+    removed_atoms = Enum.map(removed, &module_atom/1)
+    version = Keyword.get_lazy(opts, :version, &default_version/0)
 
-      with {:ok, binary} <-
-             Hotcode.Bundle.build(entries, version,
-               removed: removed_atoms,
-               apps: apps,
-               versions: versions
-             ) do
-        new = for name <- changed, not Map.has_key?(remote_modules, name), do: name
+    apps =
+      for name <- changed,
+          (app = local[name].app) != :consolidated,
+          into: %{},
+          do: {local[name].module, app}
 
-        # md5 of every module this patch replaces or removes, as the node reported it.
-        # The node refuses the patch unless it still runs exactly that code.
-        base =
-          for name <- changed ++ removed, into: %{} do
-            {name, get_in(remote_modules, [name, "md5"])}
-          end
+    versions = app_versions(changed, local, dirs)
 
-        {:ok, binary,
-         %{
-           version: version,
-           changed: Enum.sort(changed -- new),
-           new: Enum.sort(new),
-           removed: Enum.sort(removed),
-           skipped: skipped,
-           findings: findings,
-           bumps: bumps(versions, remote["apps"]),
-           base: base,
-           bytes: byte_size(binary)
-         }}
-      end
+    with {:ok, binary} <-
+           Hotcode.Bundle.build(entries, version,
+             removed: removed_atoms,
+             apps: apps,
+             versions: versions
+           ) do
+      ctx = Map.merge(ctx, %{version: version, versions: versions})
+      {:ok, binary, summary(binary, changed, removed, skipped, ctx)}
     end
   end
+
+  defp summary(binary, changed, removed, skipped, %{remote: remote} = ctx) do
+    remote_modules = remote["modules"]
+    new = for name <- changed, not Map.has_key?(remote_modules, name), do: name
+
+    # md5 of every module this patch replaces or removes, as the node reported it.
+    # The node refuses the patch unless it still runs exactly that code.
+    base =
+      for name <- changed ++ removed, into: %{} do
+        {name, get_in(remote_modules, [name, "md5"])}
+      end
+
+    %{
+      version: ctx.version,
+      changed: Enum.sort(changed -- new),
+      new: Enum.sort(new),
+      removed: Enum.sort(removed),
+      skipped: skipped,
+      findings: ctx.findings,
+      bumps: bumps(ctx.versions, remote["apps"]),
+      base: base,
+      bytes: byte_size(binary)
+    }
+  end
+
+  # A module the node reports and the local build no longer has (so its atom may not exist
+  # here): the name comes from the manifest of the node being patched, read by this short-lived
+  # build task, and only names of applications that are part of the local build get here.
+  # sobelow_skip ["DOS.StringToAtom"]
+  defp module_atom(name), do: String.to_atom(name)
 
   # version (from the `.app` file next to the beams) of every application a changed module belongs to
   defp app_versions(changed, local, dirs) do
@@ -118,6 +138,8 @@ defmodule Hotcode.Patch do
         do: {app, vsn}
   end
 
+  # The `.app` file of the project's own build output, never one received from elsewhere.
+  # sobelow_skip ["DOS.Consult"]
   defp app_vsn(app, dir) do
     with {:ok, [{:application, ^app, props}]} <-
            :file.consult(String.to_charlist(Path.join(dir, "#{app}.app"))),
@@ -181,6 +203,8 @@ defmodule Hotcode.Patch do
     :ok
   end
 
+  # The beams of the project's own build directories.
+  # sobelow_skip ["Traversal.FileModule"]
   defp read(dirs) do
     # regular dirs first so consolidated beams overwrite them
     {consolidated, regular} = Enum.split_with(dirs, fn {app, _} -> app == :consolidated end)

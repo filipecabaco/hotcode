@@ -140,24 +140,27 @@ if Code.ensure_loaded?(Igniter) do
     end
 
     defp credo_config(igniter) do
-      if Igniter.exists?(igniter, ".credo.exs") do
-        Igniter.update_file(igniter, ".credo.exs", fn source ->
-          case CredoInstall.install_into(Rewrite.Source.get(source, :content)) do
-            {:patched, text} ->
-              Rewrite.Source.update(source, :content, text)
+      if Igniter.exists?(igniter, ".credo.exs"),
+        do: Igniter.update_file(igniter, ".credo.exs", &add_plugin/1),
+        else: Igniter.create_new_file(igniter, ".credo.exs", CredoInstall.fresh())
+    end
 
-            {:already, _} ->
-              source
+    defp add_plugin(source) do
+      source
+      |> Rewrite.Source.get(:content)
+      |> CredoInstall.install_into()
+      |> patched_source(source)
+    end
 
-            :manual ->
-              {:warning,
-               ".credo.exs has no plugins list to extend: add {Hotcode.Credo.Plugin, []} to its " <>
-                 "plugins (mix hotcode.credo.install explains)"}
-          end
-        end)
-      else
-        Igniter.create_new_file(igniter, ".credo.exs", CredoInstall.fresh())
-      end
+    defp patched_source({:patched, text}, source),
+      do: Rewrite.Source.update(source, :content, text)
+
+    defp patched_source({:already, _}, source), do: source
+
+    defp patched_source(:manual, _source) do
+      {:warning,
+       ".credo.exs has no plugins list to extend: add {Hotcode.Credo.Plugin, []} to its " <>
+         "plugins (mix hotcode.credo.install explains)"}
     end
   end
 else

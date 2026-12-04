@@ -126,19 +126,19 @@ defmodule Hotcode.Table do
   def ensure(module) do
     %{name: name, vsn: vsn, options: options} = module.__hotcode_table__()
 
-    case Keeper.lookup(name) do
-      {^name, _mod, _recorded_vsn, tid} ->
-        if table_alive?(tid) do
-          case :ets.info(tid, :owner) do
-            owner when owner == self() -> {:ok, handle(name, tid)}
-            _ -> claim_or_share(name, tid)
-          end
-        else
-          create(name, module, vsn, options)
-        end
+    with {^name, _mod, _recorded_vsn, tid} <- Keeper.lookup(name),
+         true <- table_alive?(tid) do
+      own_or_claim(name, tid)
+    else
+      nil -> create(name, module, vsn, options)
+      false -> create(name, module, vsn, options)
+    end
+  end
 
-      nil ->
-        create(name, module, vsn, options)
+  defp own_or_claim(name, tid) do
+    case :ets.info(tid, :owner) do
+      owner when owner == self() -> {:ok, handle(name, tid)}
+      _ -> claim_or_share(name, tid)
     end
   end
 
@@ -187,12 +187,17 @@ defmodule Hotcode.Table do
 
   @doc "Forgets a table and deletes it (one the keeper holds because its owner is gone)."
   def drop(name) do
-    with {^name, _, _, tid} <- Keeper.lookup(name) do
-      if table_alive?(tid), do: :ets.delete(tid)
-      Keeper.unregister(name)
+    case Keeper.lookup(name) do
+      {^name, _, _, tid} -> drop(name, tid)
+      _ -> :ok
     end
 
     :ok
+  end
+
+  defp drop(name, tid) do
+    if table_alive?(tid), do: :ets.delete(tid)
+    Keeper.unregister(name)
   end
 
   defp table_alive?(tid), do: :ets.info(tid, :id) != :undefined
@@ -206,36 +211,39 @@ defmodule Hotcode.Table do
   def migrate_changed(changed) do
     entries = for {name, mod, vsn, tid} <- Keeper.all(), mod in changed, do: {name, mod, vsn, tid}
 
-    Enum.reduce_while(entries, {:ok, []}, fn {name, mod, recorded, tid}, {:ok, done} ->
-      cond do
-        not table_alive?(tid) ->
-          {:cont, {:ok, done}}
+    Enum.reduce_while(entries, {:ok, []}, fn entry, {:ok, done} -> migrate_entry(entry, done) end)
+  end
 
-        not function_exported?(mod, :__hotcode_table__, 0) ->
-          # the new code no longer declares the table: leave it as it is
-          {:cont, {:ok, done}}
+  defp migrate_entry({name, mod, recorded, tid}, done) do
+    cond do
+      not table_alive?(tid) ->
+        {:cont, {:ok, done}}
 
-        true ->
-          to = mod.__hotcode_table__().vsn
+      not function_exported?(mod, :__hotcode_table__, 0) ->
+        # the new code no longer declares the table: leave it as it is
+        {:cont, {:ok, done}}
 
-          if to == recorded do
-            {:cont, {:ok, done}}
-          else
-            case migrate_table(name, mod, tid, recorded, to) do
-              {:ok, snapshot} ->
-                {:cont,
-                 {:ok,
-                  [
-                    %{name: name, mod: mod, tid: tid, from: recorded, to: to, snapshot: snapshot}
-                    | done
-                  ]}}
+      true ->
+        migrate_entry(name, mod, recorded, tid, mod.__hotcode_table__().vsn, done)
+    end
+  end
 
-              {:error, reason} ->
-                {:halt, {:error, name, reason, done}}
-            end
-          end
-      end
-    end)
+  defp migrate_entry(_name, _mod, recorded, _tid, to, done) when to == recorded,
+    do: {:cont, {:ok, done}}
+
+  defp migrate_entry(name, mod, recorded, tid, to, done) do
+    case migrate_table(name, mod, tid, recorded, to) do
+      {:ok, snapshot} ->
+        {:cont,
+         {:ok,
+          [
+            %{name: name, mod: mod, tid: tid, from: recorded, to: to, snapshot: snapshot}
+            | done
+          ]}}
+
+      {:error, reason} ->
+        {:halt, {:error, name, reason, done}}
+    end
   end
 
   @doc false
@@ -273,17 +281,25 @@ defmodule Hotcode.Table do
         {:error, {:vsn_went_backwards, from, to}}
 
       true ->
-        steps = Enum.to_list(from..(to - 1)//1)
-        rows = tid |> :ets.tab2list() |> Hotcode.Shadow.to_shadow(shadow)
-
-        with {:ok, rewritten} <- rewrite_rows(rows, mod, :upgrade, steps, from),
-             :ok <- check_rollback(mod, rewritten, steps, to) do
-          :ok
-        else
-          {:error, reason} = error ->
-            if shadow.raises_trusted or not raised?(reason), do: error, else: :ok
-        end
+        check_chain(from, to, tid, shadow)
     end
+  end
+
+  defp check_chain(from, to, tid, %{mod: mod} = shadow) do
+    steps = Enum.to_list(from..(to - 1)//1)
+    rows = tid |> :ets.tab2list() |> Hotcode.Shadow.to_shadow(shadow)
+
+    with {:ok, rewritten} <- rewrite_rows(rows, mod, :upgrade, steps, from),
+         :ok <- check_rollback(mod, rewritten, steps, to) do
+      :ok
+    else
+      {:error, reason} = error -> shadow_failure(error, reason, shadow)
+    end
+  end
+
+  # an exception may come from a call to another module of the patch: the real migration decides
+  defp shadow_failure(error, reason, shadow) do
+    if shadow.raises_trusted or not raised?(reason), do: error, else: :ok
   end
 
   defp raised?({:step_failed, _, _, _}), do: true
@@ -326,64 +342,59 @@ defmodule Hotcode.Table do
   # Rollback: runs the NEW module's downgrade chain over every table the deploy migrated.
   # Nothing changes for a table whose downgrade fails; `{:error, name, reason}` names it.
   def downgrade(tables) do
-    Enum.reduce_while(tables, {:ok, []}, fn %{name: name, mod: mod, tid: tid, from: from, to: to} =
-                                              t,
-                                            {:ok, done} ->
-      if table_alive?(tid) do
-        case run_chain(tid, mod, :downgrade, Enum.to_list(to..(from + 1)//-1), from, to) do
-          {:ok, _snapshot} ->
-            Keeper.register(name, mod, from, tid)
-            {:cont, {:ok, [t | done]}}
-
-          {:error, reason} ->
-            # all or nothing: the tables already downgraded go back up
-            _ = upgrade(done)
-            {:halt, {:error, name, reason}}
-        end
-      else
-        {:cont, {:ok, done}}
-      end
-    end)
-    |> case do
+    case Enum.reduce_while(tables, {:ok, []}, &downgrade_table/2) do
       {:ok, _} -> :ok
       error -> error
+    end
+  end
+
+  defp downgrade_table(%{name: _, mod: _, tid: tid, from: _, to: _} = t, {:ok, done}) do
+    if table_alive?(tid), do: downgrade_alive(t, done), else: {:cont, {:ok, done}}
+  end
+
+  defp downgrade_alive(%{name: name, mod: mod, tid: tid, from: from, to: to} = t, done) do
+    case run_chain(tid, mod, :downgrade, Enum.to_list(to..(from + 1)//-1), from, to) do
+      {:ok, _snapshot} ->
+        Keeper.register(name, mod, from, tid)
+        {:cont, {:ok, [t | done]}}
+
+      {:error, reason} ->
+        # all or nothing: the tables already downgraded go back up
+        _ = upgrade(done)
+        {:halt, {:error, name, reason}}
     end
   end
 
   @doc false
   # Re-applies a migration
   # (a rollback that could not put the old code back)
-  def upgrade(tables) do
-    Enum.reduce_while(tables, :ok, fn %{name: name, mod: mod, tid: tid, from: from, to: to},
-                                      :ok ->
-      if table_alive?(tid) do
-        case run_chain(tid, mod, :upgrade, Enum.to_list(from..(to - 1)//1), to, from) do
-          {:ok, _snapshot} ->
-            Keeper.register(name, mod, to, tid)
-            {:cont, :ok}
+  def upgrade(tables), do: Enum.reduce_while(tables, :ok, &upgrade_table/2)
 
-          {:error, reason} ->
-            {:halt, {:error, name, reason}}
-        end
-      else
-        {:cont, :ok}
-      end
-    end)
+  defp upgrade_table(%{name: _, mod: _, tid: tid, from: _, to: _} = t, :ok) do
+    if table_alive?(tid), do: upgrade_alive(t), else: {:cont, :ok}
   end
 
+  defp upgrade_alive(%{name: name, mod: mod, tid: tid, from: from, to: to}) do
+    case run_chain(tid, mod, :upgrade, Enum.to_list(from..(to - 1)//1), to, from) do
+      {:ok, _snapshot} ->
+        Keeper.register(name, mod, to, tid)
+        {:cont, :ok}
+
+      {:error, reason} ->
+        {:halt, {:error, name, reason}}
+    end
+  end
+
+  defp migrate_table(_name, _mod, _tid, from, to) when to < from,
+    do: {:error, {:vsn_went_backwards, from, to}}
+
   defp migrate_table(name, mod, tid, from, to) do
-    cond do
-      to < from ->
-        {:error, {:vsn_went_backwards, from, to}}
+    steps = Enum.to_list(from..(to - 1)//1)
 
-      true ->
-        steps = Enum.to_list(from..(to - 1)//1)
-
-        with {:ok, snapshot} <-
-               run_chain(tid, mod, :upgrade, steps, to, from, check_rollback?: true) do
-          Keeper.register(name, mod, to, tid)
-          {:ok, snapshot}
-        end
+    with {:ok, snapshot} <-
+           run_chain(tid, mod, :upgrade, steps, to, from, check_rollback?: true) do
+      Keeper.register(name, mod, to, tid)
+      {:ok, snapshot}
     end
   end
 
@@ -394,29 +405,33 @@ defmodule Hotcode.Table do
     snapshot = :ets.tab2list(tid)
 
     with {:ok, rewritten} <- rewrite_rows(snapshot, mod, fun, steps, start),
-         :ok <-
-           if(opts[:check_rollback?],
-             do: check_rollback(mod, rewritten, steps, target),
-             else: :ok
-           ) do
+         :ok <- maybe_check_rollback(opts[:check_rollback?], mod, rewritten, steps, target) do
       apply_rewrite(tid, rewritten)
       {:ok, snapshot}
     end
   end
 
+  defp maybe_check_rollback(check?, _mod, _rewritten, _steps, _target)
+       when check? in [nil, false],
+       do: :ok
+
+  defp maybe_check_rollback(_check?, mod, rewritten, steps, target),
+    do: check_rollback(mod, rewritten, steps, target)
+
   # [{old_row, [new_rows]}]
   defp rewrite_rows(rows, mod, fun, steps, start) do
-    Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, acc} ->
+    rows
+    |> Enum.reduce_while({:ok, []}, fn row, {:ok, acc} ->
       case step_row(mod, fun, steps, row, start) do
         {:ok, news} -> {:cont, {:ok, [{row, news} | acc]}}
         {:error, _} = error -> {:halt, error}
       end
     end)
-    |> case do
-      {:ok, acc} -> {:ok, Enum.reverse(acc)}
-      error -> error
-    end
+    |> reverse_ok()
   end
+
+  defp reverse_ok({:ok, acc}), do: {:ok, Enum.reverse(acc)}
+  defp reverse_ok(error), do: error
 
   defp step_row(mod, fun, steps, row, start) do
     steps = steps_for(mod, steps, row, start)
@@ -432,12 +447,14 @@ defmodule Hotcode.Table do
   # A module with `row_vsn/1` says which version a row is in: rows already past the first
   # step are left to the steps they still need.
   defp steps_for(mod, steps, row, _start) do
-    if function_exported?(mod, :row_vsn, 1) do
-      v = mod.row_vsn(row)
-      Enum.drop_while(steps, fn s -> if fun_up?(steps), do: s < v, else: s > v end)
-    else
-      steps
-    end
+    if function_exported?(mod, :row_vsn, 1),
+      do: pending_steps(steps, mod.row_vsn(row)),
+      else: steps
+  end
+
+  defp pending_steps(steps, v) do
+    up? = fun_up?(steps)
+    Enum.drop_while(steps, fn s -> if up?, do: s < v, else: s > v end)
   end
 
   defp fun_up?([a, b | _]), do: a < b
@@ -455,22 +472,29 @@ defmodule Hotcode.Table do
   end
 
   defp call_step(mod, fun, step, row) do
-    if function_exported?(mod, fun, 2) do
-      try do
-        {:ok, apply(mod, fun, [step, row])}
-      rescue
-        e in FunctionClauseError ->
-          if match?(%{module: ^mod, function: ^fun, arity: 2}, e),
-            do: {:error, {:no_step, fun, step, row}},
-            else: {:error, {:step_failed, fun, step, Exception.message(e)}}
-
-        e ->
-          {:error, {:step_failed, fun, step, Exception.message(e)}}
-      end
-    else
-      {:error, {:no_step, fun, step, row}}
-    end
+    if function_exported?(mod, fun, 2),
+      do: apply_step(mod, fun, step, row),
+      else: {:error, {:no_step, fun, step, row}}
   end
+
+  defp apply_step(mod, fun, step, row) do
+    {:ok, apply(mod, fun, [step, row])}
+  rescue
+    e -> step_error(e, mod, fun, step, row)
+  end
+
+  # no clause of the step itself matches the row: the chain has no step for it
+  defp step_error(
+         %FunctionClauseError{module: mod, function: fun, arity: 2},
+         mod,
+         fun,
+         step,
+         row
+       ),
+       do: {:error, {:no_step, fun, step, row}}
+
+  defp step_error(e, _mod, fun, step, _row),
+    do: {:error, {:step_failed, fun, step, Exception.message(e)}}
 
   # The deploy must be reversible: a sample of the rewritten rows goes back down the chain.
   defp check_rollback(mod, rewritten, steps, target) do

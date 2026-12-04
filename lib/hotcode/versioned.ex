@@ -169,19 +169,22 @@ defmodule Hotcode.Versioned do
 
   defp run(mod, fun, steps, state) do
     Enum.reduce_while(steps, {:ok, state}, fn step, {:ok, acc} ->
-      if function_exported?(mod, fun, 2) do
-        try do
-          {:cont, {:ok, apply(mod, fun, [step, acc])}}
-        rescue
-          e ->
-            if no_clause?(e, __STACKTRACE__, mod, fun, step),
-              do: {:halt, {:error, {:no_step, fun, step}}},
-              else: {:halt, {:error, {:step_failed, fun, step, Exception.message(e)}}}
-        end
-      else
-        {:halt, {:error, {:no_step, fun, step}}}
-      end
+      if function_exported?(mod, fun, 2),
+        do: run_step(mod, fun, step, acc),
+        else: {:halt, {:error, {:no_step, fun, step}}}
     end)
+  end
+
+  defp run_step(mod, fun, step, acc) do
+    {:cont, {:ok, apply(mod, fun, [step, acc])}}
+  rescue
+    e -> {:halt, step_error(e, __STACKTRACE__, mod, fun, step)}
+  end
+
+  defp step_error(e, stack, mod, fun, step) do
+    if no_clause?(e, stack, mod, fun, step),
+      do: {:error, {:no_step, fun, step}},
+      else: {:error, {:step_failed, fun, step, Exception.message(e)}}
   end
 
   # "No clause of mod.fun/2 matched THIS step" only when the call that failed is the very one
@@ -209,17 +212,16 @@ defmodule Hotcode.Versioned do
   """
   def check_downgrade(mod, new, old, state)
       when is_integer(old) and is_integer(new) and old < new do
-    with {:ok, migrated} <- code_change(mod, new, old, state, []) do
-      case code_change(mod, new, {:down, old}, migrated, []) do
-        {:ok, _} -> :ok
-        {:error, reason} -> {:error, reason}
-      end
-    else
+    case code_change(mod, new, old, state, []) do
+      {:ok, migrated} -> downgraded(code_change(mod, new, {:down, old}, migrated, []))
       _ -> :ok
     end
   end
 
   def check_downgrade(_mod, _new, _old, _state), do: :ok
+
+  defp downgraded({:ok, _}), do: :ok
+  defp downgraded({:error, reason}), do: {:error, reason}
 
   @doc "A sentence for an operator: what is wrong with a module's upgrade/downgrade chain."
   def describe(mod, {:no_step, :downgrade, step}),

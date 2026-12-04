@@ -55,20 +55,19 @@ defmodule Hotcode.Hosted do
   # also listed in `carriers`) is chosen as hosted instead; other chosen processes are kept.
   def merge(chosen, changed, own?) do
     hosts = hosts()
+    if changed == [], do: chosen, else: merge_hosted(chosen, changed, own?, hosts)
+  end
 
-    if changed == [] do
-      chosen
-    else
-      taken = for {pid, _, kind} <- chosen, kind != :carrier, into: MapSet.new(), do: pid
-      hosted = if hosts == %{}, do: [], else: find(hosts, MapSet.new(changed), taken, own?)
-      taken = MapSet.union(taken, MapSet.new(hosted, &elem(&1, 0)))
-      hosted = hosted ++ phoenix(changed, taken, own?)
-      hosted_pids = MapSet.new(hosted, &elem(&1, 0))
+  defp merge_hosted(chosen, changed, own?, hosts) do
+    taken = for {pid, _, kind} <- chosen, kind != :carrier, into: MapSet.new(), do: pid
+    hosted = find(hosts, MapSet.new(changed), taken, own?)
+    taken = MapSet.union(taken, MapSet.new(hosted, &elem(&1, 0)))
+    hosted = hosted ++ phoenix(changed, taken, own?)
+    hosted_pids = MapSet.new(hosted, &elem(&1, 0))
 
-      Enum.reject(chosen, fn {pid, _, kind} ->
-        kind == :carrier and MapSet.member?(hosted_pids, pid)
-      end) ++ hosted
-    end
+    Enum.reject(chosen, fn {pid, _, kind} ->
+      kind == :carrier and MapSet.member?(hosted_pids, pid)
+    end) ++ hosted
   end
 
   @doc false
@@ -173,6 +172,8 @@ defmodule Hotcode.Hosted do
     nil
   end
 
+  defp find(hosts, _changed, _taken, _own?) when hosts == %{}, do: []
+
   defp find(hosts, changed, taken, own?) do
     candidates =
       for pid <- Process.list(),
@@ -184,14 +185,7 @@ defmodule Hotcode.Hosted do
           do: {pid, reader, dict[:"$initial_call"]}
 
     candidates
-    |> Task.async_stream(
-      fn {pid, reader, call} ->
-        case get_state(pid, 5_000) do
-          {:ok, state} -> {:ok, pid, call, read(reader, state)}
-          :gone -> :gone
-          :timeout -> {:timeout, pid, call}
-        end
-      end,
+    |> Task.async_stream(&read_candidate/1,
       max_concurrency: 16,
       timeout: 6_000,
       on_timeout: :kill_task,
@@ -210,6 +204,14 @@ defmodule Hotcode.Hosted do
       _ ->
         []
     end)
+  end
+
+  defp read_candidate({pid, reader, call}) do
+    case get_state(pid, 5_000) do
+      {:ok, state} -> {:ok, pid, call, read(reader, state)}
+      :gone -> :gone
+      :timeout -> {:timeout, pid, call}
+    end
   end
 
   # Its user module could not be read: it is suspended and struct-migrated like a carrier
@@ -244,7 +246,7 @@ defmodule Hotcode.Hosted do
   defp read({:keys, mod_key, state_key}, %{} = state) do
     case Map.get(state, mod_key) do
       mod when is_atom(mod) and mod != nil ->
-        [{mod, if(state_key, do: Map.get(state, state_key, :unknown), else: :unknown)}]
+        [{mod, keyed_user_state(state, state_key)}]
 
       _ ->
         []
@@ -267,4 +269,7 @@ defmodule Hotcode.Hosted do
   end
 
   defp read(_reader, _state), do: []
+
+  defp keyed_user_state(_state, state_key) when state_key in [nil, false], do: :unknown
+  defp keyed_user_state(state, state_key), do: Map.get(state, state_key, :unknown)
 end

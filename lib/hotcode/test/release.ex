@@ -94,6 +94,8 @@ defmodule Hotcode.Test.Release do
     build(marked, version: "#{version}+redeploy#{n}")
   end
 
+  # The sources a test names (`Hotcode.Test.build/2`), in the test's own project.
+  # sobelow_skip ["Traversal.FileModule"]
   defp read_sources(dir) when is_binary(dir) do
     cond do
       File.dir?(dir) ->
@@ -132,6 +134,10 @@ defmodule Hotcode.Test.Release do
     end
   end
 
+  # Writes a test's own sources under a fresh directory of the system temp directory and runs
+  # the `elixirc` found on the PATH (the one running the tests) over them, with arguments
+  # passed as a list (no shell).
+  # sobelow_skip ["Traversal.FileModule", "CI.System"]
   defp compile!(hash, files) do
     base =
       Path.join(System.tmp_dir!(), "hotcode_test_#{hash}_#{System.unique_integer([:positive])}")

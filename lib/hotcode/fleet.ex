@@ -73,26 +73,24 @@ defmodule Hotcode.Fleet do
   """
   @spec parse_targets(String.t()) :: {:ok, [Target.t()]} | {:error, String.t()}
   def parse_targets(text) when is_binary(text) do
-    text
-    |> String.split(~r/\r?\n/)
-    |> Enum.with_index(1)
-    |> Enum.reduce_while({:ok, []}, fn {line, n}, {:ok, acc} ->
-      case line |> String.replace(~r/#.*$/, "") |> String.split() do
-        [] ->
-          {:cont, {:ok, acc}}
+    parsed =
+      text
+      |> String.split(~r/\r?\n/)
+      |> Enum.with_index(1)
+      |> Enum.reduce_while({:ok, []}, &parse_numbered_line/2)
 
-        tokens ->
-          case parse_line(tokens) do
-            {:ok, t} -> {:cont, {:ok, [t | acc]}}
-            {:error, why} -> {:halt, {:error, "line #{n}: #{why}"}}
-          end
-      end
-    end)
-    |> case do
-      {:ok, targets} -> check_unique(Enum.reverse(targets))
-      error -> error
+    with {:ok, targets} <- parsed, do: check_unique(Enum.reverse(targets))
+  end
+
+  defp parse_numbered_line({line, n}, {:ok, acc}) do
+    case line |> String.replace(~r/#.*$/, "") |> String.split() do
+      [] -> {:cont, {:ok, acc}}
+      tokens -> tokens |> parse_line() |> add_target(n, acc)
     end
   end
+
+  defp add_target({:ok, t}, _n, acc), do: {:cont, {:ok, [t | acc]}}
+  defp add_target({:error, why}, n, _acc), do: {:halt, {:error, "line #{n}: #{why}"}}
 
   @doc "A target from one `URL[=REGION]` argument (`--target`)."
   @spec parse_target(String.t()) :: {:ok, Target.t()} | {:error, String.t()}
@@ -108,21 +106,18 @@ defmodule Hotcode.Fleet do
     url = String.trim_trailing(url, "/")
 
     with :ok <- check_url(url) do
-      Enum.reduce_while(extras, {:ok, %Target{url: url, region: region}}, fn
-        "region=" <> r, {:ok, t} when r != "" ->
-          {:cont, {:ok, %{t | region: r}}}
-
-        "health=" <> h, {:ok, t} ->
-          case check_url(h) do
-            :ok -> {:cont, {:ok, %{t | health: h}}}
-            error -> {:halt, error}
-          end
-
-        other, _ ->
-          {:halt, {:error, "unknown field #{inspect(other)} (expected region=R or health=URL)"}}
-      end)
+      Enum.reduce_while(extras, {:ok, %Target{url: url, region: region}}, &parse_field/2)
     end
   end
+
+  defp parse_field("region=" <> r, {:ok, t}) when r != "", do: {:cont, {:ok, %{t | region: r}}}
+  defp parse_field("health=" <> h, {:ok, t}), do: h |> check_url() |> put_health(t, h)
+
+  defp parse_field(other, _),
+    do: {:halt, {:error, "unknown field #{inspect(other)} (expected region=R or health=URL)"}}
+
+  defp put_health(:ok, t, h), do: {:cont, {:ok, %{t | health: h}}}
+  defp put_health(error, _t, _h), do: {:halt, error}
 
   defp check_url(url) do
     case URI.parse(url) do
@@ -255,31 +250,19 @@ defmodule Hotcode.Fleet do
 
     canary_results = canary_results ++ Enum.map(not_started, &not_started(&1, :canary))
 
-    cond do
-      Enum.any?(canary_results, &failure?/1) ->
-        halt(
-          rel,
-          surveyed ++ canary_results ++ Enum.map(rest, &not_started(&1, :fleet)),
-          o,
-          :canary
-        )
-
-      true ->
-        canary_results = soak(canary_results, rel, o)
-
-        if Enum.any?(canary_results, &failure?/1) do
-          halt(
-            rel,
-            surveyed ++ canary_results ++ Enum.map(rest, &not_started(&1, :fleet)),
-            o,
-            :soak
-          )
-        else
-          done = surveyed ++ canary_results
-          fleet(envelope, rel, rest, done, o)
-        end
-    end
+    if Enum.any?(canary_results, &failure?/1),
+      do: halt_canaries(rel, surveyed, canary_results, rest, o, :canary),
+      else: soaked(envelope, rel, soak(canary_results, rel, o), rest, surveyed, o)
   end
+
+  defp soaked(envelope, rel, canary_results, rest, surveyed, o) do
+    if Enum.any?(canary_results, &failure?/1),
+      do: halt_canaries(rel, surveyed, canary_results, rest, o, :soak),
+      else: fleet(envelope, rel, rest, surveyed ++ canary_results, o)
+  end
+
+  defp halt_canaries(rel, surveyed, canary_results, rest, o, why),
+    do: halt(rel, surveyed ++ canary_results ++ Enum.map(rest, &not_started(&1, :fleet)), o, why)
 
   defp soak(canaries, _rel, %{soak_ms: 0}), do: canaries
   defp soak([], _rel, _o), do: []
@@ -289,19 +272,16 @@ defmodule Hotcode.Fleet do
     o.sleep.(o.soak_ms)
 
     {checked, []} =
-      bounded(
-        canaries,
-        o.max_parallel,
-        fn r ->
-          case check(r.t, rel, o) do
-            :ok -> r
-            {:error, reason} -> %{r | status: :failed, kind: :failed, reason: {:soak, reason}}
-          end
-        end,
-        fn _ -> false end
-      )
+      bounded(canaries, o.max_parallel, &soak_check(&1, rel, o), fn _ -> false end)
 
     checked
+  end
+
+  defp soak_check(r, rel, o) do
+    case check(r.t, rel, o) do
+      :ok -> r
+      {:error, reason} -> %{r | status: :failed, kind: :failed, reason: {:soak, reason}}
+    end
   end
 
   defp fleet(envelope, rel, rest, done, o) do
@@ -309,25 +289,28 @@ defmodule Hotcode.Fleet do
     tolerated = o.max_failures
 
     {results, halted?} =
-      Enum.reduce(groups, {done, false}, fn group, {acc, halted?} ->
-        if halted? do
-          {acc ++ Enum.map(group, &not_started(&1, :fleet)), true}
-        else
-          before = Enum.count(acc, &failure?/1)
-
-          {res, not_started} =
-            bounded(group, o.max_parallel, &deploy_one(&1, :fleet, envelope, rel, o), fn so_far ->
-              before + Enum.count(so_far, &failure?/1) > tolerated
-            end)
-
-          acc = acc ++ res ++ Enum.map(not_started, &not_started(&1, :fleet))
-          {acc, Enum.count(acc, &failure?/1) > tolerated}
-        end
-      end)
+      Enum.reduce(groups, {done, false}, &deploy_group(&1, &2, envelope, rel, o))
 
     if halted?,
       do: halt(rel, results, o, {:max_failures, tolerated}),
       else: finish(rel, results, nil, o)
+  end
+
+  # a region after the halt: nothing of it starts
+  defp deploy_group(group, {acc, true}, _envelope, _rel, _o),
+    do: {acc ++ Enum.map(group, &not_started(&1, :fleet)), true}
+
+  defp deploy_group(group, {acc, false}, envelope, rel, o) do
+    tolerated = o.max_failures
+    before = Enum.count(acc, &failure?/1)
+
+    {res, not_started} =
+      bounded(group, o.max_parallel, &deploy_one(&1, :fleet, envelope, rel, o), fn so_far ->
+        before + Enum.count(so_far, &failure?/1) > tolerated
+      end)
+
+    acc = acc ++ res ++ Enum.map(not_started, &not_started(&1, :fleet))
+    {acc, Enum.count(acc, &failure?/1) > tolerated}
   end
 
   @doc """
@@ -344,19 +327,21 @@ defmodule Hotcode.Fleet do
       bounded(
         targets,
         Keyword.get(opts, :max_parallel, 8),
-        fn t ->
-          base = %{target: t.url, region: t.region}
-
-          case transport.status(t, ctx) do
-            {:ok, st} -> Map.merge(base, Map.take(st, [:version, :history, :accepting]))
-            {:error, reason} -> Map.put(base, :error, reason)
-          end
-        end,
+        &target_status(&1, transport, ctx),
         fn _ -> false end
       )
 
     by_url = Map.new(results, &{&1.target, &1})
     Enum.map(targets, &by_url[&1.url])
+  end
+
+  defp target_status(t, transport, ctx) do
+    base = %{target: t.url, region: t.region}
+
+    case transport.status(t, ctx) do
+      {:ok, st} -> Map.merge(base, Map.take(st, [:version, :history, :accepting]))
+      {:error, reason} -> Map.put(base, :error, reason)
+    end
   end
 
   # -- one target ---------------------------------------------------------------------------
@@ -382,29 +367,30 @@ defmodule Hotcode.Fleet do
   defp deploy_one(t, phase, envelope, rel, o) do
     t0 = now()
 
-    if expired?(rel) do
-      %{result(t, phase, :failed, t0) | kind: :refused, reason: :expired}
-    else
-      case o.transport.deploy(t, envelope, o.ctx) do
-        {:ok, _} ->
-          case check(t, rel, o) do
-            :ok ->
-              o.log.("#{t.url}: deployed #{rel.version} (#{phase})")
-              %{result(t, phase, :deployed, t0) | applied: true}
+    if expired?(rel),
+      do: %{result(t, phase, :failed, t0) | kind: :refused, reason: :expired},
+      else: deployed(o.transport.deploy(t, envelope, o.ctx), t, phase, rel, o, t0)
+  end
 
-            {:error, reason} ->
-              o.log.("#{t.url}: deployed but unhealthy: #{short(reason)}")
-              %{fail(t, phase, {:health, reason}, t0) | kind: :failed, applied: true}
-          end
+  defp deployed({:ok, _}, t, phase, rel, o, t0),
+    do: checked(check(t, rel, o), t, phase, rel, o, t0)
 
-        {:error, reason} ->
-          o.log.("#{t.url}: #{kind(reason)}: #{short(reason)}")
+  defp deployed({:error, reason}, t, phase, _rel, o, t0) do
+    o.log.("#{t.url}: #{kind(reason)}: #{short(reason)}")
 
-          if timeout?(reason),
-            do: %{fail(t, phase, reason, t0) | status: :unknown},
-            else: fail(t, phase, reason, t0)
-      end
-    end
+    if timeout?(reason),
+      do: %{fail(t, phase, reason, t0) | status: :unknown},
+      else: fail(t, phase, reason, t0)
+  end
+
+  defp checked(:ok, t, phase, rel, o, t0) do
+    o.log.("#{t.url}: deployed #{rel.version} (#{phase})")
+    %{result(t, phase, :deployed, t0) | applied: true}
+  end
+
+  defp checked({:error, reason}, t, phase, _rel, o, t0) do
+    o.log.("#{t.url}: deployed but unhealthy: #{short(reason)}")
+    %{fail(t, phase, {:health, reason}, t0) | kind: :failed, applied: true}
   end
 
   defp expired?(%{expires_at: %DateTime{} = at}),
@@ -414,45 +400,46 @@ defmodule Hotcode.Fleet do
 
   # The node's own word first (it lists the release and accepts deploys), then the health URL.
   defp check(t, rel, o) do
-    with :ok <- node_check(t, rel, o) do
-      case t.health || template(o.health_url, t) do
-        nil -> :ok
-        url -> poll_health(t, url, o, now() + o.health_timeout_ms)
-      end
-    end
+    with :ok <- node_check(t, rel, o),
+         do: health_check(t, t.health || template(o.health_url, t), o)
   end
+
+  defp health_check(_t, nil, _o), do: :ok
+  defp health_check(t, url, o), do: poll_health(t, url, o, now() + o.health_timeout_ms)
 
   defp node_check(t, rel, o) do
     case o.transport.status(t, o.ctx) do
-      {:ok, st} ->
-        cond do
-          st[:version] != rel.version and rel.version not in (st[:history] || []) ->
-            {:error, {:not_on_release, st[:version]}}
+      {:ok, st} -> node_state(st, rel)
+      {:error, reason} -> {:error, {:status, reason}}
+    end
+  end
 
-          st[:accepting] == false ->
-            {:error, :not_accepting}
+  defp node_state(st, rel) do
+    cond do
+      st[:version] != rel.version and rel.version not in (st[:history] || []) ->
+        {:error, {:not_on_release, st[:version]}}
 
-          true ->
-            :ok
-        end
+      st[:accepting] == false ->
+        {:error, :not_accepting}
 
-      {:error, reason} ->
-        {:error, {:status, reason}}
+      true ->
+        :ok
     end
   end
 
   defp poll_health(t, url, o, deadline) do
     case o.transport.health(t, url, o.ctx) do
-      :ok ->
-        :ok
+      :ok -> :ok
+      {:error, reason} -> retry_health(t, url, o, deadline, reason)
+    end
+  end
 
-      {:error, reason} ->
-        if now() >= deadline do
-          {:error, {:health_url, url, reason}}
-        else
-          o.sleep.(1_000)
-          poll_health(t, url, o, deadline)
-        end
+  defp retry_health(t, url, o, deadline, reason) do
+    if now() >= deadline do
+      {:error, {:health_url, url, reason}}
+    else
+      o.sleep.(1_000)
+      poll_health(t, url, o, deadline)
     end
   end
 
@@ -523,35 +510,39 @@ defmodule Hotcode.Fleet do
     counts = Enum.frequencies_by(results, & &1.status)
     failures = Enum.filter(results, &failure?/1)
 
-    changed? =
-      Enum.any?(results, &(&1.applied or &1.status in [:rolled_back, :rollback_failed, :unknown]))
-
-    status =
-      cond do
-        halted != nil -> :halted
-        failures != [] -> :failed
-        o.dry_run -> :planned
-        Map.get(counts, :deployed, 0) == 0 -> :no_changes
-        true -> :deployed
-      end
-
     report = %{
       release: rel.version,
-      status: status,
+      status: report_status(halted, failures, counts, o.dry_run),
       halted: halted,
       counts: counts,
       needs_attention: for(r <- results, r.status in [:unknown, :rollback_failed], do: r.target),
       targets: results
     }
 
+    outcome(report, failures, halted)
+  end
+
+  defp report_status(halted, _failures, _counts, _dry_run) when halted != nil, do: :halted
+  defp report_status(_halted, [_ | _], _counts, _dry_run), do: :failed
+
+  defp report_status(_halted, [], _counts, dry_run) when dry_run not in [nil, false],
+    do: :planned
+
+  defp report_status(_halted, [], counts, _dry_run),
+    do: if(Map.get(counts, :deployed, 0) == 0, do: :no_changes, else: :deployed)
+
+  defp outcome(report, [], nil), do: {:ok, report}
+
+  defp outcome(report, failures, _halted) do
     cond do
-      failures == [] and halted == nil -> {:ok, report}
-      changed? -> {:error, :failed, report}
+      Enum.any?(report.targets, &changed?/1) -> {:error, :failed, report}
       Enum.all?(failures, &(&1.kind == :unreachable)) -> {:error, :unreachable, report}
       Enum.all?(failures, &(&1.kind in [:refused, :unreachable])) -> {:error, :refused, report}
       true -> {:error, :failed, report}
     end
   end
+
+  defp changed?(r), do: r.applied or r.status in [:rolled_back, :rollback_failed, :unknown]
 
   defp public(r), do: Map.drop(r, [:t, :done_at])
 

@@ -261,16 +261,7 @@ defmodule Hotcode.Loader do
   def handle_call({:deploy_signed, envelope, opts}, _from, st) do
     # a retry armed by a verified resume (`allow_retry/2`): the replay check lets THAT seq, and
     # only that one, through once more; everything else is checked as for any deploy
-    {vst, retry} =
-      case opts[:retry] do
-        {_v, s} = r when is_integer(s) ->
-          if MapSet.member?(Map.get(st, :armed, MapSet.new()), r),
-            do: {%{st | last_seq: min(st.last_seq, s - 1)}, r},
-            else: {st, nil}
-
-        _ ->
-          {st, nil}
-      end
+    {vst, retry} = armed_retry(opts[:retry], st)
 
     with :ok <- Guard.check(),
          {:ok, bundle, ctx} <- verify(envelope, vst, :deploy),
@@ -392,28 +383,8 @@ defmodule Hotcode.Loader do
 
   def handle_call({:rollback, opts}, _from, st) do
     case check_top(opts[:target_version], opts[:target_seq], st) do
-      :ok ->
-        {:reply, reply, st} =
-          rollback_now(st, Keyword.drop(opts, [:target_version, :target_seq, :retryable]), %{})
-
-        # `Hotcode.Spread` undoing what failed its own health gate: remembered, so a signed resume
-        # may let this exact statement through once more (`allow_retry/2`)
-        st =
-          if match?({:ok, _}, reply) and opts[:retryable] == true and
-               is_integer(opts[:target_seq]),
-             do:
-               Map.update(
-                 st,
-                 :retryable,
-                 MapSet.new([{opts[:target_version], opts[:target_seq]}]),
-                 &MapSet.put(&1, {opts[:target_version], opts[:target_seq]})
-               ),
-             else: st
-
-        {:reply, reply, st}
-
-      error ->
-        {:reply, error, st}
+      :ok -> rollback_top(st, opts)
+      error -> {:reply, error, st}
     end
   end
 
@@ -468,6 +439,35 @@ defmodule Hotcode.Loader do
       applied_at_wall: Map.get(top, :applied_at_wall)
     }
   end
+
+  # the retry a signed deploy names, if `allow_retry/2` armed it: the replay check is lowered for
+  # that seq alone
+  defp armed_retry({_v, s} = r, st) when is_integer(s) do
+    if MapSet.member?(Map.get(st, :armed, MapSet.new()), r),
+      do: {%{st | last_seq: min(st.last_seq, s - 1)}, r},
+      else: {st, nil}
+  end
+
+  defp armed_retry(_retry, st), do: {st, nil}
+
+  defp rollback_top(st, opts) do
+    {:reply, reply, st} =
+      rollback_now(st, Keyword.drop(opts, [:target_version, :target_seq, :retryable]), %{})
+
+    {:reply, reply, remember_retryable(st, reply, opts)}
+  end
+
+  # `Hotcode.Spread` undoing what failed its own health gate: remembered, so a signed resume
+  # may let this exact statement through once more (`allow_retry/2`)
+  defp remember_retryable(st, {:ok, _}, opts) do
+    r = {opts[:target_version], opts[:target_seq]}
+
+    if opts[:retryable] == true and is_integer(opts[:target_seq]),
+      do: Map.update(st, :retryable, MapSet.new([r]), &MapSet.put(&1, r)),
+      else: st
+  end
+
+  defp remember_retryable(st, _reply, _opts), do: st
 
   # an armed retry is for exactly that statement
   defp check_retry(nil, _ctx), do: :ok
@@ -613,12 +613,15 @@ defmodule Hotcode.Loader do
     touched = Enum.map(Map.keys(bundle.modules) ++ bundle.removed, &Atom.to_string/1)
 
     case Enum.reject(touched, &Map.has_key?(base, &1)) do
-      [] ->
-        mismatched = for {name, md5} <- base, current(existing_module(name)) != md5, do: name
-        if mismatched == [], do: :ok, else: {:error, {:base_mismatch, Enum.sort(mismatched)}}
+      [] -> check_base_md5s(base)
+      unbound -> {:error, {:unbound_modules, Enum.sort(unbound)}}
+    end
+  end
 
-      unbound ->
-        {:error, {:unbound_modules, Enum.sort(unbound)}}
+  defp check_base_md5s(base) do
+    case for({name, md5} <- base, current(existing_module(name)) != md5, do: name) do
+      [] -> :ok
+      mismatched -> {:error, {:base_mismatch, Enum.sort(mismatched)}}
     end
   end
 
@@ -675,19 +678,16 @@ defmodule Hotcode.Loader do
   # has not touched it yet, the beam the code server would load on first use.
   defp current(mod) do
     case :code.is_loaded(mod) do
-      false ->
-        case :code.get_object_code(mod) do
-          {^mod, bin, _} ->
-            {:ok, {_, md5}} = :beam_lib.md5(bin)
-            Base.encode16(md5)
-
-          :error ->
-            nil
-        end
-
-      _ ->
-        Base.encode16(mod.module_info(:md5))
+      false -> object_code_md5(object_code(mod))
+      _ -> Base.encode16(mod.module_info(:md5))
     end
+  end
+
+  defp object_code_md5(nil), do: nil
+
+  defp object_code_md5(bin) do
+    {:ok, {_, md5}} = :beam_lib.md5(bin)
+    Base.encode16(md5)
   end
 
   defp reject(reason) do
@@ -805,19 +805,8 @@ defmodule Hotcode.Loader do
 
     {lifted, apps} =
       Enum.map_reduce(findings, [], fn
-        %{severity: :block, code: code, module: mod} = f, acc when code in @restartable ->
-          # a module an earlier patch added is in no .app file: the patch named its app
-          app = AppSwap.owner(mod) || hot_owner(owners, mod)
-
-          if app in ok do
-            {%{
-               f
-               | severity: :warn,
-                 message: f.message <> "; application #{app} will be restarted in place"
-             }, [app | acc]}
-          else
-            {f, acc}
-          end
+        %{severity: :block, code: code, module: _} = f, acc when code in @restartable ->
+          lift_finding(f, acc, ok, owners)
 
         f, acc ->
           {f, acc}
@@ -826,18 +815,34 @@ defmodule Hotcode.Loader do
     {lifted, apps |> Enum.uniq() |> Enum.filter(&running?/1) |> Enum.sort()}
   end
 
+  defp lift_finding(%{module: mod} = f, acc, ok, owners) do
+    # a module an earlier patch added is in no .app file: the patch named its app
+    app = AppSwap.owner(mod) || hot_owner(owners, mod)
+
+    if app in ok do
+      {%{
+         f
+         | severity: :warn,
+           message: f.message <> "; application #{app} will be restarted in place"
+       }, [app | acc]}
+    else
+      {f, acc}
+    end
+  end
+
   defp running?(app), do: List.keymember?(Application.started_applications(), app, 0)
 
   defp hot_owner(owners, mod) do
     case owners do
-      %{^mod => name} when is_binary(name) ->
-        Enum.find_value(Application.loaded_applications(), fn {app, _, _} ->
-          if Atom.to_string(app) == name, do: app
-        end)
-
-      _ ->
-        nil
+      %{^mod => name} when is_binary(name) -> loaded_app_named(name)
+      _ -> nil
     end
+  end
+
+  defp loaded_app_named(name) do
+    Enum.find_value(Application.loaded_applications(), fn {app, _, _} ->
+      if Atom.to_string(app) == name, do: app
+    end)
   end
 
   defp build_plan(bundle, st, restart_apps \\ [], boot? \\ false, accept_major \\ []) do
@@ -922,42 +927,36 @@ defmodule Hotcode.Loader do
         closure_finding(severity, mod, defined_in, path, pid, length(all))
       end)
 
-    limit =
-      case scan.limit do
-        nil ->
-          []
-
-        {count, max} ->
-          [
-            Analyzer.finding(
-              :block,
-              nil,
-              :struct_scan_limit,
-              "a struct changes, and #{count} processes would have their state read to find its holders, " <>
-                "more than struct_scan: [max_processes: #{max}]. Narrow the candidates with " <>
-                "struct_scan: [only: [...]], raise max_processes, or ship the struct change with a restart"
-            )
-          ]
-      end
-
-    sampled =
-      case scan.sampled do
-        {read, total} when read < total ->
-          [
-            Analyzer.finding(
-              :info,
-              nil,
-              :closure_scan_sampled,
-              "closures were looked for in #{read} of the #{total} processes this deploy touches (struct_scan: [max_processes: #{read}])"
-            )
-          ]
-
-        _ ->
-          []
-      end
-
-    closures ++ limit ++ sampled
+    closures ++ limit_findings(scan.limit) ++ sampled_findings(scan.sampled)
   end
+
+  defp limit_findings(nil), do: []
+
+  defp limit_findings({count, max}) do
+    [
+      Analyzer.finding(
+        :block,
+        nil,
+        :struct_scan_limit,
+        "a struct changes, and #{count} processes would have their state read to find its holders, " <>
+          "more than struct_scan: [max_processes: #{max}]. Narrow the candidates with " <>
+          "struct_scan: [only: [...]], raise max_processes, or ship the struct change with a restart"
+      )
+    ]
+  end
+
+  defp sampled_findings({read, total}) when read < total do
+    [
+      Analyzer.finding(
+        :info,
+        nil,
+        :closure_scan_sampled,
+        "closures were looked for in #{read} of the #{total} processes this deploy touches (struct_scan: [max_processes: #{read}])"
+      )
+    ]
+  end
+
+  defp sampled_findings(_sampled), do: []
 
   defp closure_finding(severity, mod, defined_in, path, pid, count) do
     name =
@@ -1004,48 +1003,64 @@ defmodule Hotcode.Loader do
         {:error, {:blocked, blockers}}
 
       true ->
-        mods = plan.changed ++ plan.removed
-
-        previous = snapshot(mods, st)
-
-        with :ok <- before_deploy_hook(plan, opts),
-             :ok <- preflight_purge(mods),
-             # tables are checked on a copy, by the new code loaded under another name, before
-             # the new code is loaded for real (see precheck_tables/2)
-             :ok <- precheck_tables(bundle, plan),
-             # applications that must restart are stopped first, so that no process
-             # of theirs still runs the code about to be replaced
-             {:ok, stashes} <- stash_apps(plan.restart),
-             pids = affected(plan.changed),
-             sups = snapshot_supervisors(pids),
-             {:ok, suspended} <- suspend_or_recover(pids, stashes, opts) do
-          result =
-            try do
-              # the suspended processes' states are checked the same way, still on the old code
-              with :ok <- precheck_states(bundle, plan, previous, pids),
-                   do: apply_up(bundle, plan, previous, pids, st, opts, t0)
-            rescue
-              e -> crashed_deploy(Exception.format(:error, e, __STACKTRACE__), previous)
-            catch
-              kind, reason -> crashed_deploy(inspect({kind, reason}), previous)
-            after
-              resume(suspended)
-            end
-
-          # Supervisors must be running again before children can be started or
-          # stopped under them, so this happens after resume.
-          case finish_apps(result, stashes, previous, st) do
-            {:ok, report, st2} ->
-              report = Map.put(report, :supervision, reconcile_supervisors(sups))
-              Hook.notify(:after_deploy, report)
-              {:ok, report, st2}
-
-            error ->
-              error
-          end
-        end
+        deploy_changes(bundle, plan, st, opts, t0)
     end
   end
+
+  defp deploy_changes(bundle, plan, st, opts, t0) do
+    mods = plan.changed ++ plan.removed
+
+    previous = snapshot(mods, st)
+
+    with :ok <- before_deploy_hook(plan, opts),
+         :ok <- preflight_purge(mods),
+         # tables are checked on a copy, by the new code loaded under another name, before
+         # the new code is loaded for real (see precheck_tables/2)
+         :ok <- precheck_tables(bundle, plan),
+         # applications that must restart are stopped first, so that no process
+         # of theirs still runs the code about to be replaced
+         {:ok, stashes} <- stash_apps(plan.restart),
+         pids = affected(plan.changed),
+         sups = snapshot_supervisors(pids),
+         {:ok, suspended} <- suspend_or_recover(pids, stashes, opts) do
+      result =
+        while_suspended(suspended, previous, fn ->
+          check_and_apply(bundle, plan, previous, pids, st, opts, t0)
+        end)
+
+      # Supervisors must be running again before children can be started or
+      # stopped under them, so this happens after resume.
+      result
+      |> finish_apps(stashes, previous, st)
+      |> after_deploy(sups)
+    end
+  end
+
+  # Runs `fun` (the switch) while the processes are suspended, and resumes them whatever
+  # happens: a crash puts the old code back (`crashed_deploy/2`).
+  defp while_suspended(suspended, previous, fun) do
+    fun.()
+  rescue
+    e -> crashed_deploy(Exception.format(:error, e, __STACKTRACE__), previous)
+  catch
+    kind, reason -> crashed_deploy(inspect({kind, reason}), previous)
+  after
+    resume(suspended)
+  end
+
+  # the suspended processes' states are checked the same way, still on the old code
+  defp check_and_apply(bundle, plan, previous, pids, st, opts, t0) do
+    with :ok <- precheck_states(bundle, plan, previous, pids),
+         do: apply_up(bundle, plan, previous, pids, st, opts, t0)
+  end
+
+  defp after_deploy({:ok, report, st2}, sups) do
+    report = Map.put(report, :supervision, reconcile_supervisors(sups))
+    Hook.notify(:after_deploy, report)
+    {:ok, report, st2}
+  end
+
+  defp after_deploy(error, _sups), do: error
 
   defp apply_up(bundle, plan, previous, pids, st, opts, t0) do
     new_bins =
@@ -1069,99 +1084,128 @@ defmodule Hotcode.Loader do
 
       down = Map.new(up, fn {m, _} -> {m, struct_old[m]} end)
 
+      switch = %{
+        bundle: bundle,
+        plan: plan,
+        previous: previous,
+        pids: pids,
+        new_bins: new_bins,
+        vsns: vsns,
+        from: from,
+        down: down,
+        tables: tables
+      }
+
       case migrate_up(pids, vsns, up) do
         {:ok, migrated} ->
-          lingering = purge_report(plan.changed ++ plan.removed)
-
-          entry = %{
-            version: bundle.version,
-            previous_version: st.version,
-            mods: plan.changed ++ plan.removed,
-            changed: plan.changed,
-            seq: opts[:seq],
-            # signed: what this release depends on, and its deadman policy (nil: none)
-            requires: Keyword.get(opts, :requires, []),
-            auto_rollback: opts[:auto_rollback],
-            rollout: opts[:rollout],
-            # when it was applied on THIS node: monotonic for the deadman's clock, wall for people
-            applied_at: System.monotonic_time(:millisecond),
-            applied_at_wall: System.os_time(:millisecond),
-            owners_before: st.owners,
-            versions_before: st.versions,
-            restart: plan.restart,
-            previous: previous,
-            vsns: vsns,
-            down: down,
-            tables: Hotcode.Table.describe(tables)
-          }
-
-          persisted = persist(bundle, from, opts)
-          loaded = for {m, b} <- new_bins, b != nil, into: %{}, do: {m, b}
-
-          st = %{
-            st
-            | current: st.current |> Map.merge(loaded) |> Map.drop(plan.removed),
-              owners:
-                st.owners
-                |> Map.merge(Map.take(bundle.apps, plan.changed))
-                |> Map.drop(plan.removed),
-              versions: Map.merge(st.versions, bundle.versions),
-              stack: [entry | st.stack],
-              version: bundle.version
-          }
-
-          publish_modules(st)
-
-          Logger.info(
-            "hotcode: deployed #{bundle.version}: #{length(plan.changed)} changed, #{length(plan.removed)} removed, #{migrated}/#{length(pids)} processes migrated"
-          )
-
-          {:ok, report(plan, migrated, lingering, t0, persisted), st}
+          commit_deploy(switch, migrated, st, opts, t0)
 
         {:error, failed, reason, done, partial} ->
-          # the tables go back to the shape the old code reads
-          Hotcode.Table.revert(tables)
-
-          if preflight_purge(Map.keys(restorable(previous))) == :ok do
-            killed = migrate_down(done, vsns, down)
-            killed = killed ++ revert_structs(partial, down)
-            restored = swap_code(restorable(previous))
-            if restored == :ok, do: supervisors_down(done, vsns)
-
-            {:error,
-             {:migration_failed,
-              %{
-                failed: failed,
-                reason: reason,
-                message: describe_failure(failed, reason),
-                reverted: length(done) - length(killed),
-                killed: killed,
-                code_restored: restored == :ok,
-                loaded: true
-              }}}
-          else
-            # The old code cannot be put back (a process still runs a displaced
-            # version). Processes not migrated yet hold old-shape state under new code
-            # and would crash on their next message, so recycle exactly those; the
-            # rest keep the new code consistently.
-            done_pids = MapSet.new(done, &elem(&1, 0))
-            stale = for {pid, _, _} <- pids, not MapSet.member?(done_pids, pid), do: pid
-            Enum.each(stale, &Process.exit(&1, :kill))
-
-            {:error,
-             {:migration_failed,
-              %{
-                failed: failed,
-                reason: reason,
-                message: describe_failure(failed, reason),
-                reverted: 0,
-                killed: stale,
-                code_restored: false,
-                loaded: true
-              }}}
-          end
+          revert_migration(switch, {failed, reason}, done, partial)
       end
     end
+  end
+
+  # Every process migrated: the deploy is recorded (stack entry, store, tracked modules).
+  defp commit_deploy(switch, migrated, st, opts, t0) do
+    %{bundle: bundle, plan: plan, previous: previous, pids: pids, new_bins: new_bins} = switch
+    lingering = purge_report(plan.changed ++ plan.removed)
+
+    entry = %{
+      version: bundle.version,
+      previous_version: st.version,
+      mods: plan.changed ++ plan.removed,
+      changed: plan.changed,
+      seq: opts[:seq],
+      # signed: what this release depends on, and its deadman policy (nil: none)
+      requires: Keyword.get(opts, :requires, []),
+      auto_rollback: opts[:auto_rollback],
+      rollout: opts[:rollout],
+      # when it was applied on THIS node: monotonic for the deadman's clock, wall for people
+      applied_at: System.monotonic_time(:millisecond),
+      applied_at_wall: System.os_time(:millisecond),
+      owners_before: st.owners,
+      versions_before: st.versions,
+      restart: plan.restart,
+      previous: previous,
+      vsns: switch.vsns,
+      down: switch.down,
+      tables: Hotcode.Table.describe(switch.tables)
+    }
+
+    persisted = persist(bundle, switch.from, opts)
+    loaded = for {m, b} <- new_bins, b != nil, into: %{}, do: {m, b}
+
+    st = %{
+      st
+      | current: st.current |> Map.merge(loaded) |> Map.drop(plan.removed),
+        owners:
+          st.owners
+          |> Map.merge(Map.take(bundle.apps, plan.changed))
+          |> Map.drop(plan.removed),
+        versions: Map.merge(st.versions, bundle.versions),
+        stack: [entry | st.stack],
+        version: bundle.version
+    }
+
+    publish_modules(st)
+
+    Logger.info(
+      "hotcode: deployed #{bundle.version}: #{length(plan.changed)} changed, #{length(plan.removed)} removed, #{migrated}/#{length(pids)} processes migrated"
+    )
+
+    {:ok, report(plan, migrated, lingering, t0, persisted), st}
+  end
+
+  # A process could not be migrated, with the new code loaded.
+  defp revert_migration(switch, failure, done, partial) do
+    # the tables go back to the shape the old code reads
+    Hotcode.Table.revert(switch.tables)
+
+    if preflight_purge(Map.keys(restorable(switch.previous))) == :ok,
+      do: restore_old_code(switch, failure, done, partial),
+      else: recycle_unmigrated(switch, failure, done)
+  end
+
+  defp restore_old_code(switch, {failed, reason}, done, partial) do
+    killed = migrate_down(done, switch.vsns, switch.down)
+    killed = killed ++ revert_structs(partial, switch.down)
+    restored = swap_code(restorable(switch.previous))
+    if restored == :ok, do: supervisors_down(done, switch.vsns)
+
+    {:error,
+     {:migration_failed,
+      %{
+        failed: failed,
+        reason: reason,
+        message: describe_failure(failed, reason),
+        reverted: length(done) - length(killed),
+        killed: killed,
+        code_restored: restored == :ok,
+        loaded: true
+      }}}
+  end
+
+  # The old code cannot be put back (a process still runs a displaced
+  # version). Processes not migrated yet hold old-shape state under new code
+  # and would crash on their next message, so recycle exactly those; the
+  # rest keep the new code consistently.
+  defp recycle_unmigrated(switch, {failed, reason}, done) do
+    done_pids = MapSet.new(done, &elem(&1, 0))
+    stale = for {pid, _, _} <- switch.pids, not MapSet.member?(done_pids, pid), do: pid
+    Enum.each(stale, &Process.exit(&1, :kill))
+
+    {:error,
+     {:migration_failed,
+      %{
+        failed: failed,
+        reason: reason,
+        message: describe_failure(failed, reason),
+        reverted: 0,
+        killed: stale,
+        code_restored: false,
+        loaded: true
+      }}}
   end
 
   # The hooks are the operator's: at boot (re-applying stored patches) the application they talk
@@ -1239,37 +1283,41 @@ defmodule Hotcode.Loader do
           versioned_binary?(bundle.modules[mod].binary),
           do: {pid, mod, kind}
 
-    if candidates == [] do
-      :ok
-    else
-      structs = for m <- plan.changed, exports_struct?(bundle.modules[m].binary), do: m
-      owners = candidates |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+    if candidates == [],
+      do: :ok,
+      else: precheck_candidates(bundle, plan, previous, candidates)
+  end
 
-      Hotcode.Shadow.with_shadows(bundle, owners ++ structs, fn shadows ->
-        up = shadow_struct_targets(structs, shadows)
-        vsns = Map.new(owners, &{&1, {vsn_of(previous[&1]), vsn_of(bundle.modules[&1].binary)}})
+  defp precheck_candidates(bundle, plan, previous, candidates) do
+    structs = for m <- plan.changed, exports_struct?(bundle.modules[m].binary), do: m
+    owners = candidates |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
 
-        Enum.reduce_while(candidates, :ok, fn {pid, mod, kind}, :ok ->
-          case precheck_state(pid, mod, kind, shadows[mod], vsns[mod], up) do
-            :ok ->
-              {:cont, :ok}
+    Hotcode.Shadow.with_shadows(bundle, owners ++ structs, fn shadows ->
+      up = shadow_struct_targets(structs, shadows)
+      vsns = Map.new(owners, &{&1, {vsn_of(previous[&1]), vsn_of(bundle.modules[&1].binary)}})
 
-            {:error, reason} ->
-              {:halt,
-               {:error,
-                {:migration_failed,
-                 %{
-                   failed: {pid, mod},
-                   reason: reason,
-                   message: describe_failure({pid, mod}, reason),
-                   reverted: 0,
-                   killed: [],
-                   code_restored: true,
-                   loaded: false
-                 }}}}
-          end
-        end)
-      end)
+      Enum.reduce_while(candidates, :ok, &precheck_candidate(&1, &2, shadows, vsns, up))
+    end)
+  end
+
+  defp precheck_candidate({pid, mod, kind}, :ok, shadows, vsns, up) do
+    case precheck_state(pid, mod, kind, shadows[mod], vsns[mod], up) do
+      :ok ->
+        {:cont, :ok}
+
+      {:error, reason} ->
+        {:halt,
+         {:error,
+          {:migration_failed,
+           %{
+             failed: {pid, mod},
+             reason: reason,
+             message: describe_failure({pid, mod}, reason),
+             reverted: 0,
+             killed: [],
+             code_restored: true,
+             loaded: false
+           }}}}
     end
   end
 
@@ -1277,29 +1325,31 @@ defmodule Hotcode.Loader do
   defp precheck_state(_pid, _mod, _kind, nil, _vsns, _up), do: :ok
 
   defp precheck_state(pid, mod, kind, shadow, {old, new}, up) do
-    task =
-      Task.async(fn ->
-        try do
-          case rollback_state(pid, mod, kind) do
-            {:ok, state} -> check_copy(state, shadow, old, new, up)
-            :unknown -> :ok
-          end
-        catch
-          :exit, {:noproc, _} -> :ok
-          # a state that cannot be read now, or a check that crashed: the migration decides
-          _, _ -> :ok
-        end
-      end)
+    task = Task.async(fn -> check_state_copy(pid, mod, kind, shadow, {old, new}, up) end)
 
     case Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill) do
       {:ok, {:error, reason}} ->
-        reason = Hotcode.Shadow.from_shadow(reason, shadow)
-        if shadow.raises_trusted or not raised?(reason), do: {:error, reason}, else: :ok
+        shadow_refusal(Hotcode.Shadow.from_shadow(reason, shadow), shadow)
 
       # passed, or the check itself timed out: the migration after loading decides
       _ ->
         :ok
     end
+  end
+
+  defp check_state_copy(pid, mod, kind, shadow, {old, new}, up) do
+    case rollback_state(pid, mod, kind) do
+      {:ok, state} -> check_copy(state, shadow, old, new, up)
+      :unknown -> :ok
+    end
+  catch
+    :exit, {:noproc, _} -> :ok
+    # a state that cannot be read now, or a check that crashed: the migration decides
+    _, _ -> :ok
+  end
+
+  defp shadow_refusal(reason, shadow) do
+    if shadow.raises_trusted or not raised?(reason), do: {:error, reason}, else: :ok
   end
 
   # What the loaded code will do to the state: structs first, then `code_change`, which for a
@@ -1308,16 +1358,19 @@ defmodule Hotcode.Loader do
     state = state |> StructMigrator.migrate(up) |> Hotcode.Shadow.to_shadow(shadow)
 
     with {:ok, migrated} <- Hotcode.Versioned.code_change(shadow.mod, new, old, state, []) do
-      if is_integer(old) and is_integer(new) and old < new do
-        case Hotcode.Versioned.code_change(shadow.mod, new, {:down, old}, migrated, []) do
-          {:ok, _} -> :ok
-          {:error, reason} -> {:error, {:cannot_roll_back, reason}}
-        end
-      else
-        :ok
-      end
+      check_copy_down(shadow, old, new, migrated)
     end
   end
+
+  defp check_copy_down(shadow, old, new, migrated)
+       when is_integer(old) and is_integer(new) and old < new do
+    case Hotcode.Versioned.code_change(shadow.mod, new, {:down, old}, migrated, []) do
+      {:ok, _} -> :ok
+      {:error, reason} -> {:error, {:cannot_roll_back, reason}}
+    end
+  end
+
+  defp check_copy_down(_shadow, _old, _new, _migrated), do: :ok
 
   defp raised?({:step_failed, _, _, _}), do: true
   defp raised?({:cannot_roll_back, reason}), do: raised?(reason)
@@ -1360,76 +1413,83 @@ defmodule Hotcode.Loader do
          pids = affected(entry.changed),
          sups = snapshot_supervisors(pids),
          {:ok, suspended} <- suspend_or_recover(pids, stashes, opts) do
-      result =
-        try do
-          tables = Map.get(entry, :tables, [])
-
-          # the rows are reshaped by the NEW module, which is still the one loaded
-          case Hotcode.Table.downgrade(tables) do
-            :ok ->
-              killed = migrate_down(pids, entry.vsns, entry.down)
-
-              case swap_code(entry.previous) do
-                :ok ->
-                  supervisors_down(pids, entry.vsns)
-                  {:ok, %{rolled_back: entry.version, to: entry.previous_version, killed: killed}}
-
-                {:error, _} = error ->
-                  # lost a race: the new code stays, so the state must match it again
-                  Hotcode.Table.upgrade(tables)
-                  migrate_up(pids, entry.vsns, new_struct_targets(%{stack: [entry]}))
-                  error
-              end
-
-            {:error, name, reason} ->
-              {:error, {:table_downgrade_failed, name, reason}}
-          end
-        after
-          resume(suspended)
-        end
+      result = rollback_suspended(entry, pids, suspended)
 
       # restarted applications come back on the old code with their state reshaped back
       # reshaped back only if the old code really is loaded again
       targets = if match?({:ok, _}, result), do: entry.down, else: %{}
 
       app_report =
-        Enum.map(stashes, fn stash ->
-          case AppSwap.start_and_restore(stash, targets) do
-            {:ok, rep} -> rep
-            {:error, reason} -> %{app: stash.app, error: reason}
-          end
-        end)
+        Enum.map(stashes, &app_restart_report(&1, AppSwap.start_and_restore(&1, targets)))
 
-      case result do
-        {:ok, report} ->
-          {:ok,
-           report
-           |> Map.put(:supervision, reconcile_supervisors(sups))
-           |> Map.put(:app_restart, app_report)}
+      rollback_report(result, sups, app_report)
+    end
+  end
 
-        error ->
-          error
-      end
+  # Runs while the processes are suspended, and resumes them whatever happens.
+  defp rollback_suspended(entry, pids, suspended) do
+    tables = Map.get(entry, :tables, [])
+
+    # the rows are reshaped by the NEW module, which is still the one loaded
+    case Hotcode.Table.downgrade(tables) do
+      :ok -> rollback_processes_and_code(entry, pids, tables)
+      {:error, name, reason} -> {:error, {:table_downgrade_failed, name, reason}}
+    end
+  after
+    resume(suspended)
+  end
+
+  defp rollback_processes_and_code(entry, pids, tables) do
+    killed = migrate_down(pids, entry.vsns, entry.down)
+
+    case swap_code(entry.previous) do
+      :ok ->
+        supervisors_down(pids, entry.vsns)
+        {:ok, %{rolled_back: entry.version, to: entry.previous_version, killed: killed}}
+
+      {:error, _} = error ->
+        # lost a race: the new code stays, so the state must match it again
+        Hotcode.Table.upgrade(tables)
+        migrate_up(pids, entry.vsns, new_struct_targets(%{stack: [entry]}))
+        error
+    end
+  end
+
+  defp rollback_report({:ok, report}, sups, app_report) do
+    {:ok,
+     report
+     |> Map.put(:supervision, reconcile_supervisors(sups))
+     |> Map.put(:app_restart, app_report)}
+  end
+
+  defp rollback_report(error, _sups, _app_report), do: error
+
+  # what an application restart reports, per application
+  defp app_restart_report(stash, result) do
+    case result do
+      {:ok, rep} -> rep
+      {:error, reason} -> %{app: stash.app, error: reason}
     end
   end
 
   # -- application restarts (Hotcode.AppSwap) ---------------------------------
 
   defp stash_apps(apps) do
-    Enum.reduce_while(apps, {:ok, []}, fn app, {:ok, done} ->
-      case AppSwap.stash_and_stop(app) do
-        {:ok, stash} ->
-          {:cont, {:ok, [stash | done]}}
-
-        {:error, reason} ->
-          # undo the apps already stopped, on the code that is still loaded
-          for stash <- done, do: AppSwap.start_and_restore(stash, %{})
-          {:halt, {:error, {:app_restart_refused, app, reason}}}
-      end
-    end)
-    |> case do
+    case Enum.reduce_while(apps, {:ok, []}, &stash_app/2) do
       {:ok, stashes} -> {:ok, Enum.reverse(stashes)}
       error -> error
+    end
+  end
+
+  defp stash_app(app, {:ok, done}) do
+    case AppSwap.stash_and_stop(app) do
+      {:ok, stash} ->
+        {:cont, {:ok, [stash | done]}}
+
+      {:error, reason} ->
+        # undo the apps already stopped, on the code that is still loaded
+        for stash <- done, do: AppSwap.start_and_restore(stash, %{})
+        {:halt, {:error, {:app_restart_refused, app, reason}}}
     end
   end
 
@@ -1461,37 +1521,38 @@ defmodule Hotcode.Loader do
         targets = new_struct_targets(st2)
 
         reports =
-          for stash <- stashes do
-            case AppSwap.restore_stash(stash, targets) do
-              {:ok, rep} -> rep
-              {:error, reason} -> %{app: stash.app, error: reason}
-            end
-          end
+          for stash <- stashes,
+              do: app_restart_report(stash, AppSwap.restore_stash(stash, targets))
 
         {:ok, Map.put(report, :app_restart, reports), st2}
 
       {:error, app, reason, started} ->
-        Logger.error(
-          "hotcode: #{app} did not start on the new code (#{inspect(reason)}); undoing the deploy"
-        )
-
-        Enum.each(started, &Application.stop(&1.app))
-        Store.drop_last()
-
-        case undo_deploy(entry, stashes) do
-          :ok ->
-            {:error, {:app_restart_failed, app, reason}}
-
-          {:error, why} ->
-            node_unsafe(:undo_incomplete, %{app: app, why: why})
-            {:error, {:app_restart_failed, app, reason, :undo_incomplete, why}}
-        end
+        undo_failed_start(entry, stashes, {app, reason}, started)
     end
   end
 
   defp finish_apps(error, stashes, _previous, _st) do
     for stash <- stashes, do: AppSwap.start_and_restore(stash, %{})
     error
+  end
+
+  # An application did not start on the new code: the committed deploy is undone.
+  defp undo_failed_start(entry, stashes, {app, reason}, started) do
+    Logger.error(
+      "hotcode: #{app} did not start on the new code (#{inspect(reason)}); undoing the deploy"
+    )
+
+    Enum.each(started, &Application.stop(&1.app))
+    Store.drop_last()
+
+    case undo_deploy(entry, stashes) do
+      :ok ->
+        {:error, {:app_restart_failed, app, reason}}
+
+      {:error, why} ->
+        node_unsafe(:undo_incomplete, %{app: app, why: why})
+        {:error, {:app_restart_failed, app, reason, :undo_incomplete, why}}
+    end
   end
 
   defp start_all(stashes) do
@@ -1530,19 +1591,8 @@ defmodule Hotcode.Loader do
 
     code =
       case suspend(pids, []) do
-        {:ok, suspended} ->
-          try do
-            _ = Hotcode.Table.downgrade(Map.get(entry, :tables, []))
-            migrate_down(pids, entry.vsns, entry.down)
-
-            with :ok <- swap_code(restorable(entry.previous)),
-                 do: supervisors_down(pids, entry.vsns)
-          after
-            resume(suspended)
-          end
-
-        error ->
-          error
+        {:ok, suspended} -> undo_suspended(entry, pids, suspended)
+        error -> error
       end
 
     apps =
@@ -1551,6 +1601,16 @@ defmodule Hotcode.Loader do
           do: {stash.app, reason}
 
     if code == :ok and apps == [], do: :ok, else: {:error, %{code: code, apps_down: apps}}
+  end
+
+  defp undo_suspended(entry, pids, suspended) do
+    _ = Hotcode.Table.downgrade(Map.get(entry, :tables, []))
+    migrate_down(pids, entry.vsns, entry.down)
+
+    with :ok <- swap_code(restorable(entry.previous)),
+         do: supervisors_down(pids, entry.vsns)
+  after
+    resume(suspended)
   end
 
   # defaults of the structs that changed shape in the deploy just committed
@@ -1615,14 +1675,8 @@ defmodule Hotcode.Loader do
   defp verified_disk_binary(mod) do
     bin =
       case :code.get_object_code(mod) do
-        {^mod, bin, _} ->
-          bin
-
-        :error ->
-          with path when is_list(path) <- :code.which(mod),
-               {:ok, bin} <- File.read(path),
-               do: bin,
-               else: (_ -> nil)
+        {^mod, bin, _} -> bin
+        :error -> beam_file(mod)
       end
 
     with true <- is_binary(bin),
@@ -1634,9 +1688,17 @@ defmodule Hotcode.Loader do
     end
   end
 
-  # soft_purge drops the old-code slot only if no process still runs it. A process
-  # that merely holds stale references (garbage, an old closure it already dropped)
-  # releases them on GC, so collect those once before giving up.
+  # The path is the code server's own (`:code.which/1` of a module already loaded), never
+  # anything a caller or a bundle supplies; the binary read is only used if its MD5 matches
+  # the loaded module.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp beam_file(mod) do
+    with path when is_list(path) <- :code.which(mod),
+         {:ok, bin} <- File.read(path),
+         do: bin,
+         else: (_ -> nil)
+  end
+
   # What a real deploy would still refuse after the signatures and the analysis: the operator's
   # `before_deploy` veto, and old code that processes still run (`:lingering_old_code`). A deploy
   # that changes nothing consults neither.
@@ -1646,6 +1708,9 @@ defmodule Hotcode.Loader do
     with :ok <- Hook.before_deploy(plan), do: preflight_purge(plan.changed ++ plan.removed)
   end
 
+  # soft_purge drops the old-code slot only if no process still runs it. A process
+  # that merely holds stale references (garbage, an old closure it already dropped)
+  # releases them on GC, so collect those once before giving up.
   defp preflight_purge(mods) do
     case lingering(mods) do
       l when map_size(l) == 0 ->
@@ -1653,11 +1718,14 @@ defmodule Hotcode.Loader do
 
       l ->
         l |> Map.values() |> List.flatten() |> Enum.each(&:erlang.garbage_collect/1)
+        purge_after_gc(mods)
+    end
+  end
 
-        case lingering(mods) do
-          l2 when map_size(l2) == 0 -> :ok
-          l2 -> {:error, {:lingering_old_code, l2}}
-        end
+  defp purge_after_gc(mods) do
+    case lingering(mods) do
+      l when map_size(l) == 0 -> :ok
+      l -> {:error, {:lingering_old_code, l}}
     end
   end
 
@@ -1828,50 +1896,52 @@ defmodule Hotcode.Loader do
     changed_set = MapSet.new(changed)
     prefixes = Application.get_env(:hotcode, :allowed_prefixes, [])
     taken = MapSet.new(chosen, &elem(&1, 0))
-
-    candidates =
-      if prefixes == [] do
-        []
-      else
-        allowed? = Hotcode.Trust.module_allowed_fun(prefixes)
-
-        for pid <- Process.list(),
-            pid != self(),
-            pid not in taken,
-            {:dictionary, dict} <- [Process.info(pid, :dictionary)],
-            not hotcode_own?(dict),
-            {mod, _fun, _arity} <- [dict[:"$initial_call"]],
-            is_atom(mod),
-            reach?(mod, structs, changed_set, cfg.only),
-            allowed?.(mod),
-            do: {pid, mod}
-      end
-
+    candidates = holder_candidates(prefixes, taken, {structs, changed_set}, cfg)
     count = length(candidates)
 
     if opts.limit? and cfg.max != :infinity and count > cfg.max do
       {[], [], {count, cfg.max}}
     else
-      results =
-        read_states(candidates, cfg, fn {_pid, mod}, state ->
-          holds? =
-            case state do
-              # busy inside a long call: it may well hold the struct, and skipping it would
-              # leave an old-shape struct under new code. Treat it as a holder: it is then
-              # suspended (waiting for it, and failing the deploy if it never answers)
-              :busy -> true
-              :gone -> false
-              state -> MapSet.member?(changed_set, mod) or StructMigrator.holds?(state, structs)
-            end
-
-          {holds?, closures_in(state, opts.closures)}
-        end)
-
-      holders = for {{pid, mod}, {true, _}} <- results, do: {pid, mod, :carrier}
-      hits = for {{pid, mod}, {_, hits}} <- results, hits != [], do: {pid, mod, hits}
-      {holders, hits, nil}
+      read_holders(candidates, {structs, changed_set}, opts, cfg)
     end
   end
+
+  defp holder_candidates([], _taken, _changes, _cfg), do: []
+
+  defp holder_candidates(prefixes, taken, {structs, changed_set}, cfg) do
+    allowed? = Hotcode.Trust.module_allowed_fun(prefixes)
+
+    for pid <- Process.list(),
+        pid != self(),
+        pid not in taken,
+        {:dictionary, dict} <- [Process.info(pid, :dictionary)],
+        not hotcode_own?(dict),
+        {mod, _fun, _arity} <- [dict[:"$initial_call"]],
+        is_atom(mod),
+        reach?(mod, structs, changed_set, cfg.only),
+        allowed?.(mod),
+        do: {pid, mod}
+  end
+
+  defp read_holders(candidates, {structs, changed_set}, opts, cfg) do
+    results =
+      read_states(candidates, cfg, fn {_pid, mod}, state ->
+        {holds?(state, mod, changed_set, structs), closures_in(state, opts.closures)}
+      end)
+
+    holders = for {{pid, mod}, {true, _}} <- results, do: {pid, mod, :carrier}
+    hits = for {{pid, mod}, {_, hits}} <- results, hits != [], do: {pid, mod, hits}
+    {holders, hits, nil}
+  end
+
+  # busy inside a long call: it may well hold the struct, and skipping it would
+  # leave an old-shape struct under new code. Treat it as a holder: it is then
+  # suspended (waiting for it, and failing the deploy if it never answers)
+  defp holds?(:busy, _mod, _changed_set, _structs), do: true
+  defp holds?(:gone, _mod, _changed_set, _structs), do: false
+
+  defp holds?(state, mod, changed_set, structs),
+    do: MapSet.member?(changed_set, mod) or StructMigrator.holds?(state, structs)
 
   # a process running a changed module is always reached; one that may only hold a changed
   # struct is reached when `struct_scan: [only: ...]` (if set) lists its initial-call module
@@ -1977,47 +2047,51 @@ defmodule Hotcode.Loader do
 
   # All-or-nothing code switch. `nil` binary = unload (module is new/removed).
   defp swap_code(mod_bins) do
-    with :ok <- preflight_purge(Map.keys(mod_bins)) do
-      {loads, unloads} = Enum.split_with(mod_bins, fn {_, bin} -> bin != nil end)
-      entries = for {m, bin} <- loads, do: {m, ~c"hotcode://#{m}", bin}
-
-      with :ok <- load_all(entries) do
-        for {m, nil} <- unloads do
-          :code.delete(m)
-          :code.soft_purge(m)
-        end
-
-        :ok
-      end
+    with :ok <- preflight_purge(Map.keys(mod_bins)),
+         {loads, unloads} = Enum.split_with(mod_bins, fn {_, bin} -> bin != nil end),
+         :ok <- load_all(for {m, bin} <- loads, do: {m, ~c"hotcode://#{m}", bin}) do
+      unload(for {m, nil} <- unloads, do: m)
     end
+  end
+
+  defp unload(mods) do
+    for m <- mods do
+      :code.delete(m)
+      :code.soft_purge(m)
+    end
+
+    :ok
   end
 
   defp load_all(entries) do
     case :code.prepare_loading(entries) do
-      {:ok, prepared} ->
-        finish(prepared)
+      {:ok, prepared} -> finish(prepared)
+      {:error, errors} -> load_on_load_apart(entries, errors)
+    end
+  end
 
-      {:error, errors} ->
-        # @on_load modules cannot join an atomic load: they are loaded one by one.
-        on_load = for {m, :on_load_not_allowed} <- errors, do: m
+  # @on_load modules cannot join an atomic load: they are loaded one by one.
+  defp load_on_load_apart(entries, errors) do
+    on_load = for {m, :on_load_not_allowed} <- errors, do: m
 
-        if on_load != [] and length(on_load) == length(errors) do
-          {with_hook, rest} = Enum.split_with(entries, fn {m, _, _} -> m in on_load end)
+    if on_load != [] and length(on_load) == length(errors),
+      do: load_with_hooks(entries, on_load),
+      else: {:error, {:load_failed, errors}}
+  end
 
-          # NEW on_load modules (a Rustler NIF version, say) go FIRST: the atomic batch may
-          # contain a facade that calls them, and it must never be live before they are.
-          # Modules that REPLACE a loaded on_load module go last.
-          {fresh, replacing} =
-            Enum.split_with(with_hook, fn {m, _, _} -> :code.is_loaded(m) == false end)
+  defp load_with_hooks(entries, on_load) do
+    {with_hook, rest} = Enum.split_with(entries, fn {m, _, _} -> m in on_load end)
 
-          with :ok <- load_each(fresh),
-               {:ok, prepared} <- prepare(rest),
-               :ok <- finish_or_unload(prepared, fresh) do
-            load_each(replacing)
-          end
-        else
-          {:error, {:load_failed, errors}}
-        end
+    # NEW on_load modules (a Rustler NIF version, say) go FIRST: the atomic batch may
+    # contain a facade that calls them, and it must never be live before they are.
+    # Modules that REPLACE a loaded on_load module go last.
+    {fresh, replacing} =
+      Enum.split_with(with_hook, fn {m, _, _} -> :code.is_loaded(m) == false end)
+
+    with :ok <- load_each(fresh),
+         {:ok, prepared} <- prepare(rest),
+         :ok <- finish_or_unload(prepared, fresh) do
+      load_each(replacing)
     end
   end
 
@@ -2044,11 +2118,7 @@ defmodule Hotcode.Loader do
         :ok
 
       error ->
-        for {m, _, _} <- fresh do
-          :code.delete(m)
-          :code.soft_purge(m)
-        end
-
+        unload(for {m, _, _} <- fresh, do: m)
         error
     end
   end
@@ -2063,27 +2133,28 @@ defmodule Hotcode.Loader do
   # Returns {:ok, migrated_count} | {:error, failed, reason, done, partial}
   # where `partial` is the failing process if its structs were already migrated.
   defp migrate_up(pids, vsns, up) do
-    Enum.reduce_while(pids, {:ok, 0, []}, fn {pid, mod, kind} = proc, {:ok, n, done} ->
-      case migrate_structs(pid, up) do
-        :gone ->
-          {:cont, {:ok, n, done}}
-
-        {:error, reason} ->
-          {:halt, {:error, {pid, mod}, {:struct_migration, reason}, done, nil}}
-
-        :ok ->
-          with :ok <- check_rollback(pid, mod, kind, vsns),
-               :ok <- code_change_up(pid, mod, kind, vsns) do
-            {:cont, {:ok, n + 1, [proc | done]}}
-          else
-            :gone -> {:cont, {:ok, n, done}}
-            {:error, reason} -> {:halt, {:error, {pid, mod}, reason, done, pid}}
-          end
-      end
-    end)
-    |> case do
+    case Enum.reduce_while(pids, {:ok, 0, []}, &migrate_up_one(&1, &2, vsns, up)) do
       {:ok, n, _} -> {:ok, n}
       error -> error
+    end
+  end
+
+  defp migrate_up_one({pid, mod, _kind} = proc, {:ok, n, done}, vsns, up) do
+    case migrate_structs(pid, up) do
+      :gone -> {:cont, {:ok, n, done}}
+      {:error, reason} -> {:halt, {:error, {pid, mod}, {:struct_migration, reason}, done, nil}}
+      :ok -> change_code_up(proc, n, done, vsns)
+    end
+  end
+
+  # the structs of `proc` are already in their new shape: a failure from here on reverts them
+  defp change_code_up({pid, mod, kind} = proc, n, done, vsns) do
+    with :ok <- check_rollback(pid, mod, kind, vsns),
+         :ok <- code_change_up(pid, mod, kind, vsns) do
+      {:cont, {:ok, n + 1, [proc | done]}}
+    else
+      :gone -> {:cont, {:ok, n, done}}
+      {:error, reason} -> {:halt, {:error, {pid, mod}, reason, done, pid}}
     end
   end
 
@@ -2095,19 +2166,7 @@ defmodule Hotcode.Loader do
   defp check_rollback(pid, mod, kind, vsns) when kind in [:callback, :hosted] do
     with {old, new} when is_integer(old) and is_integer(new) and old < new <- vsns[mod],
          true <- versioned?(mod) do
-      task =
-        Task.async(fn ->
-          try do
-            case rollback_state(pid, mod, kind) do
-              {:ok, state} -> Hotcode.Versioned.check_downgrade(mod, new, old, state)
-              # a host whose user state cannot be read (see Hotcode.Hosted): not checked
-              :unknown -> :ok
-            end
-          catch
-            :exit, {:noproc, _} -> :ok
-            kind, reason -> {:error, {:step_failed, :downgrade, old + 1, inspect({kind, reason})}}
-          end
-        end)
+      task = Task.async(fn -> check_downgrade_copy(pid, mod, kind, {old, new}) end)
 
       case Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill) do
         {:ok, :ok} -> :ok
@@ -2120,6 +2179,17 @@ defmodule Hotcode.Loader do
   end
 
   defp check_rollback(_pid, _mod, _kind, _vsns), do: :ok
+
+  defp check_downgrade_copy(pid, mod, kind, {old, new}) do
+    case rollback_state(pid, mod, kind) do
+      {:ok, state} -> Hotcode.Versioned.check_downgrade(mod, new, old, state)
+      # a host whose user state cannot be read (see Hotcode.Hosted): not checked
+      :unknown -> :ok
+    end
+  catch
+    :exit, {:noproc, _} -> :ok
+    class, reason -> {:error, {:step_failed, :downgrade, old + 1, inspect({class, reason})}}
+  end
 
   defp rollback_state(pid, _mod, :callback), do: {:ok, :sys.get_state(pid, 5_000)}
   defp rollback_state(pid, mod, :hosted), do: Hotcode.Hosted.user_state(pid, mod)
@@ -2260,30 +2330,25 @@ defmodule Hotcode.Loader do
   defp unwrap_vsn(other), do: other
 
   defp persist(bundle, from, opts) do
-    if Keyword.get(opts, :store, true) do
-      try do
-        case Store.save(bundle, from, opts[:envelope]) do
-          :ok ->
-            true
+    if Keyword.get(opts, :store, true), do: save_patch(bundle, from, opts), else: false
+  end
 
-          :disabled ->
-            Logger.warning(
-              "hotcode: no :store_dir configured, this patch will be lost on restart"
-            )
+  defp save_patch(bundle, from, opts) do
+    case Store.save(bundle, from, opts[:envelope]) do
+      :ok ->
+        true
 
-            false
-        end
-      rescue
-        e ->
-          # the code is already live: failing to record it must not turn the deploy
-          # into an error, or leave the node deployed but unrecorded
-          Logger.error("hotcode: could not persist the patch: #{Exception.message(e)}")
-          Audit.record(:persist_failed, %{reason: Exception.message(e)})
-          false
-      end
-    else
-      false
+      :disabled ->
+        Logger.warning("hotcode: no :store_dir configured, this patch will be lost on restart")
+        false
     end
+  rescue
+    e ->
+      # the code is already live: failing to record it must not turn the deploy
+      # into an error, or leave the node deployed but unrecorded
+      Logger.error("hotcode: could not persist the patch: #{Exception.message(e)}")
+      Audit.record(:persist_failed, %{reason: Exception.message(e)})
+      false
   end
 
   # MD5 of what is loaded right now (nil if not loaded): the "from" side of a

@@ -26,15 +26,7 @@ defmodule Hotcode.Semver do
   def classify(from, to) when is_binary(from) and is_binary(to) do
     with {:ok, a} <- Version.parse(from),
          {:ok, b} <- Version.parse(to) do
-      cond do
-        Version.compare(a, b) == :eq -> :same
-        Version.compare(a, b) == :gt -> :downgrade
-        a.pre != [] or b.pre != [] -> if a.major == b.major, do: :prerelease, else: :major
-        a.major != b.major -> :major
-        a.major == 0 and a.minor != b.minor -> :major
-        a.minor != b.minor -> :minor
-        true -> :patch
-      end
+      kind(Version.compare(a, b), a, b)
     else
       _ -> :unknown
     end
@@ -43,6 +35,24 @@ defmodule Hotcode.Semver do
   # not previously known (a new application): nothing to compare against
   def classify(nil, _to), do: :same
   def classify(_from, _to), do: :unknown
+
+  defp kind(:eq, _a, _b), do: :same
+  defp kind(:gt, _a, _b), do: :downgrade
+
+  defp kind(:lt, a, b) do
+    if a.pre != [] or b.pre != [], do: prerelease_kind(a, b), else: release_kind(a, b)
+  end
+
+  defp prerelease_kind(a, b), do: if(a.major == b.major, do: :prerelease, else: :major)
+
+  defp release_kind(a, b) do
+    cond do
+      a.major != b.major -> :major
+      a.major == 0 and a.minor != b.minor -> :major
+      a.minor != b.minor -> :minor
+      true -> :patch
+    end
+  end
 
   @doc "Kinds that need the signers' explicit acceptance."
   def needs_acceptance?(kind), do: kind in [:major, :downgrade, :unknown]

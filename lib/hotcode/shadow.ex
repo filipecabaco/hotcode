@@ -99,6 +99,9 @@ defmodule Hotcode.Shadow do
   end
 
   @doc false
+  # One atom per module of a patch whose signatures were already checked (the shadow's name is
+  # the real module's under a fixed prefix, and the same module always gets the same atom).
+  # sobelow_skip ["DOS.StringToAtom"]
   def name(mod), do: String.to_atom(@prefix <> Atom.to_string(mod))
 
   @doc false
@@ -198,6 +201,9 @@ defmodule Hotcode.Shadow do
   defp rename_literals(<<0::32, table::binary>>, real, shadow),
     do: <<0::32, rename_literal_table(table, real, shadow)::binary>>
 
+  # The literal table of a beam from a bundle whose signatures were already checked, and which
+  # was itself read through the size-capped `Hotcode.Archive`.
+  # sobelow_skip ["DOS.Decompression"]
   defp rename_literals(<<_size::32, compressed::binary>>, real, shadow) do
     table = compressed |> :zlib.uncompress() |> rename_literal_table(real, shadow)
     <<byte_size(table)::32, :zlib.compress(table)::binary>>

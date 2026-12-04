@@ -35,30 +35,10 @@ defmodule Mix.Tasks.Hotcode.Manifest do
     {opts, []} = Hotcode.CLI.parse(argv, @switches, 0)
     out = opts[:out] || Hotcode.CLI.fail(:usage, "--out is required")
 
-    {dirs, extra} =
-      case opts[:release] do
-        nil ->
-          Mix.Tasks.Hotcode.Build.compile(opts)
-          {Hotcode.CLI.compile_dirs(), []}
-
-        dir ->
-          release_dirs(dir)
-      end
-
+    {dirs, extra} = build_dirs(opts[:release], opts)
     config = config()
-
-    audience =
-      opts[:audience] || config[:audience] ||
-        Hotcode.CLI.fail(
-          :usage,
-          "no audience: pass --audience NAME (the `config :hotcode, audience:` of the nodes)"
-        )
-
-    prefixes =
-      case Keyword.get_values(opts, :allowed_prefix) do
-        [] -> config[:allowed_prefixes] || []
-        given -> given
-      end
+    audience = audience!(opts[:audience] || config[:audience])
+    prefixes = prefixes(Keyword.get_values(opts, :allowed_prefix), config)
 
     manifest =
       Hotcode.Manifest.from_build(
@@ -67,11 +47,7 @@ defmodule Mix.Tasks.Hotcode.Manifest do
           extra
       )
 
-    case File.write(out, Hotcode.JSON.encode!(manifest)) do
-      :ok -> :ok
-      {:error, r} -> Hotcode.CLI.fail(:usage, "cannot write #{out}: #{:file.format_error(r)}")
-    end
-
+    write!(out, Hotcode.JSON.encode!(manifest))
     summary = Hotcode.Manifest.summary(manifest)
 
     Hotcode.CLI.say(
@@ -80,6 +56,32 @@ defmodule Mix.Tasks.Hotcode.Manifest do
     )
 
     Hotcode.CLI.ok(%{status: :written, out: out, manifest: summary})
+  end
+
+  defp build_dirs(nil, opts) do
+    Mix.Tasks.Hotcode.Build.compile(opts)
+    {Hotcode.CLI.compile_dirs(), []}
+  end
+
+  defp build_dirs(dir, _opts), do: release_dirs(dir)
+
+  defp audience!(none) when none in [nil, false] do
+    Hotcode.CLI.fail(
+      :usage,
+      "no audience: pass --audience NAME (the `config :hotcode, audience:` of the nodes)"
+    )
+  end
+
+  defp audience!(audience), do: audience
+
+  defp prefixes([], config), do: config[:allowed_prefixes] || []
+  defp prefixes(given, _config), do: given
+
+  defp write!(out, text) do
+    case File.write(out, text) do
+      :ok -> :ok
+      {:error, r} -> Hotcode.CLI.fail(:usage, "cannot write #{out}: #{:file.format_error(r)}")
+    end
   end
 
   # `config :hotcode` as loaded by Mix, completed from config/runtime.exs when that can be read
@@ -91,20 +93,22 @@ defmodule Mix.Tasks.Hotcode.Manifest do
       with path when is_binary(path) <- Mix.Project.config()[:config_path],
            runtime = Path.join(Path.dirname(path), "runtime.exs"),
            true <- File.exists?(runtime) do
-        try do
-          runtime
-          |> Config.Reader.read!(env: Mix.env(), target: Mix.target())
-          |> Keyword.get(:hotcode, [])
-        rescue
-          _ -> []
-        catch
-          _, _ -> []
-        end
+        read_runtime(runtime)
       else
         _ -> []
       end
 
     Keyword.merge(runtime, Enum.reject(loaded, fn {_, v} -> v in [nil, []] end))
+  end
+
+  defp read_runtime(runtime) do
+    runtime
+    |> Config.Reader.read!(env: Mix.env(), target: Mix.target())
+    |> Keyword.get(:hotcode, [])
+  rescue
+    _ -> []
+  catch
+    _, _ -> []
   end
 
   @doc false
@@ -113,42 +117,49 @@ defmodule Mix.Tasks.Hotcode.Manifest do
     unless File.dir?(Path.join(dir, "lib")),
       do: Hotcode.CLI.fail(:usage, "#{dir} is not an assembled release (no lib/ directory)")
 
-    apps =
-      for ebin <- Path.wildcard(Path.join(dir, "lib/*/ebin")) do
-        name = ebin |> Path.dirname() |> Path.basename() |> String.replace(~r/-[^-]+$/, "")
-        {String.to_atom(name), ebin}
-      end
-
-    rel_vsn =
-      case File.read(Path.join(dir, "releases/start_erl.data")) do
-        {:ok, text} ->
-          text |> String.split() |> List.last()
-
-        _ ->
-          dir
-          |> Path.join("releases/*/consolidated")
-          |> Path.wildcard()
-          |> List.last()
-          |> vsn_of()
-      end
-
-    consolidated = rel_vsn && Path.join(dir, "releases/#{rel_vsn}/consolidated")
-
-    dirs =
-      if consolidated && File.dir?(consolidated),
-        do: apps ++ [{:consolidated, consolidated}],
-        else: apps
-
-    elixir =
-      case Enum.find(apps, &match?({:elixir, _}, &1)) do
-        {:elixir, ebin} -> elixir_vsn(ebin)
-        nil -> nil
-      end
+    apps = release_apps(dir)
+    rel_vsn = release_vsn(dir)
+    dirs = consolidated(apps, dir, rel_vsn)
+    elixir = apps |> Enum.find(&match?({:elixir, _}, &1)) |> release_elixir()
 
     {dirs,
      [release: %{"name" => Path.basename(Path.expand(dir)), "version" => rel_vsn}] ++
        if(elixir, do: [elixir: elixir], else: [])}
   end
+
+  # The application names are the directories of a release the operator builds and names with
+  # `--release DIR` on their own machine, not input from the network.
+  # sobelow_skip ["DOS.StringToAtom"]
+  defp release_apps(dir) do
+    for ebin <- Path.wildcard(Path.join(dir, "lib/*/ebin")) do
+      name = ebin |> Path.dirname() |> Path.basename() |> String.replace(~r/-[^-]+$/, "")
+      {String.to_atom(name), ebin}
+    end
+  end
+
+  defp release_vsn(dir) do
+    case File.read(Path.join(dir, "releases/start_erl.data")) do
+      {:ok, text} ->
+        text |> String.split() |> List.last()
+
+      _ ->
+        dir
+        |> Path.join("releases/*/consolidated")
+        |> Path.wildcard()
+        |> List.last()
+        |> vsn_of()
+    end
+  end
+
+  defp consolidated(apps, _dir, nil), do: apps
+
+  defp consolidated(apps, dir, rel_vsn) do
+    consolidated = Path.join(dir, "releases/#{rel_vsn}/consolidated")
+    if File.dir?(consolidated), do: apps ++ [{:consolidated, consolidated}], else: apps
+  end
+
+  defp release_elixir({:elixir, ebin}), do: elixir_vsn(ebin)
+  defp release_elixir(nil), do: nil
 
   defp vsn_of(nil), do: nil
   defp vsn_of(path), do: path |> Path.dirname() |> Path.basename()

@@ -75,8 +75,7 @@ defmodule Hotcode.Application do
 
       # a signature makes a stolen request useless after a minute, but nothing
       # else should cross the network in clear text either
-      not loopback?(ip) and tls == nil and
-          not Application.get_env(:hotcode, :insecure_http, false) ->
+      plain_http_exposed?(ip, tls) ->
         Logger.error(
           "hotcode: refusing to serve plain HTTP on a non-loopback address. Add server: [tls: [certfile:, keyfile:]]"
         )
@@ -84,12 +83,17 @@ defmodule Hotcode.Application do
         []
 
       true ->
-        tls_opts =
-          if tls, do: [scheme: :https, certfile: tls[:certfile], keyfile: tls[:keyfile]], else: []
-
-        [{Bandit, [plug: Hotcode.Server, port: opts[:port] || 4747, ip: ip] ++ tls_opts}]
+        [{Bandit, [plug: Hotcode.Server, port: opts[:port] || 4747, ip: ip] ++ tls_opts(tls)}]
     end
   end
+
+  defp plain_http_exposed?(ip, tls),
+    do:
+      not loopback?(ip) and tls == nil and
+        not Application.get_env(:hotcode, :insecure_http, false)
+
+  defp tls_opts(tls) when tls in [nil, false], do: []
+  defp tls_opts(tls), do: [scheme: :https, certfile: tls[:certfile], keyfile: tls[:keyfile]]
 
   defp loopback?({127, _, _, _}), do: true
   defp loopback?({0, 0, 0, 0, 0, 0, 0, 1}), do: true

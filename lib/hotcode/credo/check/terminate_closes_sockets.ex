@@ -112,6 +112,9 @@ if Code.ensure_loaded?(Credo.Check) do
       Enum.reverse(found)
     end
 
+    # The alias parts are atoms already, from the AST of the project's own source that Credo
+    # reads: one module name per alias written in that code.
+    # sobelow_skip ["DOS.ModuleConcat"]
     defp closer({:__aliases__, _, mod}, fun),
       do: closer_name(mod, fun, inspect(Module.concat(mod)))
 

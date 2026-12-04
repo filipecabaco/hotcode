@@ -53,7 +53,7 @@ if Code.ensure_loaded?(Credo.Check) do
                 ":logger.#{fun} is given an anonymous or local function: :logger removes it after a hot " <>
                   "deploy replaces this module twice (:badfun). Use &Mod.fun/2.",
               trigger: Atom.to_string(fun),
-              line_no: if(line > 0, do: line, else: meta[:line])
+              line_no: issue_line(line, meta)
             )
 
           {ast, [issue | issues]}
@@ -61,5 +61,7 @@ if Code.ensure_loaded?(Credo.Check) do
     end
 
     defp traverse(ast, issues, _), do: {ast, issues}
+
+    defp issue_line(line, meta), do: if(line > 0, do: line, else: meta[:line])
   end
 end

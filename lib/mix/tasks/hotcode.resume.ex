@@ -39,42 +39,40 @@ defmodule Mix.Tasks.Hotcode.Resume do
       )
 
     client = Hotcode.CLI.client(target, opts)
+    envelope = envelope(opts[:file], client, opts)
 
-    envelope =
-      case opts[:file] do
-        nil ->
-          build(client, opts)
+    if opts[:out],
+      do: write_out(opts[:out], envelope),
+      else: resume(client, envelope)
+  end
 
-        path ->
-          case File.read(path) do
-            {:ok, bin} ->
-              bin
+  defp envelope(nil, client, opts), do: build(client, opts)
 
-            {:error, r} ->
-              Hotcode.CLI.fail(:usage, "cannot read #{path}: #{:file.format_error(r)}")
-          end
-      end
+  defp envelope(path, _client, _opts) do
+    case File.read(path) do
+      {:ok, bin} -> bin
+      {:error, r} -> Hotcode.CLI.fail(:usage, "cannot read #{path}: #{:file.format_error(r)}")
+    end
+  end
 
-    if opts[:out] do
-      case File.write(opts[:out], envelope) do
-        :ok ->
-          :ok
+  defp write_out(out, envelope) do
+    case File.write(out, envelope) do
+      :ok -> :ok
+      {:error, r} -> Hotcode.CLI.fail(:usage, "cannot write #{out}: #{:file.format_error(r)}")
+    end
 
-        {:error, r} ->
-          Hotcode.CLI.fail(:usage, "cannot write #{opts[:out]}: #{:file.format_error(r)}")
-      end
+    Hotcode.CLI.say("wrote #{out}; sign it with hotcode.sign, then --file")
+    Hotcode.CLI.ok(%{status: :built, out: out})
+  end
 
-      Hotcode.CLI.say("wrote #{opts[:out]}; sign it with hotcode.sign, then --file")
-      Hotcode.CLI.ok(%{status: :built, out: opts[:out]})
-    else
-      case Hotcode.Client.resume(client, envelope) do
-        {:ok, info} ->
-          Hotcode.CLI.say("resumed: #{Hotcode.CLI.show(info)}")
-          Hotcode.CLI.ok(%{status: :resumed, result: info})
+  defp resume(client, envelope) do
+    case Hotcode.Client.resume(client, envelope) do
+      {:ok, info} ->
+        Hotcode.CLI.say("resumed: #{Hotcode.CLI.show(info)}")
+        Hotcode.CLI.ok(%{status: :resumed, result: info})
 
-        {:error, reason} ->
-          Hotcode.CLI.fail_reason("resume refused", reason)
-      end
+      {:error, reason} ->
+        Hotcode.CLI.fail_reason("resume refused", reason)
     end
   end
 

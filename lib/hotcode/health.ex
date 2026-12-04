@@ -12,17 +12,14 @@ defmodule Hotcode.Health do
   @spec check() :: :ok | {:error, term()}
   def check do
     case Application.get_env(:hotcode, :health_check) do
-      nil ->
-        :ok
-
-      {m, f, a} ->
-        case apply(m, f, a) do
-          r when r in [:ok, true] -> :ok
-          {:error, _} = e -> e
-          other -> {:error, {:unhealthy, other}}
-        end
+      nil -> :ok
+      {m, f, a} -> m |> apply(f, a) |> verdict()
     end
   rescue
     e -> {:error, Exception.message(e)}
   end
+
+  defp verdict(r) when r in [:ok, true], do: :ok
+  defp verdict({:error, _} = e), do: e
+  defp verdict(other), do: {:error, {:unhealthy, other}}
 end

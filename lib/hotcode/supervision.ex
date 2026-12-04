@@ -48,24 +48,27 @@ defmodule Hotcode.Supervision do
     added = for {id, :undefined} <- children, not Map.has_key?(before, id), do: id
     changed = for {id, s} <- current, Map.has_key?(before, id), before[id] != s, do: id
 
-    {removed, note} =
-      case desired_ids(sup) do
-        {:ok, ids} -> {for({id, _} <- children, id not in ids, do: id), nil}
-        :unknown -> {[], :removal_skipped_unknown_init_args}
-      end
-
+    {removed, note} = removed(desired_ids(sup), children)
     plan = %{added: added, changed: changed, removed: removed}
 
-    if mode == :report or (added == [] and changed == [] and removed == []) do
+    if mode == :report or empty?(plan) do
       Map.merge(plan, %{applied: false, errors: [], note: note})
     else
-      errors =
-        Enum.flat_map(added, &step(:start, sup, &1)) ++
-          Enum.flat_map(removed, &step(:remove, sup, &1)) ++
-          Enum.flat_map(changed, &step({:change, &1 in retain, opts}, sup, &1))
-
+      errors = apply_plan(plan, sup, retain, opts)
       Map.merge(plan, %{applied: true, errors: errors, note: note})
     end
+  end
+
+  defp removed({:ok, ids}, children), do: {for({id, _} <- children, id not in ids, do: id), nil}
+  defp removed(:unknown, _children), do: {[], :removal_skipped_unknown_init_args}
+
+  defp empty?(%{added: [], changed: [], removed: []}), do: true
+  defp empty?(_plan), do: false
+
+  defp apply_plan(%{added: added, changed: changed, removed: removed}, sup, retain, opts) do
+    Enum.flat_map(added, &step(:start, sup, &1)) ++
+      Enum.flat_map(removed, &step(:remove, sup, &1)) ++
+      Enum.flat_map(changed, &step({:change, &1 in retain, opts}, sup, &1))
   end
 
   defp step(:start, sup, id) do

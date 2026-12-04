@@ -139,21 +139,20 @@ defmodule Hotcode.Analyzer do
         []
 
       {:error, errors} ->
-        for {mod, reason} <- errors do
-          case reason do
-            :on_load_not_allowed ->
-              native_finding(mod, :on_load, "#{inspect(mod)} has an @on_load hook")
-
-            other ->
-              finding(
-                :block,
-                mod,
-                :unloadable,
-                "#{inspect(mod)} cannot be loaded: #{inspect(other)}"
-              )
-          end
-        end
+        for {mod, reason} <- errors, do: load_finding(mod, reason)
     end
+  end
+
+  defp load_finding(mod, :on_load_not_allowed),
+    do: native_finding(mod, :on_load, "#{inspect(mod)} has an @on_load hook")
+
+  defp load_finding(mod, other) do
+    finding(
+      :block,
+      mod,
+      :unloadable,
+      "#{inspect(mod)} cannot be loaded: #{inspect(other)}"
+    )
   end
 
   # Replacing a loaded module that has @on_load or a NIF is dangerous: the old library is
@@ -180,28 +179,28 @@ defmodule Hotcode.Analyzer do
     with true <- :erlang.module_loaded(mod),
          {:ok, {_, [exports: new]}} <- :beam_lib.chunks(binary, [:exports]) do
       old = mod.module_info(:exports)
-      gone = (old -- new) -- [module_info: 0, module_info: 1]
-
-      if gone == [] do
-        nil
-      else
-        names =
-          gone |> Enum.sort() |> Enum.take(6) |> Enum.map_join(", ", fn {f, a} -> "#{f}/#{a}" end)
-
-        more = if length(gone) > 6, do: " and #{length(gone) - 6} more", else: ""
-
-        finding(
-          :warn,
-          mod,
-          :removed_exports,
-          "#{inspect(mod)} no longer exports #{names}#{more}: anything that still names them (a queued job, a message in flight, a capture) fails with :undef"
-        )
-      end
+      removed_exports_finding(mod, (old -- new) -- [module_info: 0, module_info: 1])
     else
       _ -> nil
     end
   rescue
     _ -> nil
+  end
+
+  defp removed_exports_finding(_mod, []), do: nil
+
+  defp removed_exports_finding(mod, gone) do
+    names =
+      gone |> Enum.sort() |> Enum.take(6) |> Enum.map_join(", ", fn {f, a} -> "#{f}/#{a}" end)
+
+    more = if length(gone) > 6, do: " and #{length(gone) - 6} more", else: ""
+
+    finding(
+      :warn,
+      mod,
+      :removed_exports,
+      "#{inspect(mod)} no longer exports #{names}#{more}: anything that still names them (a queued job, a message in flight, a capture) fails with :undef"
+    )
   end
 
   defp module_findings(mod, binary) do
@@ -231,16 +230,18 @@ defmodule Hotcode.Analyzer do
           :warn,
           mod,
           :supervisor,
-          "#{inspect(mod)} is a Supervisor: " <>
-            if(Application.get_env(:hotcode, :supervision, :auto) == :report,
-              do: "changes to its children are only reported (supervision: :report)",
-              else:
-                "its running children are reconciled after the deploy (added: started, removed: stopped, changed spec: replaced)"
-            )
+          "#{inspect(mod)} is a Supervisor: " <> supervision_note()
         )
       end
     ]
     |> Enum.reject(&is_nil/1)
+  end
+
+  defp supervision_note do
+    if Application.get_env(:hotcode, :supervision, :auto) == :report,
+      do: "changes to its children are only reported (supervision: :report)",
+      else:
+        "its running children are reconciled after the deploy (added: started, removed: stopped, changed spec: replaced)"
   end
 
   @doc false

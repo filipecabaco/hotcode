@@ -127,25 +127,23 @@ defmodule Hotcode.CLI do
   def keys(opts) do
     opts
     |> Keyword.get_values(:key)
-    |> Enum.map(fn
-      "env:" <> var ->
-        case System.get_env(var) do
-          nil -> fail(:usage, "--key env:#{var}: the variable is not set")
-          text -> read_key_text(text, "env:" <> var)
-        end
-
-      "hotcode-ed25519-private" <> _ ->
-        # the key itself where a file name belongs (`--key "$KEY"`): never echo it
-        fail(:usage, "--key takes a file or env:NAME, not the key itself")
-
-      path ->
-        try do
-          Hotcode.Trust.read_private_key!(path)
-        rescue
-          e in ArgumentError -> fail(:usage, Exception.message(e))
-        end
-    end)
+    |> Enum.map(&read_key/1)
   end
+
+  defp read_key("env:" <> var), do: read_env_key(System.get_env(var), var)
+
+  # the key itself where a file name belongs (`--key "$KEY"`): never echo it
+  defp read_key("hotcode-ed25519-private" <> _),
+    do: fail(:usage, "--key takes a file or env:NAME, not the key itself")
+
+  defp read_key(path) do
+    Hotcode.Trust.read_private_key!(path)
+  rescue
+    e in ArgumentError -> fail(:usage, Exception.message(e))
+  end
+
+  defp read_env_key(nil, var), do: fail(:usage, "--key env:#{var}: the variable is not set")
+  defp read_env_key(text, var), do: read_key_text(text, "env:" <> var)
 
   @doc """
   The host part of OUR node name. It must be an address the target can reach back, so it is
@@ -208,53 +206,73 @@ defmodule Hotcode.CLI do
   end
 
   def client(target, opts) do
-    if String.starts_with?(target, "http") do
-      case keys(opts) do
-        [key | _] ->
-          Hotcode.Client.new(target,
-            key: key,
-            cacertfile: opts[:cacert] || System.get_env("HOTCODE_CACERT")
-          )
+    if String.starts_with?(target, "http"),
+      do: http_client(target, keys(opts), opts),
+      else: node_client(target, opts)
+  end
 
-        [] ->
-          fail(
-            :usage,
-            "an http target needs --key (a private key file) to authenticate the request"
-          )
-      end
-    else
-      unless String.contains?(target, "@"),
-        do: fail(:usage, "#{target} is neither an http(s) URL nor a node name (name@host)")
+  defp http_client(target, [key | _], opts) do
+    Hotcode.Client.new(target,
+      key: key,
+      cacertfile: opts[:cacert] || System.get_env("HOTCODE_CACERT")
+    )
+  end
 
-      node = String.to_atom(target)
-      [_, host] = String.split(target, "@")
-      type = if String.contains?(host, "."), do: :longnames, else: :shortnames
-      # `deploy` builds a client and then pushes with another one: start distribution once
-      unless Node.alive?() do
-        # a fresh runner or container has no epmd, and a name needs one
-        if epmd = System.find_executable("epmd"), do: System.cmd(epmd, ["-daemon"])
+  defp http_client(_target, [], _opts) do
+    fail(
+      :usage,
+      "an http target needs --key (a private key file) to authenticate the request"
+    )
+  end
 
-        case Node.start(
-               :"hotcode_cli_#{System.unique_integer([:positive])}@#{local_host(host, type)}",
-               type
-             ) do
-          {:ok, _} ->
-            :ok
+  defp node_client(target, opts) do
+    unless String.contains?(target, "@"),
+      do: fail(:usage, "#{target} is neither an http(s) URL nor a node name (name@host)")
 
-          {:error, reason} ->
-            fail(:unreachable, "cannot start distribution: #{inspect(reason)} (epmd running?)")
-        end
-      end
+    node = node_name(target)
+    [_, host] = String.split(target, "@")
+    type = if String.contains?(host, "."), do: :longnames, else: :shortnames
+    # `deploy` builds a client and then pushes with another one: start distribution once
+    unless Node.alive?(), do: start_distribution(host, type)
+    if cookie = cookie(opts), do: Node.set_cookie(cookie_atom(cookie))
 
-      if cookie = cookie(opts), do: Node.set_cookie(String.to_atom(cookie))
+    Node.connect(node) ||
+      fail(:unreachable, "cannot connect to #{target} (cookie? epmd? firewall?)")
 
-      Node.connect(node) ||
-        fail(:unreachable, "cannot connect to #{target} (cookie? epmd? firewall?)")
+    Hotcode.Client.new(node)
+  end
 
-      Hotcode.Client.new(node)
+  # Distribution addresses a node by an atom, so the operator's `name@host` becomes one: a
+  # command-line argument of a short-lived CLI run, one atom per run.
+  # sobelow_skip ["DOS.StringToAtom"]
+  defp node_name(target), do: String.to_atom(target)
+
+  # `Node.set_cookie/1` takes an atom: the operator's own cookie (flag, env), one per run.
+  # sobelow_skip ["DOS.StringToAtom"]
+  defp cookie_atom(cookie), do: String.to_atom(cookie)
+
+  # `epmd` is the executable found on PATH, run with a fixed argument; our node name is built
+  # from a random integer and the local address (`local_host/2`), one atom per run.
+  # sobelow_skip ["CI.System", "DOS.BinToAtom"]
+  defp start_distribution(host, type) do
+    # a fresh runner or container has no epmd, and a name needs one
+    if epmd = System.find_executable("epmd"), do: System.cmd(epmd, ["-daemon"])
+
+    case Node.start(
+           :"hotcode_cli_#{System.unique_integer([:positive])}@#{local_host(host, type)}",
+           type
+         ) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        fail(:unreachable, "cannot start distribution: #{inspect(reason)} (epmd running?)")
     end
   end
 
+  # The application names are the directories `mix compile` wrote under our own build path,
+  # not external input.
+  # sobelow_skip ["DOS.StringToAtom"]
   def compile_dirs do
     build_path = Mix.Project.build_path()
 
@@ -281,16 +299,12 @@ defmodule Hotcode.CLI do
 
   @doc "Asks a yes/no question on the terminal; never in `--json` mode, never without a terminal."
   def confirm?(question) do
-    if json?() do
-      false
-    else
-      case IO.gets("#{question} [Yn] ") do
-        :eof -> false
-        {:error, _} -> false
-        answer -> String.downcase(String.trim(answer)) in ["", "y", "yes"]
-      end
-    end
+    if json?(), do: false, else: yes?(IO.gets("#{question} [Yn] "))
   end
+
+  defp yes?(:eof), do: false
+  defp yes?({:error, _}), do: false
+  defp yes?(answer), do: String.downcase(String.trim(answer)) in ["", "y", "yes"]
 
   @doc "What an envelope authorizes, for a human (`hotcode.sign`, `hotcode.describe`)."
   def show_info(info) do
@@ -305,6 +319,19 @@ defmodule Hotcode.CLI do
     say("  version:     #{s.(info.version)}")
     say("  issued:      #{s.(info.issued_at)}")
     say("  expires:     #{s.(info.expires_at)}")
+    show_overrides(info, list)
+    show_spread(info, s)
+
+    for {app, vsn} <- Map.get(info, :versions, []),
+        do: say("  app version: #{s.(app)} #{s.(vsn)}")
+
+    show_contents(info, s)
+    say("  signatures:  #{info.signatures} so far")
+    say("")
+  end
+
+  # what the signers accept beyond loading the code: force, restarts, majors, requirements
+  defp show_overrides(info, list) do
     if info.force, do: say("  FORCE:       overrides the analyzer's safety blocks")
 
     if info.restart_apps != [],
@@ -315,27 +342,33 @@ defmodule Hotcode.CLI do
 
     if info.requires != [],
       do: say("  REQUIRES:    release #{list.(info.requires)} live on every node")
+  end
 
+  # the deadman and rollout policies, and what a resume or a promote applies to
+  defp show_spread(info, s) do
     if policy = Map.get(info, :auto_rollback), do: say("  " <> auto_rollback_line(policy))
 
     for line <- Hotcode.Spread.Policy.describe(Map.get(info, :rollout)),
         do: say("  " <> safe(line))
 
-    if info.type == "resume",
-      do:
-        say(
-          "  RESUMES:     the HALTED spread of release #{s.(info.version)} (statement #{s.(info[:release_seq])}): failed nodes are retried once"
-        )
+    show_spread_statement(info.type, info, s)
+  end
 
-    if info.type == "promote",
-      do:
-        say(
-          "  PROMOTES:    the canaries of release #{s.(info.version)} (statement #{s.(info[:release_seq])}) may start the spread"
-        )
+  defp show_spread_statement("resume", info, s) do
+    say(
+      "  RESUMES:     the HALTED spread of release #{s.(info.version)} (statement #{s.(info[:release_seq])}): failed nodes are retried once"
+    )
+  end
 
-    for {app, vsn} <- Map.get(info, :versions, []),
-        do: say("  app version: #{s.(app)} #{s.(vsn)}")
+  defp show_spread_statement("promote", info, s) do
+    say(
+      "  PROMOTES:    the canaries of release #{s.(info.version)} (statement #{s.(info[:release_seq])}) may start the spread"
+    )
+  end
 
+  defp show_spread_statement(_type, _info, _s), do: :ok
+
+  defp show_contents(info, s) do
     if not info.patch_matches_statement and info.type == "deploy",
       do: say("  WARNING:     the patch does not match the statement")
 
@@ -343,8 +376,6 @@ defmodule Hotcode.CLI do
     for m <- Map.get(info, :removes, []), do: say("  removes:     #{s.(m)}")
     if info[:otp], do: say("  built with:  OTP #{s.(info.otp)} / Elixir #{s.(info.elixir)}")
     if info[:bundle_sha256], do: say("  patch sha256: #{s.(info.bundle_sha256)}")
-    say("  signatures:  #{info.signatures} so far")
-    say("")
   end
 
   @doc """
@@ -383,65 +414,58 @@ defmodule Hotcode.CLI do
         fail(:usage, "--auto-rollback-attempts needs --auto-rollback-after")
 
       {text, attempts} ->
-        ms =
-          case parse_duration(text) do
-            {:ok, ms} -> ms
-            {:error, msg} -> fail(:usage, "--auto-rollback-after: " <> msg)
-          end
-
-        if attempts != nil and not (is_integer(attempts) and attempts in 1..100),
-          do: fail(:usage, "--auto-rollback-attempts: from 1 to 100")
-
-        [after_ms: ms, attempts: attempts]
+        ms = duration!("--auto-rollback-after", text)
+        [after_ms: ms, attempts: attempts!(attempts)]
     end
   end
 
-  @doc "`\"90s\"` / `\"2m\"` -> `{:ok, ms}`, within 10 s .. 24 h; `{:error, why}` otherwise."
+  defp attempts!(nil), do: nil
+  defp attempts!(n) when is_integer(n) and n in 1..100, do: n
+  defp attempts!(_), do: fail(:usage, "--auto-rollback-attempts: from 1 to 100")
+
+  @doc ~S|`"90s"` / `"2m"` -> `{:ok, ms}`, within 10 s .. 24 h; `{:error, why}` otherwise.|
   def parse_duration(text, floor_ms \\ @auto_rollback_floor_ms) when is_binary(text) do
     case Regex.run(~r/\A(\d{1,6})(s|m)\z/, String.trim(text)) do
       [_, n, unit] ->
-        ms = String.to_integer(n) * if(unit == "m", do: 60_000, else: 1_000)
-
-        cond do
-          ms < floor_ms -> {:error, "at least #{div(floor_ms, 1000)}s"}
-          ms > @auto_rollback_ceiling_ms -> {:error, "at most 24h (1440m)"}
-          true -> {:ok, ms}
-        end
+        within_bounds(String.to_integer(n) * unit_ms(unit), floor_ms)
 
       nil ->
         {:error, "a whole number of seconds or minutes, like 120s or 5m (got #{inspect(text)})"}
     end
   end
 
+  defp unit_ms("m"), do: 60_000
+  defp unit_ms(_), do: 1_000
+
+  defp within_bounds(ms, floor_ms) when ms < floor_ms,
+    do: {:error, "at least #{div(floor_ms, 1000)}s"}
+
+  defp within_bounds(ms, _floor_ms) when ms > @auto_rollback_ceiling_ms,
+    do: {:error, "at most 24h (1440m)"}
+
+  defp within_bounds(ms, _floor_ms), do: {:ok, ms}
+
   @doc """
   `--wait-for-old-code DURATION` (`30s`, `2m`; from 1 s to 10 minutes) as milliseconds, or `nil`.
   See `Hotcode.Drain`.
   """
-  def wait_opt(opts) do
-    case opts[:wait_for_old_code] do
-      nil ->
-        nil
+  def wait_opt(opts), do: wait_ms(opts[:wait_for_old_code])
 
-      text ->
-        case parse_duration(text, 1_000) do
-          {:ok, ms} when ms <= 600_000 -> ms
-          {:ok, _} -> fail(:usage, "--wait-for-old-code: at most 10m")
-          {:error, msg} -> fail(:usage, "--wait-for-old-code: " <> msg)
-        end
+  defp wait_ms(nil), do: nil
+
+  defp wait_ms(text) do
+    case parse_duration(text, 1_000) do
+      {:ok, ms} when ms <= 600_000 -> ms
+      {:ok, _} -> fail(:usage, "--wait-for-old-code: at most 10m")
+      {:error, msg} -> fail(:usage, "--wait-for-old-code: " <> msg)
     end
   end
 
   @doc "A duration flag (`90s`, `2m`) as milliseconds, at least `floor_ms`; `nil` when absent."
   def duration_opt(opts, key, floor_ms) do
     case opts[key] do
-      nil ->
-        nil
-
-      text ->
-        case parse_duration(text, floor_ms) do
-          {:ok, ms} -> ms
-          {:error, msg} -> fail(:usage, "--#{String.replace(to_string(key), "_", "-")}: " <> msg)
-        end
+      nil -> nil
+      text -> duration!("--#{String.replace(to_string(key), "_", "-")}", text, floor_ms)
     end
   end
 
@@ -486,53 +510,55 @@ defmodule Hotcode.CLI do
   """
   def rollout_opt(opts, ttl_ms \\ nil) do
     if Enum.any?(@rollout_flags, &Keyword.has_key?(opts, &1)) do
-      soak =
-        case opts[:rollout_soak] do
-          nil -> fail(:usage, "--rollout-soak is required with the other --rollout-* flags")
-          text -> duration!("--rollout-soak", text)
-        end
-
-      policy =
-        [
-          canary: canary!(opts[:rollout_canary]),
-          min_canaries: opts[:rollout_min_canaries],
-          soak_ms: soak,
-          deadline_ms:
-            opts[:rollout_deadline] && duration!("--rollout-deadline", opts[:rollout_deadline]),
-          success: success!(opts[:rollout_success]),
-          require_promote: if(opts[:require_promote], do: true),
-          fanout: opts[:rollout_fanout],
-          push_after_attempts: opts[:rollout_push_after],
-          max_unavailable_pct: pct!(opts[:rollout_max_unavailable]),
-          per_region: opts[:rollout_per_region],
-          order: order!(opts[:rollout_order]),
-          halt_failures: halt!(opts[:rollout_halt_failures])
-        ]
-        |> Enum.reject(fn {_, v} -> is_nil(v) end)
-
-      try do
-        Hotcode.Spread.Policy.field(policy)
-      rescue
-        ArgumentError ->
-          fail(:usage, "the --rollout-* flags do not make a valid policy: #{inspect(policy)}")
-      end
-
-      deadline = policy[:deadline_ms] || 2 * soak
-
-      if ttl_ms && ttl_ms <= deadline,
-        do:
-          fail(
-            :usage,
-            "--ttl-minutes must outlast the canary deadline (#{div(deadline, 1000)} s): an envelope " <>
-              "that expires before it can be promoted can never spread"
-          )
-
+      soak = soak!(opts[:rollout_soak])
+      policy = rollout_policy(opts, soak)
+      valid_policy!(policy)
+      outlasts_deadline!(ttl_ms, policy[:deadline_ms] || 2 * soak)
       policy
     end
   end
 
-  defp duration!(flag, text) do
-    case parse_duration(text) do
+  defp soak!(nil), do: fail(:usage, "--rollout-soak is required with the other --rollout-* flags")
+  defp soak!(text), do: duration!("--rollout-soak", text)
+
+  defp rollout_policy(opts, soak) do
+    [
+      canary: canary!(opts[:rollout_canary]),
+      min_canaries: opts[:rollout_min_canaries],
+      soak_ms: soak,
+      deadline_ms:
+        opts[:rollout_deadline] && duration!("--rollout-deadline", opts[:rollout_deadline]),
+      success: success!(opts[:rollout_success]),
+      require_promote: if(opts[:require_promote], do: true),
+      fanout: opts[:rollout_fanout],
+      push_after_attempts: opts[:rollout_push_after],
+      max_unavailable_pct: pct!(opts[:rollout_max_unavailable]),
+      per_region: opts[:rollout_per_region],
+      order: order!(opts[:rollout_order]),
+      halt_failures: halt!(opts[:rollout_halt_failures])
+    ]
+    |> Enum.reject(fn {_, v} -> is_nil(v) end)
+  end
+
+  defp valid_policy!(policy) do
+    Hotcode.Spread.Policy.field(policy)
+  rescue
+    ArgumentError ->
+      fail(:usage, "the --rollout-* flags do not make a valid policy: #{inspect(policy)}")
+  end
+
+  defp outlasts_deadline!(ttl_ms, deadline) do
+    if ttl_ms && ttl_ms <= deadline,
+      do:
+        fail(
+          :usage,
+          "--ttl-minutes must outlast the canary deadline (#{div(deadline, 1000)} s): an envelope " <>
+            "that expires before it can be promoted can never spread"
+        )
+  end
+
+  defp duration!(flag, text, floor_ms \\ @auto_rollback_floor_ms) do
+    case parse_duration(text, floor_ms) do
       {:ok, ms} -> ms
       {:error, msg} -> fail(:usage, "#{flag}: " <> msg)
     end

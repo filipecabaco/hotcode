@@ -58,6 +58,8 @@ defmodule Hotcode.Trust do
   def fingerprint(pub), do: pub |> Hotcode.Hash.sha256() |> binary_part(0, 16)
 
   @doc "Reads a private key written by `mix hotcode.gen_key`."
+  # The path is the key file the operator names (a mix task option or the signing config).
+  # sobelow_skip ["Traversal.FileModule"]
   def read_private_key!(path) do
     # never let a malformed file put its contents into an error message or CI log
     with {:ok, text} <- File.read(path),
@@ -327,11 +329,8 @@ defmodule Hotcode.Trust do
   defp type_fields_ok?("rollback", st), do: is_binary(st["target_version"])
 
   defp type_fields_ok?("deploy", st) do
-    is_binary(st["version"]) and is_binary(st["bundle_sha256"]) and
-      (is_nil(st["force"]) or is_boolean(st["force"])) and base_ok?(st["base"]) and
-      restart_ok?(st["restart_apps"]) and restart_ok?(st["accept_major"]) and
-      restart_ok?(st["requires"]) and auto_rollback_ok?(st["auto_rollback"]) and
-      Hotcode.Spread.Policy.valid?(st["rollout"])
+    is_binary(st["version"]) and is_binary(st["bundle_sha256"]) and force_ok?(st["force"]) and
+      deploy_fields_ok?(st)
   end
 
   defp type_fields_ok?("resume", st),
@@ -340,19 +339,34 @@ defmodule Hotcode.Trust do
   defp type_fields_ok?("promote", st),
     do: is_binary(st["version"]) and is_integer(st["release_seq"])
 
+  defp force_ok?(nil), do: true
+  defp force_ok?(force), do: is_boolean(force)
+
+  defp deploy_fields_ok?(st) do
+    base_ok?(st["base"]) and restart_ok?(st["restart_apps"]) and
+      restart_ok?(st["accept_major"]) and restart_ok?(st["requires"]) and
+      auto_rollback_ok?(st["auto_rollback"]) and Hotcode.Spread.Policy.valid?(st["rollout"])
+  end
+
   # absent: today's statement, byte for byte. Present: exactly these keys, sane integers.
   defp auto_rollback_ok?(nil), do: true
 
   defp auto_rollback_ok?(%{"after_ms" => ms} = policy) do
     attempts = policy["attempts"]
 
-    Enum.all?(Map.keys(policy), &(&1 in ["after_ms", "attempts"])) and is_integer(ms) and
-      ms >= @auto_rollback_min_ms and ms <= @auto_rollback_max_ms and
-      (is_nil(attempts) or
-         (is_integer(attempts) and attempts >= 1 and attempts <= @auto_rollback_max_attempts))
+    Enum.all?(Map.keys(policy), &(&1 in ["after_ms", "attempts"])) and after_ms_ok?(ms) and
+      attempts_ok?(attempts)
   end
 
   defp auto_rollback_ok?(_), do: false
+
+  defp after_ms_ok?(ms),
+    do: is_integer(ms) and ms >= @auto_rollback_min_ms and ms <= @auto_rollback_max_ms
+
+  defp attempts_ok?(nil), do: true
+
+  defp attempts_ok?(attempts),
+    do: is_integer(attempts) and attempts >= 1 and attempts <= @auto_rollback_max_attempts
 
   defp restart_ok?(nil), do: true
   defp restart_ok?(apps) when is_list(apps), do: Enum.all?(apps, &is_binary/1)
@@ -373,19 +387,33 @@ defmodule Hotcode.Trust do
       mode == :stored ->
         :ok
 
-      not is_integer(st["expires_at"]) or now > st["expires_at"] ->
+      true ->
+        check_times(st, mode, now, last_seq)
+    end
+  end
+
+  defp check_times(st, mode, now, last_seq) do
+    cond do
+      expired?(st, now) ->
         {:error, :expired}
 
-      not is_integer(st["issued_at"]) or st["issued_at"] > now + 60_000 ->
+      issued_in_the_future?(st, now) ->
         {:error, :issued_in_the_future}
 
-      mode in [:deploy, :preflight] and not (is_integer(st["seq"]) and st["seq"] > last_seq) ->
+      mode in [:deploy, :preflight] and not fresh_seq?(st, last_seq) ->
         {:error, {:replayed_or_stale, last_seq}}
 
       true ->
         :ok
     end
   end
+
+  defp expired?(st, now), do: not is_integer(st["expires_at"]) or now > st["expires_at"]
+
+  defp issued_in_the_future?(st, now),
+    do: not is_integer(st["issued_at"]) or st["issued_at"] > now + 60_000
+
+  defp fresh_seq?(st, last_seq), do: is_integer(st["seq"]) and st["seq"] > last_seq
 
   defp check_bundle_hash(nil, _st), do: {:error, :malformed_envelope}
 

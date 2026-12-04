@@ -37,17 +37,15 @@ defmodule Hotcode.Test.VM do
   def remember(mods) do
     if Process.whereis(@name) do
       Agent.update(@name, fn st ->
-        originals =
-          Enum.reduce(mods, st.originals, fn mod, acc ->
-            if Map.has_key?(acc, mod), do: acc, else: Map.put(acc, mod, loaded_binary(mod))
-          end)
-
-        %{st | originals: originals}
+        %{st | originals: Enum.reduce(mods, st.originals, &remember_original/2)}
       end)
     end
 
     :ok
   end
+
+  defp remember_original(mod, originals) when is_map_key(originals, mod), do: originals
+  defp remember_original(mod, originals), do: Map.put(originals, mod, loaded_binary(mod))
 
   @doc false
   def restore(%__MODULE__{} = snap) do
@@ -125,18 +123,7 @@ defmodule Hotcode.Test.VM do
           disk_md5(m) != md5,
           do: m
 
-    problems =
-      Enum.flat_map(changed, fn {m, md5} ->
-        case original(m, md5, originals) do
-          {bin, file} ->
-            load_original(m, bin, file)
-            []
-
-          nil ->
-            unload(m)
-            [m]
-        end
-      end)
+    problems = Enum.flat_map(changed, fn {m, md5} -> restore_module(m, md5, originals) end)
 
     Enum.each(fresh, &unload/1)
 
@@ -149,6 +136,19 @@ defmodule Hotcode.Test.VM do
     problems
   end
 
+  # the module back to its original code, or unloaded (and returned as a problem) without one
+  defp restore_module(m, md5, originals) do
+    case original(m, md5, originals) do
+      {bin, file} ->
+        load_original(m, bin, file)
+        []
+
+      nil ->
+        unload(m)
+        [m]
+    end
+  end
+
   # the binary the module ran when the test started: remembered before its first deploy, or
   # the beam on disk if it is that exact code
   defp original(mod, md5, originals) do
@@ -156,38 +156,43 @@ defmodule Hotcode.Test.VM do
          {:ok, {_, ^md5}} <- :beam_lib.md5(bin) do
       {bin, file}
     else
-      _ ->
-        case :code.where_is_file(~c"#{mod}.beam") do
-          :non_existing ->
-            nil
+      _ -> disk_original(mod, md5)
+    end
+  end
 
-          path ->
-            with {:ok, bin} <- File.read(path),
-                 {:ok, {_, ^md5}} <- :beam_lib.md5(bin) do
-              {bin, path}
-            else
-              _ -> nil
-            end
-        end
+  # The path is the code server's own (`:code.where_is_file/1`), and the binary is only used if
+  # its MD5 is the one the module ran.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp disk_original(mod, md5) do
+    with path when path != :non_existing <- :code.where_is_file(~c"#{mod}.beam"),
+         {:ok, bin} <- File.read(path),
+         {:ok, {_, ^md5}} <- :beam_lib.md5(bin) do
+      {bin, path}
+    else
+      _ -> nil
     end
   end
 
   defp loaded_binary(mod) do
     case :code.is_loaded(mod) do
-      false ->
-        nil
+      false -> nil
+      _ -> object_code(mod)
+    end
+  end
 
-      _ ->
-        file =
-          case :code.which(mod) do
-            path when is_list(path) and path != [] -> path
-            _ -> ~c"#{mod}.beam"
-          end
+  defp object_code(mod) do
+    file = loaded_file(mod)
 
-        case :code.get_object_code(mod) do
-          {^mod, bin, path} -> {bin, path}
-          :error -> {nil, file}
-        end
+    case :code.get_object_code(mod) do
+      {^mod, bin, path} -> {bin, path}
+      :error -> {nil, file}
+    end
+  end
+
+  defp loaded_file(mod) do
+    case :code.which(mod) do
+      path when is_list(path) and path != [] -> path
+      _ -> ~c"#{mod}.beam"
     end
   end
 
@@ -204,6 +209,8 @@ defmodule Hotcode.Test.VM do
     :code.purge(mod)
   end
 
+  # The path is the code server's own (`:code.where_is_file/1`); only the MD5 is read from it.
+  # sobelow_skip ["Traversal.FileModule"]
   defp disk_md5(mod) do
     with path when is_list(path) <- :code.where_is_file(~c"#{mod}.beam"),
          {:ok, bin} <- File.read(path),

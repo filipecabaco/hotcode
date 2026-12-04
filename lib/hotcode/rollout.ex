@@ -64,24 +64,26 @@ defmodule Hotcode.Rollout do
   # The canaries get an ordinary roll (preflight, health, undo on failure). Which nodes they are
   # is read from the statement here only to pick them; every node verifies it itself.
   defp deploy_canaries(binary, opts) do
-    policy =
-      with {:ok, %{statement: st}} <- Hotcode.Envelope.unpack(binary),
-           {:ok, %{"rollout" => p}} <- safe_decode(st),
-           true <- Hotcode.Spread.Policy.valid?(p) do
-        Hotcode.Spread.Policy.normalize(p)
-      else
-        _ -> nil
-      end
-
-    case policy && Hotcode.Spread.pick_canaries(policy, opts) do
-      nil ->
+    with {:policy, policy} when policy != nil <- {:policy, rollout_policy(binary)},
+         {:targets, [_ | _] = targets} <-
+           {:targets, Hotcode.Spread.pick_canaries(policy, opts)} do
+      roll(binary, targets, opts)
+    else
+      {:policy, _} ->
         {:error, %{node: node(), stage: :plan, reason: :no_rollout_policy, rolled_back: []}}
 
-      [] ->
+      {:targets, _} ->
         {:error, %{node: node(), stage: :plan, reason: :no_canary_found, rolled_back: []}}
+    end
+  end
 
-      targets ->
-        roll(binary, targets, opts)
+  defp rollout_policy(binary) do
+    with {:ok, %{statement: st}} <- Hotcode.Envelope.unpack(binary),
+         {:ok, %{"rollout" => p}} <- safe_decode(st),
+         true <- Hotcode.Spread.Policy.valid?(p) do
+      Hotcode.Spread.Policy.normalize(p)
+    else
+      _ -> nil
     end
   end
 
@@ -240,11 +242,7 @@ defmodule Hotcode.Rollout do
       {:ok, report} ->
         done = [{node, report} | done]
         if settle > 0, do: Process.sleep(settle)
-
-        case health.(node) do
-          :ok -> do_roll(rest, done, binary, ctx)
-          {:error, reason} -> fail(node, :health, reason, done, target)
-        end
+        health.(node) |> healthy(node, rest, done, binary, ctx)
 
       # The node may still be working, and may finish and commit. Rolling it back
       # blindly could undo a deploy we have not seen the result of, so it is reported
@@ -257,6 +255,11 @@ defmodule Hotcode.Rollout do
         fail(node, :deploy, reason, done, target)
     end
   end
+
+  defp healthy(:ok, _node, rest, done, binary, ctx), do: do_roll(rest, done, binary, ctx)
+
+  defp healthy({:error, reason}, node, _rest, done, _binary, {_, _, _, target}),
+    do: fail(node, :health, reason, done, target)
 
   # Only nodes where something actually changed have anything to roll back, and only THIS roll's
   # patch may be undone: a node where another patch is on top is left alone and reported.

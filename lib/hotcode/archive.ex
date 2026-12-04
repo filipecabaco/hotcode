@@ -10,11 +10,17 @@ defmodule Hotcode.Archive do
 
   @spec extract(binary(), pos_integer()) :: {:ok, %{String.t() => binary()}} | {:error, term()}
   def extract(binary, max \\ @max_bytes) when is_binary(binary) do
-    with {:ok, tar} <- gunzip(binary, max) do
-      case :erl_tar.extract({:binary, tar}, [:memory]) do
-        {:ok, files} -> {:ok, Map.new(files, fn {name, data} -> {to_string(name), data} end)}
-        {:error, reason} -> {:error, {:bad_archive, reason}}
-      end
+    with {:ok, tar} <- gunzip(binary, max), do: untar(tar)
+  end
+
+  # The tar is the output of `gunzip/2`, already capped at `max` bytes, and it is extracted to
+  # memory (no file is written, so no path in it is ever used): what it yields is no larger than
+  # the capped tar itself.
+  # sobelow_skip ["DOS.Tar"]
+  defp untar(tar) do
+    case :erl_tar.extract({:binary, tar}, [:memory]) do
+      {:ok, files} -> {:ok, Map.new(files, fn {name, data} -> {to_string(name), data} end)}
+      {:error, reason} -> {:error, {:bad_archive, reason}}
     end
   end
 

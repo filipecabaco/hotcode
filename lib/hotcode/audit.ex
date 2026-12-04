@@ -39,6 +39,9 @@ defmodule Hotcode.Audit do
     :ok
   end
 
+  # The path is `store_dir` (operator configuration) and a fixed file name: no part of it comes
+  # from the event.
+  # sobelow_skip ["Traversal.FileModule"]
   defp write(meta) do
     with dir when is_binary(dir) <- Hotcode.Store.dir() do
       File.mkdir_p!(dir)

@@ -505,33 +505,36 @@ defmodule Hotcode.Cluster.Members do
     now = now()
 
     # a node off the majority starts its clock (and keeps it while it stays off)
-    for {n, r} <- up do
-      cond do
-        r.version == majority and r.diverged_since != nil -> put(n, %{r | diverged_since: nil})
-        r.version != majority and r.diverged_since == nil -> put(n, %{r | diverged_since: now})
-        true -> :ok
-      end
-    end
+    for {n, r} <- up, do: divergence_clock(n, r, majority, now)
 
     off =
       for {n, r} <- safe_tab2list(@table), r.status == :up, r.diverged_since != nil, do: {n, r}
 
     late = Enum.filter(off, fn {_n, r} -> now - r.diverged_since >= setting(:after_ms) end)
-    st = %{st | majority: majority}
-
-    cond do
-      late != [] and not st.alerted? ->
-        diverged(rows, majority, Enum.map(late, &elem(&1, 0)))
-        %{st | alerted?: true}
-
-      off == [] and st.alerted? ->
-        converged(majority)
-        %{st | alerted?: false}
-
-      true ->
-        st
-    end
+    alert_divergence(%{st | majority: majority}, rows, off, late)
   end
+
+  defp divergence_clock(n, %{version: v, diverged_since: since} = r, majority, _now)
+       when v == majority and since != nil,
+       do: put(n, %{r | diverged_since: nil})
+
+  defp divergence_clock(n, %{version: v, diverged_since: nil} = r, majority, now)
+       when v != majority,
+       do: put(n, %{r | diverged_since: now})
+
+  defp divergence_clock(_n, _r, _majority, _now), do: :ok
+
+  defp alert_divergence(%{alerted?: false} = st, rows, _off, [_ | _] = late) do
+    diverged(rows, st.majority, Enum.map(late, &elem(&1, 0)))
+    %{st | alerted?: true}
+  end
+
+  defp alert_divergence(%{alerted?: true} = st, _rows, [], _late) do
+    converged(st.majority)
+    %{st | alerted?: false}
+  end
+
+  defp alert_divergence(st, _rows, _off, _late), do: st
 
   defp majority([]), do: nil
 
@@ -659,44 +662,49 @@ defmodule Hotcode.Cluster.Members do
     cv = st.converge
     now = now()
 
-    cv =
-      case lin.state do
-        :converged ->
-          %{cv | attempts: 0, lag_since: nil, next_at: nil, fork_since: nil, fork_alerted?: false}
-          |> settle_state()
-
-        :forked ->
-          cv = %{cv | lag_since: nil, next_at: nil, fork_since: cv.fork_since || now}
-
-          if not cv.fork_alerted? and now - cv.fork_since >= setting(:after_ms) do
-            cannot_converge(rows, lin)
-            %{cv | fork_alerted?: true}
-          else
-            cv
-          end
-
-        :behind ->
-          cv = %{cv | fork_since: nil, fork_alerted?: false}
-
-          cond do
-            # in :spread mode a release whose signed statement carries a rollout policy is pulled
-            # by `Hotcode.Spread`, at the pace the policy sets, never by the catch-up below
-            setting(:mode) == :spread and spread_policy?(rows, lin.head) ->
-              %{cv | lag_since: nil, next_at: nil}
-
-            node() in lin.behind ->
-              maybe_pull(cv, lin, rows, now)
-
-            true ->
-              %{cv | lag_since: nil, next_at: nil}
-          end
-
-        :empty ->
-          cv
-      end
-
-    %{st | converge: cv}
+    %{st | converge: converge_lineage(lin, cv, rows, now)}
   end
+
+  defp converge_lineage(%{state: :converged}, cv, _rows, _now) do
+    %{cv | attempts: 0, lag_since: nil, next_at: nil, fork_since: nil, fork_alerted?: false}
+    |> settle_state()
+  end
+
+  defp converge_lineage(%{state: :forked} = lin, cv, rows, now) do
+    %{cv | lag_since: nil, next_at: nil, fork_since: cv.fork_since || now}
+    |> alert_fork(lin, rows, now)
+  end
+
+  defp converge_lineage(%{state: :behind} = lin, cv, rows, now) do
+    cv = %{cv | fork_since: nil, fork_alerted?: false}
+
+    cond do
+      # in :spread mode a release whose signed statement carries a rollout policy is pulled
+      # by `Hotcode.Spread`, at the pace the policy sets, never by the catch-up below
+      setting(:mode) == :spread and spread_policy?(rows, lin.head) ->
+        %{cv | lag_since: nil, next_at: nil}
+
+      node() in lin.behind ->
+        maybe_pull(cv, lin, rows, now)
+
+      true ->
+        %{cv | lag_since: nil, next_at: nil}
+    end
+  end
+
+  defp converge_lineage(%{state: :empty}, cv, _rows, _now), do: cv
+
+  # a fork is alerted once, after `after_ms`
+  defp alert_fork(%{fork_alerted?: false} = cv, lin, rows, now) do
+    if now - cv.fork_since >= setting(:after_ms) do
+      cannot_converge(rows, lin)
+      %{cv | fork_alerted?: true}
+    else
+      cv
+    end
+  end
+
+  defp alert_fork(cv, _lin, _rows, _now), do: cv
 
   defp spread_policy?(rows, head),
     do:
@@ -743,15 +751,19 @@ defmodule Hotcode.Cluster.Members do
         cv
 
       true ->
-        sources =
-          for n <- Enum.shuffle(lin.ahead),
-              {^n, r} <- [List.keyfind(rows, n, 0)],
-              do: {n, r.releases}
-
-        head = lin.head
-        {_pid, ref} = spawn_monitor(fn -> exit({:converge, pull(sources, head)}) end)
-        %{cv | ref: ref, state: :pulling}
+        start_pull(cv, lin, rows)
     end
+  end
+
+  defp start_pull(cv, lin, rows) do
+    sources =
+      for n <- Enum.shuffle(lin.ahead),
+          {^n, r} <- [List.keyfind(rows, n, 0)],
+          do: {n, r.releases}
+
+    head = lin.head
+    {_pid, ref} = spawn_monitor(fn -> exit({:converge, pull(sources, head)}) end)
+    %{cv | ref: ref, state: :pulling}
   end
 
   # the kill switch and the failure lockout: this node takes nothing now, pulled or pushed
@@ -770,14 +782,16 @@ defmodule Hotcode.Cluster.Members do
     with {:ok, mine} <- applied_here(),
          :ok <- roll_lock() do
       try do
-        case plan(sources, head, mine, []) do
-          {:ok, source, versions} -> deploy_all(source, versions, [])
-          {:error, reason, info} -> {:error, reason, info}
-        end
+        pull_locked(sources, head, mine)
       after
         :global.del_lock({Hotcode.Rollout, self()}, [node()])
       end
     end
+  end
+
+  defp pull_locked(sources, head, mine) do
+    with {:ok, source, versions} <- plan(sources, head, mine, []),
+         do: deploy_all(source, versions, [])
   end
 
   @doc false
@@ -804,22 +818,32 @@ defmodule Hotcode.Cluster.Members do
   def plan([{source, live} | rest], head, mine, tried) do
     case remote(source, Hotcode.Store, :stored, []) do
       {:ok, stored} ->
-        versions =
-          stored
-          |> Enum.map(& &1.version)
-          |> Enum.uniq()
-          |> Enum.filter(&(&1 in live and &1 not in mine))
-          |> Enum.split_while(&(&1 != head))
-          |> then(fn {before, at} -> if at == [], do: nil, else: before ++ [head] end)
-
-        if versions,
-          do: {:ok, source, versions},
-          else: plan(rest, head, mine, [{source, {:not_stored, head}} | tried])
+        stored
+        |> stored_line(live, mine, head)
+        |> plan_from(source, {rest, head, mine, tried})
 
       other ->
         plan(rest, head, mine, [{source, other} | tried])
     end
   end
+
+  # the releases of `stored` this node lacks, up to `head`, or nil when `head` is not stored
+  defp stored_line(stored, live, mine, head) do
+    stored
+    |> Enum.map(& &1.version)
+    |> Enum.uniq()
+    |> Enum.filter(&(&1 in live and &1 not in mine))
+    |> Enum.split_while(&(&1 != head))
+    |> up_to_head(head)
+  end
+
+  defp up_to_head({_before, []}, _head), do: nil
+  defp up_to_head({before, _at}, head), do: before ++ [head]
+
+  defp plan_from(nil, source, {rest, head, mine, tried}),
+    do: plan(rest, head, mine, [{source, {:not_stored, head}} | tried])
+
+  defp plan_from(versions, source, _next), do: {:ok, source, versions}
 
   defp deploy_all(source, [], done),
     do: {:ok, %{source: source, versions: Enum.reverse(done)}}
@@ -935,19 +959,17 @@ defmodule Hotcode.Cluster.Members do
   defp deadman(%{deadman: dm} = st) do
     now = now()
 
-    if dm.next_at != nil and now < dm.next_at do
-      st
-    else
-      case deadman_plan(safe_tab2list(@table), dm, now) do
-        {:act, plan} ->
-          {_pid, ref} = spawn_monitor(fn -> exit({:deadman, run_deadman(plan)}) end)
-          %{st | deadman: %{dm | ref: ref, plan: plan}}
-
-        {:no, _reason} ->
-          st
-      end
-    end
+    if dm.next_at != nil and now < dm.next_at,
+      do: st,
+      else: start_deadman(st, deadman_plan(safe_tab2list(@table), dm, now))
   end
+
+  defp start_deadman(%{deadman: dm} = st, {:act, plan}) do
+    {_pid, ref} = spawn_monitor(fn -> exit({:deadman, run_deadman(plan)}) end)
+    %{st | deadman: %{dm | ref: ref, plan: plan}}
+  end
+
+  defp start_deadman(st, {:no, _reason}), do: st
 
   @doc false
   # Why this node would, or would not, undo the head release now. Every condition is read from this
@@ -1021,25 +1043,25 @@ defmodule Hotcode.Cluster.Members do
     lock_nodes = Enum.uniq([node() | plan.ahead ++ plan.behind])
 
     # the same lock a roll holds: never during a roll, and no roll starts during this
-    with {:lock, true} <- {:lock, :global.set_lock(lock, lock_nodes, 0)} do
+    if :global.set_lock(lock, lock_nodes, 0) do
       try do
         # under the lock: still the head here? (another coordinator may just have undone it) and,
         # for a halted spread, still halted? (a resume takes this same lock)
-        guard = Map.get(plan, :guard)
-
-        case guard == nil or guard.() == true do
-          false -> {:skip, :resumed}
-          true -> undo_if_head(plan)
-        end
+        undo_unless_resumed(plan, Map.get(plan, :guard))
       after
         :global.del_lock(lock, lock_nodes)
       end
     else
-      {:lock, false} -> {:skip, :roll_in_progress}
+      {:skip, :roll_in_progress}
     end
   catch
     :exit, _ -> {:skip, :loader_busy}
   end
+
+  defp undo_unless_resumed(plan, nil), do: undo_if_head(plan)
+
+  defp undo_unless_resumed(plan, guard),
+    do: if(guard.() == true, do: undo_if_head(plan), else: {:skip, :resumed})
 
   defp undo_if_head(plan) do
     case GenServer.call(Hotcode.Loader, :status, @loader_busy_ms) do
@@ -1071,22 +1093,18 @@ defmodule Hotcode.Cluster.Members do
   # or it made the number of attempts the policy names
   defp laggards_gave_up(plan) do
     Enum.reduce_while(plan.behind, :ok, fn n, :ok ->
-      case remote(n, __MODULE__, :report, []) do
-        %{converge: %{state: :failed}} ->
-          {:cont, :ok}
-
-        %{converge: %{attempts: a}}
-        when is_integer(plan.policy.attempts) and a >= plan.policy.attempts ->
-          {:cont, :ok}
-
-        %{converge: _} ->
-          {:halt, {:skip, {:still_converging, n}}}
-
-        other ->
-          {:halt, {:skip, {:no_answer, n, other}}}
-      end
+      gave_up(n, remote(n, __MODULE__, :report, []), plan)
     end)
   end
+
+  defp gave_up(_n, %{converge: %{state: :failed}}, _plan), do: {:cont, :ok}
+
+  defp gave_up(_n, %{converge: %{attempts: a}}, plan)
+       when is_integer(plan.policy.attempts) and a >= plan.policy.attempts,
+       do: {:cont, :ok}
+
+  defp gave_up(n, %{converge: _}, _plan), do: {:halt, {:skip, {:still_converging, n}}}
+  defp gave_up(n, other, _plan), do: {:halt, {:skip, {:no_answer, n, other}}}
 
   # only the head release, only on the nodes that have it, each through its own loader's check
   # The deadman calls the holders one after the other, as it always did. A halted spread's undo

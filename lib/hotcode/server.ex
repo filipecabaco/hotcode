@@ -153,21 +153,23 @@ if Code.ensure_loaded?(Plug.Router) do
 
     defp scope_opts(q) do
       case q["scope"] do
-        "local" ->
-          [scope: :local]
-
-        "canary" ->
-          [scope: :canary] ++
-            case Integer.parse(q["canary"] || "") do
-              {n, ""} when n > 0 -> [canary: n]
-              _ -> []
-            end ++
-            if(is_binary(q["canary_region"]), do: [canary_region: q["canary_region"]], else: [])
-
-        _ ->
-          [scope: :cluster]
+        "local" -> [scope: :local]
+        "canary" -> [scope: :canary] ++ canary_count(q["canary"]) ++ canary_region(q)
+        _ -> [scope: :cluster]
       end
     end
+
+    defp canary_count(text) do
+      case Integer.parse(text || "") do
+        {n, ""} when n > 0 -> [canary: n]
+        _ -> []
+      end
+    end
+
+    defp canary_region(%{"canary_region" => region}) when is_binary(region),
+      do: [canary_region: region]
+
+    defp canary_region(_q), do: []
 
     defp json(conn, status, data) do
       conn

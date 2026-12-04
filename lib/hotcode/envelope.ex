@@ -108,35 +108,39 @@ defmodule Hotcode.Envelope do
   end
 
   defp signable!(bundle, statement_bytes) do
-    st =
-      case Hotcode.JSON.decode(statement_bytes) do
-        {:ok, %{} = st} -> st
-        _ -> raise ArgumentError, "the statement is not valid JSON"
-      end
+    st = statement!(statement_bytes)
+    signable!(st["type"], bundle, st)
+  end
 
-    case st["type"] do
-      type when type in ["rollback", "promote", "resume"] ->
-        if bundle == nil, do: :ok, else: raise(ArgumentError, "a #{type} must not carry code")
-
-      "deploy" ->
-        with true <- is_binary(bundle) or {:error, "the envelope has no patch"},
-             true <-
-               Hotcode.Hash.file(bundle) == st["bundle_sha256"] or
-                 {:error, "the patch does not match the statement's bundle_sha256"},
-             {:ok, b} <- Hotcode.Bundle.unpack(bundle),
-             true <-
-               b.version == st["version"] or
-                 {:error, "the patch version differs from the statement"} do
-          :ok
-        else
-          {:error, msg} when is_binary(msg) -> raise ArgumentError, msg
-          {:error, reason} -> raise ArgumentError, "the patch is not valid: #{inspect(reason)}"
-        end
-
-      other ->
-        raise ArgumentError, "unknown statement type #{inspect(other)}"
+  defp statement!(statement_bytes) do
+    case Hotcode.JSON.decode(statement_bytes) do
+      {:ok, %{} = st} -> st
+      _ -> raise ArgumentError, "the statement is not valid JSON"
     end
   end
+
+  defp signable!(type, bundle, _st) when type in ["rollback", "promote", "resume"] do
+    if bundle == nil, do: :ok, else: raise(ArgumentError, "a #{type} must not carry code")
+  end
+
+  defp signable!("deploy", bundle, st) do
+    with true <- is_binary(bundle) or {:error, "the envelope has no patch"},
+         true <-
+           Hotcode.Hash.file(bundle) == st["bundle_sha256"] or
+             {:error, "the patch does not match the statement's bundle_sha256"},
+         {:ok, b} <- Hotcode.Bundle.unpack(bundle),
+         true <-
+           b.version == st["version"] or
+             {:error, "the patch version differs from the statement"} do
+      :ok
+    else
+      {:error, msg} when is_binary(msg) -> raise ArgumentError, msg
+      {:error, reason} -> raise ArgumentError, "the patch is not valid: #{inspect(reason)}"
+    end
+  end
+
+  defp signable!(other, _bundle, _st),
+    do: raise(ArgumentError, "unknown statement type #{inspect(other)}")
 
   @doc """
   What signing this envelope would authorize, as plain data: type, audience, version,
@@ -147,21 +151,7 @@ defmodule Hotcode.Envelope do
   def describe(envelope) do
     with {:ok, %{bundle: bundle, statement: statement, signatures: sigs}} <- unpack(envelope),
          {:ok, st} <- Hotcode.JSON.decode(statement) do
-      mods =
-        with true <- is_binary(bundle), {:ok, b} <- Hotcode.Bundle.unpack(bundle) do
-          %{
-            replaces: b.modules |> Map.keys() |> Enum.map(&inspect/1) |> Enum.sort(),
-            removes:
-              b.removed_names
-              |> Enum.map(&String.replace_prefix(&1, "Elixir.", ""))
-              |> Enum.sort(),
-            versions: Enum.sort(b.versions),
-            otp: b.otp,
-            elixir: b.elixir
-          }
-        else
-          _ -> %{}
-        end
+      mods = describe_bundle(bundle)
 
       {:ok,
        Map.merge(
@@ -189,6 +179,23 @@ defmodule Hotcode.Envelope do
        )}
     else
       _ -> {:error, :unreadable_envelope}
+    end
+  end
+
+  defp describe_bundle(bundle) do
+    with true <- is_binary(bundle), {:ok, b} <- Hotcode.Bundle.unpack(bundle) do
+      %{
+        replaces: b.modules |> Map.keys() |> Enum.map(&inspect/1) |> Enum.sort(),
+        removes:
+          b.removed_names
+          |> Enum.map(&String.replace_prefix(&1, "Elixir.", ""))
+          |> Enum.sort(),
+        versions: Enum.sort(b.versions),
+        otp: b.otp,
+        elixir: b.elixir
+      }
+    else
+      _ -> %{}
     end
   end
 
@@ -284,6 +291,8 @@ defmodule Hotcode.Envelope do
   @doc false
   def signed_message(statement_bytes), do: @sign_prefix <> statement_bytes
 
+  # The path is a fresh name this function makes under the system temp directory.
+  # sobelow_skip ["Traversal.FileModule"]
   defp pack(bundle, statement, sigs) do
     tmp = Path.join(System.tmp_dir!(), "hotcode_env_#{System.unique_integer([:positive])}.hcp")
 

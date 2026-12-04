@@ -38,31 +38,29 @@ defmodule Mix.Tasks.Hotcode.Describe do
 
   defp manifest(file) do
     case Hotcode.Manifest.read(file) do
-      {:ok, m} ->
-        info = Hotcode.Manifest.summary(m)
-        s = &Hotcode.CLI.safe/1
-        say = &Hotcode.CLI.say/1
-        say.("")
-
-        say.(
-          "  manifest of: #{s.(info.source)}#{if info.node, do: " " <> s.(info.node), else: ""}"
-        )
-
-        say.("  audience:    #{s.(info.audience)}")
-        say.("  prefixes:    #{info.allowed_prefixes |> List.wrap() |> Enum.map_join(", ", s)}")
-        say.("  built with:  OTP #{s.(info.otp)} / Elixir #{s.(info.elixir)}")
-        if info.mix_env, do: say.("  MIX_ENV:     #{s.(info.mix_env)}")
-
-        if is_map(info.release),
-          do: say.("  release:     #{s.(info.release["name"])} #{s.(info.release["version"])}")
-
-        if info.built_at, do: say.("  built at:    #{s.(info.built_at)}")
-        say.("  contents:    #{info.apps} applications, #{info.modules} modules")
-        say.("")
-        Hotcode.CLI.ok(%{manifest: info})
-
-      {:error, why} ->
-        Hotcode.CLI.fail(:usage, why)
+      {:ok, m} -> show_manifest(Hotcode.Manifest.summary(m))
+      {:error, why} -> Hotcode.CLI.fail(:usage, why)
     end
+  end
+
+  defp show_manifest(info) do
+    s = &Hotcode.CLI.safe/1
+    say = &Hotcode.CLI.say/1
+    say.("")
+
+    say.("  manifest of: #{s.(info.source)}#{if info.node, do: " " <> s.(info.node), else: ""}")
+
+    say.("  audience:    #{s.(info.audience)}")
+    say.("  prefixes:    #{info.allowed_prefixes |> List.wrap() |> Enum.map_join(", ", s)}")
+    say.("  built with:  OTP #{s.(info.otp)} / Elixir #{s.(info.elixir)}")
+    if info.mix_env, do: say.("  MIX_ENV:     #{s.(info.mix_env)}")
+
+    if is_map(info.release),
+      do: say.("  release:     #{s.(info.release["name"])} #{s.(info.release["version"])}")
+
+    if info.built_at, do: say.("  built at:    #{s.(info.built_at)}")
+    say.("  contents:    #{info.apps} applications, #{info.modules} modules")
+    say.("")
+    Hotcode.CLI.ok(%{manifest: info})
   end
 end

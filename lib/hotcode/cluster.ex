@@ -136,23 +136,21 @@ defmodule Hotcode.Cluster do
   # long enough for one probe round (5 s target probe + 2 s status multicall), with margin
   @wait 15_000
 
-  defp refresh(version, fresh) do
-    case Process.whereis(__MODULE__.Refresher) do
-      # the application is not running (a script calling in directly): probe in this process
-      nil ->
-        started = System.monotonic_time(:millisecond)
-        answer = probe(version)
-        store(version, answer, started)
-        answer
+  defp refresh(version, fresh), do: refresh(Process.whereis(__MODULE__.Refresher), version, fresh)
 
-      pid ->
-        try do
-          GenServer.call(pid, {:refresh, version, fresh}, @wait)
-        catch
-          # unknown is "not applied"
-          :exit, _ -> false
-        end
-    end
+  # the application is not running (a script calling in directly): probe in this process
+  defp refresh(nil, version, _fresh) do
+    started = System.monotonic_time(:millisecond)
+    answer = probe(version)
+    store(version, answer, started)
+    answer
+  end
+
+  defp refresh(pid, version, fresh) do
+    GenServer.call(pid, {:refresh, version, fresh}, @wait)
+  catch
+    # unknown is "not applied"
+    :exit, _ -> false
   end
 
   defp refresh_async(version) do
@@ -183,15 +181,18 @@ defmodule Hotcode.Cluster do
     ttl = Application.get_env(:hotcode, :cluster_cache_ms, 1_000)
 
     # a plain ETS row, not persistent_term: this is rewritten every cache period
-    with tab when tab != :undefined <- :ets.whereis(@key) do
-      case :ets.lookup(@key, version) do
-        [{^version, _, _, newer}] when newer > started -> :ok
-        _ -> :ets.insert(@key, {version, answer, started + ttl, started})
-      end
-    end
+    if :ets.whereis(@key) != :undefined,
+      do: store_newer(:ets.lookup(@key, version), version, answer, started, ttl)
 
     :ok
   end
+
+  defp store_newer([{_key, _answer, _until, newer}], _version, _new_answer, started, _ttl)
+       when newer > started,
+       do: :ok
+
+  defp store_newer(_stored, version, answer, started, ttl),
+    do: :ets.insert(@key, {version, answer, started + ttl, started})
 
   defp cached(version) do
     with tab when tab != :undefined <- :ets.whereis(@key),
@@ -249,16 +250,7 @@ defmodule Hotcode.Cluster.Refresher do
         {:noreply, runs}
 
       {version, run} ->
-        answer =
-          case reason do
-            {:answer, answer} ->
-              Hotcode.Cluster.store(version, answer, run.started)
-              answer
-
-            # the probe crashed: unknown, so "not applied", and nothing is cached
-            _ ->
-              false
-          end
+        answer = answer(reason, version, run)
 
         Enum.each(run.waiters, &GenServer.reply(&1, answer))
         runs = Map.delete(runs, version)
@@ -266,6 +258,14 @@ defmodule Hotcode.Cluster.Refresher do
         {:noreply, runs}
     end
   end
+
+  defp answer({:answer, answer}, version, run) do
+    Hotcode.Cluster.store(version, answer, run.started)
+    answer
+  end
+
+  # the probe crashed: unknown, so "not applied", and nothing is cached
+  defp answer(_reason, _version, _run), do: false
 
   defp add(run, key, from), do: Map.update!(run, key, &[from | &1])
 

@@ -80,15 +80,8 @@ defmodule Mix.Tasks.Hotcode.Check do
   # --all: the project's own configuration with the plugin added
   defp config_text(true) do
     case user_config_text() do
-      nil ->
-        Install.fresh()
-
-      text ->
-        case Install.install_into(text) do
-          {:already, text} -> text
-          {:patched, text} -> text
-          :manual -> Hotcode.CLI.fail(:error, manual_message())
-        end
+      nil -> Install.fresh()
+      text -> text |> Install.install_into() |> with_plugin()
     end
   end
 
@@ -104,6 +97,10 @@ defmodule Mix.Tasks.Hotcode.Check do
     config = if files, do: Map.put(config, :files, files), else: config
     inspect(%{configs: [config]}, limit: :infinity) <> "\n"
   end
+
+  defp with_plugin({:already, text}), do: text
+  defp with_plugin({:patched, text}), do: text
+  defp with_plugin(:manual), do: Hotcode.CLI.fail(:error, manual_message())
 
   defp user_config_path do
     Enum.find([".credo.exs", "config/.credo.exs"], &File.exists?/1)

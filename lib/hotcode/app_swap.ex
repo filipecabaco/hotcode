@@ -116,21 +116,22 @@ defmodule Hotcode.AppSwap do
       Enum.each(sups, &suspend_quietly/1)
       Enum.each(stash.held, &Process.exit(&1, :kill))
 
-      case Application.stop(app) do
-        result
-        when result == :ok or
-               (is_tuple(result) and elem(result, 0) == :error and
-                  elem(elem(result, 1), 0) == :not_started) ->
-          {:ok, stash}
-
-        {:error, reason} ->
-          # still running: unfreeze, and give everything back to the processes that
-          # the supervisors restarted in place of the killed workers
-          Enum.each(sups, &resume/1)
-          restore_in_place(stash)
-          {:error, {:stop_failed, reason}}
-      end
+      app |> Application.stop() |> app_stopped(sups, stash)
     end
+  end
+
+  defp app_stopped(:ok, _sups, stash), do: {:ok, stash}
+
+  defp app_stopped(result, _sups, stash)
+       when elem(result, 0) == :error and elem(elem(result, 1), 0) == :not_started,
+       do: {:ok, stash}
+
+  defp app_stopped({:error, reason}, sups, stash) do
+    # still running: unfreeze, and give everything back to the processes that
+    # the supervisors restarted in place of the killed workers
+    Enum.each(sups, &resume/1)
+    restore_in_place(stash)
+    {:error, {:stop_failed, reason}}
   end
 
   @doc """
@@ -229,12 +230,7 @@ defmodule Hotcode.AppSwap do
          state = :sys.get_state(pid, 5_000),
          [] <- Handoff.unsafe(pid, state),
          :ok <- Handoff.extract(pid, key, @safety_ttl) do
-      stash = %{stash | held: [pid | stash.held]}
-
-      case kind do
-        :static -> %{stash | kept: [%{path: path, key: key} | stash.kept]}
-        {:dynamic, _} -> %{stash | dynamic: [key | stash.dynamic]}
-      end
+      stashed(%{stash | held: [pid | stash.held]}, kind, path, key)
     else
       reasons ->
         resume(pid)
@@ -243,6 +239,11 @@ defmodule Hotcode.AppSwap do
   catch
     :exit, reason -> %{stash | lost: [%{path: path, why: {:exit, reason}} | stash.lost]}
   end
+
+  defp stashed(stash, :static, path, key),
+    do: %{stash | kept: [%{path: path, key: key} | stash.kept]}
+
+  defp stashed(stash, {:dynamic, _}, _path, key), do: %{stash | dynamic: [key | stash.dynamic]}
 
   # the app is still running: put held state back into the (restarted) workers
   defp restore_in_place(stash) do
@@ -264,26 +265,10 @@ defmodule Hotcode.AppSwap do
   # -- restore --------------------------------------------------------------
 
   defp restore(stash, targets) do
-    workers =
-      case tree(stash.app) do
-        {:ok, nodes} -> Map.new(for %{path: p, pid: pid, kind: :static} <- nodes, do: {p, pid})
-        _ -> %{}
-      end
+    workers = static_workers(stash.app)
 
     {restored, dropped} =
-      Enum.reduce(stash.kept, {[], []}, fn %{path: path, key: key}, {ok, bad} ->
-        case workers do
-          %{^path => pid} ->
-            case restore_one(pid, key, targets) do
-              :ok -> {[path | ok], bad}
-              {:error, why} -> {ok, [%{path: path, why: why} | bad]}
-            end
-
-          _ ->
-            Holder.drop(key)
-            {ok, [%{path: path, why: :no_longer_in_tree} | bad]}
-        end
-      end)
+      Enum.reduce(stash.kept, {[], []}, &restore_kept(&1, &2, workers, targets))
 
     # dynamic children: the application decides how to re-create them. The clock for
     # claiming them starts now, not when they were stashed.
@@ -306,15 +291,33 @@ defmodule Hotcode.AppSwap do
     }
   end
 
+  # the static workers of the restarted tree, by their path
+  defp static_workers(app) do
+    case tree(app) do
+      {:ok, nodes} -> Map.new(for %{path: p, pid: pid, kind: :static} <- nodes, do: {p, pid})
+      _ -> %{}
+    end
+  end
+
+  defp restore_kept(%{path: path, key: key}, {ok, bad}, workers, targets) do
+    case workers do
+      %{^path => pid} ->
+        pid |> restore_one(key, targets) |> restored(path, ok, bad)
+
+      _ ->
+        Holder.drop(key)
+        {ok, [%{path: path, why: :no_longer_in_tree} | bad]}
+    end
+  end
+
+  defp restored(:ok, path, ok, bad), do: {[path | ok], bad}
+  defp restored({:error, why}, path, ok, bad), do: {ok, [%{path: path, why: why} | bad]}
+
   defp restore_one(pid, key, targets) do
     :sys.suspend(pid, 15_000)
 
     try do
-      case Handoff.restore(pid, key, targets) do
-        :ok -> :ok
-        {:error, reason} -> {:error, reason}
-        other -> {:error, {:unexpected, other}}
-      end
+      pid |> Handoff.restore(key, targets) |> handoff_result()
     after
       resume(pid)
     end
@@ -323,6 +326,10 @@ defmodule Hotcode.AppSwap do
       Holder.drop(key)
       {:error, {kind, reason}}
   end
+
+  defp handoff_result(:ok), do: :ok
+  defp handoff_result({:error, reason}), do: {:error, reason}
+  defp handoff_result(other), do: {:error, {:unexpected, other}}
 
   defp suspend(pid) do
     :sys.suspend(pid, 5_000)

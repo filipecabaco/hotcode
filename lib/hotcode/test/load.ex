@@ -82,24 +82,31 @@ defmodule Hotcode.Test.Load do
         failures
 
       p ->
-        :counters.add(counters, @sent, 1)
-        if p == 1, do: :counters.add(counters, @during, 1)
-        n = :counters.get(counters, @sent)
-
-        failures =
-          try do
-            load.(n)
-            :counters.add(counters, @ok, 1)
-            failures
-          catch
-            kind, reason ->
-              :counters.add(counters, @failed, 1)
-              if length(failures) < @keep, do: [{n, kind, reason} | failures], else: failures
-          end
-
+        n = count_sent(counters, p)
+        failures = call_load(load, n, counters, failures)
         work(load, counters, phase, failures)
     end
   end
+
+  # the number of this call
+  defp count_sent(counters, p) do
+    :counters.add(counters, @sent, 1)
+    if p == 1, do: :counters.add(counters, @during, 1)
+    :counters.get(counters, @sent)
+  end
+
+  defp call_load(load, n, counters, failures) do
+    load.(n)
+    :counters.add(counters, @ok, 1)
+    failures
+  catch
+    kind, reason ->
+      :counters.add(counters, @failed, 1)
+      keep_failure(failures, {n, kind, reason})
+  end
+
+  defp keep_failure(failures, failure) when length(failures) < @keep, do: [failure | failures]
+  defp keep_failure(failures, _failure), do: failures
 
   defp ok_or_failed(counters), do: :counters.get(counters, @ok) + :counters.get(counters, @failed)
 

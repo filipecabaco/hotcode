@@ -83,23 +83,27 @@ defmodule Hotcode.Manifest do
   # is: the binary we loaded ourselves, or the one on disk if its MD5 equals the
   # loaded module's. Otherwise nil and callers fall back to the MD5.
   defp hash_of(mod, md5, tracked) do
-    bin =
-      case tracked do
-        %{^mod => bin} ->
-          bin
-
-        _ ->
-          case :code.get_object_code(mod) do
-            {^mod, bin, _} -> bin
-            :error -> nil
-          end
-      end
+    bin = loaded_binary(mod, tracked)
 
     with true <- is_binary(bin),
          {:ok, {_, ^md5}} <- :beam_lib.md5(bin) do
       Hotcode.Hash.code(bin)
     else
       _ -> nil
+    end
+  end
+
+  defp loaded_binary(mod, tracked) do
+    case tracked do
+      %{^mod => bin} -> bin
+      _ -> object_code(mod)
+    end
+  end
+
+  defp object_code(mod) do
+    case :code.get_object_code(mod) do
+      {^mod, bin, _} -> bin
+      :error -> nil
     end
   end
 
@@ -136,16 +140,8 @@ defmodule Hotcode.Manifest do
     modules =
       for {app, dir} <- regular ++ consolidated,
           path <- Path.wildcard(Path.join(dir, "*.beam")),
-          into: %{} do
-        bin = File.read!(path)
-        {:ok, {mod, md5}} = :beam_lib.md5(bin)
-        name = Atom.to_string(mod)
-
-        app_name =
-          owner[name] || vm_owner(mod) || if(app != :consolidated, do: Atom.to_string(app))
-
-        {name, entry(md5, app_name, Hotcode.Hash.code(bin))}
-      end
+          into: %{},
+          do: build_entry(app, path, owner)
 
     %{
       "format" => @format,
@@ -163,11 +159,27 @@ defmodule Hotcode.Manifest do
     }
   end
 
+  # The path is a beam of the build directories the caller (`mix hotcode.manifest`) lists:
+  # the project's own build output.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp build_entry(app, path, owner) do
+    bin = File.read!(path)
+    {:ok, {mod, md5}} = :beam_lib.md5(bin)
+    name = Atom.to_string(mod)
+    app_name = owner[name] || vm_owner(mod) || build_app_name(app)
+    {name, entry(md5, app_name, Hotcode.Hash.code(bin))}
+  end
+
+  defp build_app_name(:consolidated), do: nil
+  defp build_app_name(app), do: Atom.to_string(app)
+
   @doc """
   Reads and checks a saved manifest (`from_build/2` or a node's `/manifest`): `{:ok, manifest}`
   or `{:error, why}`. Only the shape is checked; the node checks everything that matters.
   """
   @spec read(Path.t()) :: {:ok, map()} | {:error, String.t()}
+  # The path is the one the operator passes to the task; the content is only decoded as JSON.
+  # sobelow_skip ["Traversal.FileModule"]
   def read(path) do
     with {:ok, text} <- File.read(path),
          {:ok, %{"modules" => %{} = mods, "apps" => %{}} = m} <- Hotcode.JSON.decode(text),
@@ -214,6 +226,9 @@ defmodule Hotcode.Manifest do
     end
   end
 
+  # The `.app` file of the project's own build output (the directories `mix hotcode.manifest`
+  # lists), never one received from elsewhere.
+  # sobelow_skip ["DOS.Consult"]
   defp consult_app(app, dir) do
     case :file.consult(String.to_charlist(Path.join(dir, "#{app}.app"))) do
       {:ok, [{:application, ^app, props}]} -> {:ok, props}

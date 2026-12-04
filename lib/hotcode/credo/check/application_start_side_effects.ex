@@ -65,7 +65,7 @@ if Code.ensure_loaded?(Credo.Check) do
       {_, found} =
         Macro.prewalk(body, [], fn
           {{:., _, [mod, fun]}, meta, _} = node, acc when is_atom(mod) ->
-            if {[mod], fun} in for({m, funs} <- @effects, f <- funs, do: {m, f}),
+            if effect?(mod, fun),
               do: {node, [issue(issue_meta, meta[:line], mod, fun) | acc]},
               else: {node, acc}
 
@@ -75,6 +75,8 @@ if Code.ensure_loaded?(Credo.Check) do
 
       Enum.reverse(found)
     end
+
+    defp effect?(mod, fun), do: {[mod], fun} in for({m, funs} <- @effects, f <- funs, do: {m, f})
 
     defp issue(issue_meta, line, mod, fun) do
       format_issue(issue_meta,

@@ -20,26 +20,29 @@ defmodule Hotcode.CLI.Main do
   }
 
   def main(argv) do
-    code =
-      try do
-        dispatch(argv)
-        0
-      rescue
-        e ->
-          message = "hotcode: " <> Exception.message(e)
-          IO.puts(:stderr, message)
+    :erlang.halt(run(argv), flush: true)
+  end
 
-          if "--json" in argv do
-            error = %{kind: :error, message: message, exit_code: 1}
-            IO.puts(Hotcode.JSON.encode!(%{ok: false, error: Hotcode.CLI.jsonable(error)}))
-          end
+  # the exit code of a command
+  defp run(argv) do
+    dispatch(argv)
+    0
+  rescue
+    e -> crashed(e, argv)
+  catch
+    :exit, {:shutdown, n} when is_integer(n) -> n
+  end
 
-          1
-      catch
-        :exit, {:shutdown, n} when is_integer(n) -> n
-      end
+  defp crashed(e, argv) do
+    message = "hotcode: " <> Exception.message(e)
+    IO.puts(:stderr, message)
 
-    :erlang.halt(code, flush: true)
+    if "--json" in argv do
+      error = %{kind: :error, message: message, exit_code: 1}
+      IO.puts(Hotcode.JSON.encode!(%{ok: false, error: Hotcode.CLI.jsonable(error)}))
+    end
+
+    1
   end
 
   @doc false

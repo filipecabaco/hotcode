@@ -83,10 +83,7 @@ defmodule Hotcode.Closures do
       {hits, budget} = acc
       {:name, name} = :erlang.fun_info(f, :name)
 
-      hits =
-        if MapSet.member?(ctx.modules, mod),
-          do: [%{path: path, module: mod, name: name} | hits],
-          else: hits
+      hits = add_hit(hits, ctx, %{path: path, module: mod, name: name})
 
       # the variables it captured may hold more closures
       {:env, env} = :erlang.fun_info(f, :env)
@@ -95,6 +92,9 @@ defmodule Hotcode.Closures do
       acc
     end
   end
+
+  defp add_hit(hits, ctx, %{module: mod} = hit),
+    do: if(MapSet.member?(ctx.modules, mod), do: [hit | hits], else: hits)
 
   defp map(:none, _path, _depth, _ctx, acc), do: acc
 

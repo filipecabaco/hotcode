@@ -104,23 +104,19 @@ defmodule Hotcode.Client do
   # `?scope=local`, `?scope=canary&canary=N&canary_region=R`, and `wait_for_old_code=MS` with any
   # of them. The query is part of what the request signs.
   defp query(opts) do
-    scope =
-      case opts[:scope] do
-        :local ->
-          [scope: "local"]
-
-        :canary ->
-          [scope: "canary", canary: opts[:canary], canary_region: opts[:canary_region]]
-
-        _ ->
-          []
-      end
-
-    case Enum.reject(scope ++ [wait_for_old_code: opts[:wait_for_old_code]], &is_nil(elem(&1, 1))) do
-      [] -> ""
-      params -> "?" <> URI.encode_query(params)
-    end
+    params = scope_params(opts[:scope], opts) ++ [wait_for_old_code: opts[:wait_for_old_code]]
+    params |> Enum.reject(&is_nil(elem(&1, 1))) |> query_string()
   end
+
+  defp scope_params(:local, _opts), do: [scope: "local"]
+
+  defp scope_params(:canary, opts),
+    do: [scope: "canary", canary: opts[:canary], canary_region: opts[:canary_region]]
+
+  defp scope_params(_scope, _opts), do: []
+
+  defp query_string([]), do: ""
+  defp query_string(params), do: "?" <> URI.encode_query(params)
 
   # The remote answers `{:ok, _} | {:error, _}` for plan and deploy: those pass through. A
   # transport failure (no connection, the node went down, no Hotcode there) is
@@ -180,14 +176,15 @@ defmodule Hotcode.Client do
   # servers reject (400): give it explicitly
   def host_header(url) do
     case URI.parse(url) do
-      %URI{host: host, port: port} when is_binary(host) ->
-        if String.contains?(host, ":"),
-          do: [{~c"host", String.to_charlist("[#{host}]:#{port}")}],
-          else: []
-
-      _ ->
-        []
+      %URI{host: host, port: port} when is_binary(host) -> ipv6_host_header(host, port)
+      _ -> []
     end
+  end
+
+  defp ipv6_host_header(host, port) do
+    if String.contains?(host, ":"),
+      do: [{~c"host", String.to_charlist("[#{host}]:#{port}")}],
+      else: []
   end
 
   defp challenge(c, profile) do

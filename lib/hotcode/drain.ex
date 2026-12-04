@@ -84,14 +84,21 @@ defmodule Hotcode.Drain do
         :ok
 
       l ->
-        left = deadline - System.monotonic_time(:millisecond)
-
-        if left <= 0 do
-          {:error, {:lingering_old_code, l}}
-        else
-          Process.sleep(min(interval, left))
+        again(deadline, interval, {:error, {:lingering_old_code, l}}, fn ->
           poll(modules, deadline, interval)
-        end
+        end)
+    end
+  end
+
+  # the time is up: `error`; else sleep an interval (never past the deadline) and `retry`
+  defp again(deadline, interval, error, retry) do
+    left = deadline - System.monotonic_time(:millisecond)
+
+    if left <= 0 do
+      error
+    else
+      Process.sleep(min(interval, left))
+      retry.()
     end
   end
 
@@ -147,14 +154,9 @@ defmodule Hotcode.Drain do
         :ok
 
       %{active: n} ->
-        left = deadline - System.monotonic_time(:millisecond)
-
-        if left <= 0 do
-          {:error, {:still_running, n}}
-        else
-          Process.sleep(min(interval, left))
+        again(deadline, interval, {:error, {:still_running, n}}, fn ->
           await_empty(sup, deadline, interval)
-        end
+        end)
     end
   end
 end

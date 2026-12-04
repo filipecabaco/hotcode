@@ -137,26 +137,30 @@ if Code.ensure_loaded?(:syn) do
     @impl true
     def probe(nodes) do
       ensure_scope()
-
-      seen =
-        try do
-          for {pid, meta} <- :syn.members(scope(), @group), into: %{}, do: {node(pid), meta}
-        catch
-          _, _ -> %{}
-        end
+      seen = seen()
 
       known = for {n, _} <- :ets.tab2list(Hotcode.Cluster.Members), into: MapSet.new(), do: n
       expected = Application.get_env(:hotcode, :expected_nodes, [])
       connected = MapSet.new([node() | Node.list()])
       asked = Enum.uniq(nodes ++ Map.keys(seen))
 
-      for n <- asked do
-        cond do
-          Map.has_key?(seen, n) -> {n, {:ok, seen[n]}}
-          not MapSet.member?(connected, n) -> {n, :down}
-          n in expected or MapSet.member?(known, n) -> {n, :unreachable}
-          true -> {n, :tooling}
-        end
+      for n <- asked, do: {n, answer(n, seen, connected, {expected, known})}
+    end
+
+    # what each member of the group published, by node
+    defp seen do
+      for {pid, meta} <- :syn.members(scope(), @group), into: %{}, do: {node(pid), meta}
+    catch
+      _, _ -> %{}
+    end
+
+    defp answer(n, seen, _connected, _known) when is_map_key(seen, n), do: {:ok, seen[n]}
+
+    defp answer(n, _seen, connected, {expected, known}) do
+      cond do
+        not MapSet.member?(connected, n) -> :down
+        n in expected or MapSet.member?(known, n) -> :unreachable
+        true -> :tooling
       end
     end
   end

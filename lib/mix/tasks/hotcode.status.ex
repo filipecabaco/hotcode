@@ -38,35 +38,26 @@ defmodule Mix.Tasks.Hotcode.Status do
 
     case {args, fleet?} do
       {[], true} -> fleet(opts)
-      {[target], false} -> if opts[:spread], do: spread(target, opts), else: history(target, opts)
+      {[target], false} -> one_node(target, opts)
       _ -> Hotcode.CLI.fail(:usage, "give either TARGET or --targets/--target/--targets-cmd")
     end
   end
 
+  defp one_node(target, opts) do
+    if opts[:spread], do: spread(target, opts), else: history(target, opts)
+  end
+
   defp fleet(opts) do
     targets = Mix.Tasks.Hotcode.Push.targets!(opts)
-
-    key =
-      case Hotcode.CLI.keys(opts) do
-        [key | _] -> key
-        [] -> Hotcode.CLI.fail(:usage, "--key is required: it signs every request")
-      end
-
+    key = first_key!(Hotcode.CLI.keys(opts))
     ctx = [key: key, cacertfile: opts[:cacert] || System.get_env("HOTCODE_CACERT")]
     results = Hotcode.Fleet.status(targets, ctx: ctx)
     s = &Hotcode.CLI.safe/1
 
     for r <- results do
-      line =
-        case r do
-          %{error: e} ->
-            "UNREACHABLE or refused: " <> Hotcode.CLI.show_failure(e)
-
-          %{version: v, history: h} ->
-            "#{s.(v || "(release)")}  history: #{Enum.map_join(h, " ", s)}"
-        end
-
-      Hotcode.CLI.say("#{r.target}#{if r.region, do: " [#{s.(r.region)}]", else: ""}  #{line}")
+      Hotcode.CLI.say(
+        "#{r.target}#{if r.region, do: " [#{s.(r.region)}]", else: ""}  #{status_line(r, s)}"
+      )
     end
 
     case for(%{error: _} = r <- results, do: r.target) do
@@ -79,6 +70,14 @@ defmodule Mix.Tasks.Hotcode.Status do
         })
     end
   end
+
+  defp first_key!([key | _]), do: key
+  defp first_key!([]), do: Hotcode.CLI.fail(:usage, "--key is required: it signs every request")
+
+  defp status_line(%{error: e}, _s), do: "UNREACHABLE or refused: " <> Hotcode.CLI.show_failure(e)
+
+  defp status_line(%{version: v, history: h}, s),
+    do: "#{s.(v || "(release)")}  history: #{Enum.map_join(h, " ", s)}"
 
   defp history(target, opts) do
     case target |> Hotcode.CLI.client(opts) |> Hotcode.Client.status() do
@@ -106,16 +105,7 @@ defmodule Mix.Tasks.Hotcode.Status do
   # One paragraph for a person. HTTP answers with string keys, distribution with atoms.
   def summary(st) do
     s = &Hotcode.CLI.safe/1
-    rel = get(st, :release)
-
-    head =
-      "spread: " <>
-        s.(get(st, :phase)) <>
-        if(rel,
-          do:
-            " (release " <> s.(get(rel, :version)) <> ", statement " <> s.(get(rel, :seq)) <> ")",
-          else: ""
-        )
+    head = "spread: " <> s.(get(st, :phase)) <> release_text(get(st, :release), s)
 
     nodes =
       "  nodes: " <>
@@ -126,23 +116,23 @@ defmodule Mix.Tasks.Hotcode.Status do
       for {region, counts} <- get(st, :regions) || %{},
           do: "  " <> s.(region) <> ": " <> s.(inspect(counts))
 
-    halted =
-      case get(st, :halted) do
-        nil -> []
-        h -> ["  HALTED: " <> s.(inspect(h))]
-      end
-
-    eta =
-      case get(st, :eta_ms) do
-        ms when is_integer(ms) and ms > 0 ->
-          ["  about " <> Integer.to_string(div(ms, 1000)) <> " s left at the rate so far"]
-
-        _ ->
-          []
-      end
-
+    halted = halted_lines(get(st, :halted), s)
+    eta = eta_lines(get(st, :eta_ms))
     Enum.join([head, nodes] ++ regions ++ halted ++ eta, "\n")
   end
+
+  defp release_text(rel, _s) when rel in [nil, false], do: ""
+
+  defp release_text(rel, s),
+    do: " (release " <> s.(get(rel, :version)) <> ", statement " <> s.(get(rel, :seq)) <> ")"
+
+  defp halted_lines(nil, _s), do: []
+  defp halted_lines(h, s), do: ["  HALTED: " <> s.(inspect(h))]
+
+  defp eta_lines(ms) when is_integer(ms) and ms > 0,
+    do: ["  about " <> Integer.to_string(div(ms, 1000)) <> " s left at the rate so far"]
+
+  defp eta_lines(_ms), do: []
 
   defp get(m, k) when is_map(m), do: Map.get(m, k, Map.get(m, Atom.to_string(k)))
   defp get(_, _), do: nil
