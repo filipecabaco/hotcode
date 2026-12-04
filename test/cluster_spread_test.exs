@@ -249,6 +249,8 @@ defmodule Hotcode.ClusterSpreadTest do
     mesh(all)
     call(late, Hotcode.Cluster.Members, :announce, [])
     wait_until(fn -> vsn(late) == "2" end)
+    # the event is written after the health gate, a moment after the version flips
+    wait_until(fn -> events(dir, late, "spread_infected") != [] end)
     assert [%{"source" => _}] = events(dir, late, "spread_infected")
     wait_until(fn -> spread(late).phase == :done end)
   end
@@ -280,6 +282,7 @@ defmodule Hotcode.ClusterSpreadTest do
     assert length(failed) == 2
 
     for n <- failed do
+      wait_until(fn -> events(dir, n, "rolled_back") != [] end)
       assert [%{"version" => "2"}] = events(dir, n, "rolled_back")
       assert vsn(n) == "1"
     end
@@ -290,6 +293,8 @@ defmodule Hotcode.ClusterSpreadTest do
 
     # the release carries auto_rollback: the lowest node running it undoes it on every holder
     wait_until(fn -> on(nodes, "2") == [] end)
+    # the audit event is written just after the undo
+    wait_until(fn -> events(dir, a1, "cluster_auto_rollback") != [] end)
     assert [ev] = events(dir, a1, "cluster_auto_rollback")
     assert ev["via"] == "spread_halt"
     assert ev["coordinator"] == to_string(a1.node)
@@ -513,6 +518,7 @@ defmodule Hotcode.ClusterSpreadTest do
 
     assert fwd == a.node
     wait_until(fn -> length(on(nodes, "2")) == 3 end)
+    wait_until(fn -> events(dir, a, "spread_promoted") != [] end)
     assert [_] = events(dir, a, "spread_promoted")
   end
 
