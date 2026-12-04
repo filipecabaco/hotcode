@@ -19,11 +19,25 @@ defmodule Hotcode.E2E do
     dir
   end
 
+  # A port for a node to bind, seconds from now, in another OS process. It is chosen BELOW the
+  # kernel's ephemeral range: a port from `listen(0)` is free only until the next `bind(0)` on the
+  # machine (the node's own distribution listener, the next `free_port`), and a node that cannot
+  # bind its port exits on boot. Nothing takes a port from this range unless asked for it, and a
+  # port is never handed out twice in one run (tcp and http of one node must differ).
+  @ports 20_000..29_999
+
   def free_port do
-    {:ok, s} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, reuseaddr: true)
-    {:ok, port} = :inet.port(s)
-    :gen_tcp.close(s)
-    port
+    port = Enum.random(@ports)
+    given = :persistent_term.get({__MODULE__, :ports}, MapSet.new())
+
+    with false <- MapSet.member?(given, port),
+         {:ok, s} <- :gen_tcp.listen(port, ip: {127, 0, 0, 1}) do
+      :gen_tcp.close(s)
+      :persistent_term.put({__MODULE__, :ports}, MapSet.put(given, port))
+      port
+    else
+      _ -> free_port()
+    end
   end
 
   def env, do: [{"HOTCODE_PATH", @root}]
@@ -167,8 +181,15 @@ defmodule Hotcode.E2E do
 
   defp flush(port) do
     receive do
-      {^port, {:exit_status, s}} -> raise "node exited early (#{s})"
-      {^port, _} -> flush(port)
+      {^port, {:exit_status, s}} ->
+        raise "node exited early (#{s}):\n#{Process.get({:node_out, port}, "")}"
+
+      {^port, {:data, d}} ->
+        Process.put({:node_out, port}, Process.get({:node_out, port}, "") <> d)
+        flush(port)
+
+      {^port, _} ->
+        flush(port)
     after
       0 -> :ok
     end

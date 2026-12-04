@@ -37,9 +37,11 @@ defmodule Hotcode.Rollout do
   `:local`), `:health` (`fn node -> :ok | {:error, term}`), `:settle` (ms to wait
   before the health check, default `config :hotcode, settle: 0`), `:wait_for_old_code` (ms,
   default `config :hotcode, wait_for_old_code: 0`, at most 10 minutes): before the preflight,
-  every target waits up to that long for the processes that still run the old version of a
-  module the patch replaces to end (`Hotcode.Drain`); whatever still lingers after it is refused
-  by the preflight as `:lingering_old_code`, as without the option.
+  every target verifies the envelope and then waits up to that long for the processes that still
+  run the old version of a module the patch replaces to end (`Hotcode.Drain`); whatever still
+  lingers after it is refused by the preflight as `:lingering_old_code`, as without the option.
+  The wait comes before the roll lock is taken: an envelope that does not verify makes no node
+  wait, and a wait does not hold the lock.
   """
 
   # a deploy that restarts applications can take minutes; configurable per fleet
@@ -128,6 +130,11 @@ defmodule Hotcode.Rollout do
   def runs_loader?(_answered_with_a_pid_or_did_not_answer), do: true
 
   def roll(binary, nodes, opts \\ []) do
+    # The wait for old code comes first and does not hold the roll lock: each node verifies the
+    # envelope before it waits (`Hotcode.Drain.await_envelope/2`), and a wait that is not over
+    # does not keep any other roll, a spread's pull or an undo from running meanwhile. The
+    # preflight under the lock then sees what still lingers.
+    drain(nodes, binary, opts)
     with_roll_lock(nodes, fn -> do_roll_locked(binary, nodes, opts) end)
   end
 
@@ -136,8 +143,6 @@ defmodule Hotcode.Rollout do
     settle = Keyword.get(opts, :settle, Application.get_env(:hotcode, :settle, 0))
     deploy_opts = Keyword.take(opts, [:force])
     target = target(binary)
-
-    drain(nodes, binary, opts)
 
     # Nothing is touched until EVERY node has said it would accept the patch. Otherwise the
     # nodes before a refusing one would run the new code for a while and then be put back.
@@ -203,9 +208,10 @@ defmodule Hotcode.Rollout do
     _ -> :error
   end
 
-  # Waits on every node at once; the result is not used: the preflight that follows refuses what
-  # still lingers, with the same reason as without a wait. A peer on an older Hotcode has no
-  # `Hotcode.Drain` and does not wait.
+  # Waits on every node at once, each after verifying the envelope itself; the result is not
+  # used: the preflight that follows refuses what still lingers, or what does not verify, with
+  # the same reason as without a wait. A peer on an older Hotcode has no `Hotcode.Drain` and does
+  # not wait.
   defp drain(nodes, binary, opts) do
     ms = Keyword.get_lazy(opts, :wait_for_old_code, &default_wait/0)
 

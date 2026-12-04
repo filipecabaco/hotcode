@@ -25,6 +25,7 @@ compromised signer's machine, and a malicious patch its signers approved.
 | someone who steals the node's disk, memory or config | no. It holds only public keys |
 | a compromised node in the cluster | no. Each node verifies the signed patch itself and never trusts the one that forwarded it |
 | a network attacker who captures a request | no. Requests are signed over a challenge only that node issued, single-use |
+| a hostile node an operator lists in a fleet push (`--targets`) | no. It can hand the operator's signed requests (a deploy of an envelope the signers signed, a rollback, a status read) on to another node; that node refuses them when it sets `public_urls` (see [The HTTP endpoint](#the-http-endpoint)) |
 | someone who captures a *signed patch* | not without the audience, inside 15 minutes, once, and only on top of the exact code it was built against |
 | one stolen signing key, with `threshold: 2` | no. A second distinct key is required |
 | one stolen signing key, with `threshold: 1` | **yes**, within the module policy. This is why you should use `threshold: 2` for anything that matters |
@@ -122,7 +123,10 @@ Hotcode.Loader.deploy_binary(envelope_touching_erlang_ssl)
 1. The node is not locked (kill switch) and not in failure lockout.
 2. At least `threshold` **distinct** trusted keys signed. One person signing twice counts
    once; a key whose fingerprint merely collides is useless, because verification uses the
-   trusted public key looked up by fingerprint.
+   trusted public key looked up by fingerprint. The list of signatures comes from the sender:
+   more than 64 entries is a malformed envelope, refused before any signature is checked, and
+   only the first entry naming each trusted key is verified, so checking an envelope costs at
+   most one Ed25519 verification per trusted key.
 3. The statement is a deploy for this `audience`, inside its time window, with `seq`
    strictly above the last accepted value.
 4. The patch's SHA-256 equals the signed `bundle_sha256`.
@@ -134,6 +138,17 @@ Hotcode.Loader.deploy_binary(envelope_touching_erlang_ssl)
 Nothing allocates atoms or decodes untrusted terms before step 4, archives are inflated in
 capped steps before anything else, and every field of a signed statement is type-checked
 once, so a malformed envelope cannot crash the verifier.
+
+**A plan needs one signature, not the threshold** (`POST /plan`, `hotcode push --dry-run`), so
+that the second signer can see what the first one built. Analyzing it reads the beams' exports
+and attributes, which creates every atom their atom tables name, and the atom table of a VM never
+shrinks: one key could otherwise fill it with plan after plan. Below the threshold, the node first
+counts the atoms the beams name that it does not have yet, reading the atom tables by hand
+without creating any, and refuses (`{:too_many_atoms, count, limit}`, counted toward the failure
+lockout) a plan that would create more than 20 000 of them, or more than 100 000 for all such
+plans together since the node started (`config :hotcode, plan_new_atoms: [per_plan:, per_boot:]`).
+Atoms that already exist cost nothing, so planning the same patch again is free. A plan signed by
+the threshold, a preflight and a deploy are not limited: their signers can deploy the code anyway.
 
 ### The module policy limits the blast radius
 
@@ -235,6 +250,9 @@ cluster on purpose and then disappears is no worse than what they can already do
 and signing a rollback. What is new is timing: the undo happens when the conditions hold, not
 when a person decides. Operators who do not want that keep the default mode (`:report`) or
 `:converge`: the field is then inert, and the node refuses the undo (`:auto_rollback_disabled`).
+In `mode: :spread` the deadman does not run; the field acts only for a release whose statement
+also carries a rollout policy, when its spread halts (see below), and the node refuses the undo
+of any other release (`:no_rollout_policy`).
 
 **Inside the cluster** the coordinator calls the other nodes over distribution, so the Erlang
 cookie is the trust boundary, as for a roll. A cookie holder can already `:erpc` anything; the
@@ -267,19 +285,32 @@ their role, their region): that table is NOT trusted for what a node loads.
 * **accelerate** a release the signers approved for this audience: by claiming to be a spreader
   before the canaries passed, it lets pending nodes pull a release that is genuinely signed, with
   a policy, and verified by each of them. It cannot change the policy itself (it is signed);
-* **stop** a spread: by claiming a halt or failures. Nodes then do nothing more; with
-  `auto_rollback` in the release, the undo still needs a majority, the roll lock on every node
-  involved, and each node's own check that the release is on top and carries the policy.
+* **stop** a spread: by claiming a halt or failures, or by reporting a policy for the release
+  that differs from what the other nodes report (the nodes halt the release, `{:policy_conflict,
+  nodes}`). Nodes then do nothing more; with `auto_rollback` in the release, the undo still needs
+  a majority, the roll lock on every node involved, and each node's own check that the release is
+  on top and carries the policy.
 
 * **push** to a node that asked for a push: the node accepts only the release it would pull right
   now, verifies the bytes like any deploy (the policy and the expected `{version, seq}` included),
   and a refused push does not even make it `:failed` (tested with a patch signed by an unknown
   key, an unsigned one, one for another audience, and one that is not the release named).
 
-**What it cannot do:** make any node load code the signers did not sign for that node; add,
-remove or widen a policy; bypass the kill switch or the failure lockout of another node; resume
-a halted release (a node clears its halt only for a resume it verified itself: threshold,
-audience, expiry, bound to the release, and its `seq` above the last resume that node applied).
+**What it cannot do:** make any node load code the signers did not sign for that node; bypass
+the kill switch or the failure lockout of another node; resume a halted release (a node clears
+its halt only for a resume it verified itself: threshold, audience, expiry, bound to the release,
+and its `seq` above the last resume that node applied, a number kept across a restart of the
+spread process); keep a release halted past a resume by claiming a later one (once a node has
+verified a resume, only failures and halts said under that resume count).
+
+**What it can do to the policy.** A node that runs the release decides with the policy of its own
+stack entry, which its loader verified; a promote it needs (`require_promote`), its `fanout`, its
+soak and its halt threshold come from there. A pending node, which has not verified the release
+yet, reads the policy from the rows of the nodes that report it, and halts the release when they
+disagree. So a forged row can widen what a pending node reads (its cap, `max_unavailable_pct`,
+the region order) only while no honest node reports the release, that is before the first
+honest canary runs it; and even then every pull is verified as above, and the first honest node
+that runs it makes the disagreement visible and halts the spread.
 
 **A signed resume** carries the same weight as a deploy: the signers decide that a halted release
 goes on. It cannot resurrect a release whose undo started (both take the roll lock on every
@@ -326,24 +357,51 @@ its body:
    stateless token: random bytes, an expiry and an HMAC under a secret generated at node
    boot. Issuing one stores nothing, so flooding it can neither exhaust memory nor evict an
    operator's challenge.
-2. The client signs `method`, `path`, the body's **length and SHA-256** and the challenge
+2. The client signs `method`, `path` (with its query), the body's **length and SHA-256**, the
+   challenge and the **authority** it sent the request to (`host:port` as written in its URL)
    with its private key.
-3. The server checks a trusted key, a live challenge and the signature **using the claimed
-   length and hash**, consumes the challenge, and only then reads the body, which must match
-   what was signed.
+3. The server checks a trusted key, a live challenge, the authority (when `public_urls` is set,
+   see below) and the signature **using the claimed length and hash**, consumes the challenge,
+   and only then reads the body, which must match what was signed.
 
 Consequences: without a trusted key nothing is ever buffered; a captured request cannot be
-replayed and cannot be aimed at another node (its secret differs); no clocks are involved;
-and every failure produces an identical `401`.
+replayed (the challenge is used up), and a captured challenge is worthless on any other node
+(its secret differs); no clocks are involved; and every failure produces an identical `401`.
+
+**A request aimed at one node, relayed to another.** The client cannot tell which node issued
+the challenge it signs: a hostile node listed as a fleet target can fetch a challenge from
+another node, hand it to the operator's client as its own, and forward the signed request there.
+That is what the authority in the signature is for. Set `public_urls` on every node to the URLs
+operators and CI use to reach it:
+
+```elixir
+config :hotcode, public_urls: ["https://node-a.internal:4747", "https://10.0.0.5:4747"]
+```
+
+A node with `public_urls` refuses a request signed for any other address, so the relayed request
+is refused (`401`). A node without it accepts any address, and the relay works against it: the
+hostile target can then read that node's `/manifest` and `/status`, and pass on the operator's
+`/deploy` (only of an envelope the signers signed, which that node verifies like any other) and
+`/rollback` (a signed rollback) to it. It still cannot deploy anything the signers did not sign.
+
+The client never follows a redirect (a `3xx` answer is an error), so a target cannot send the
+signed headers or the patch elsewhere, and on OTP 27 and later it reads at most 8 MB of an answer
+(64 MB for `/manifest`); an answer without a length, ended by closing the connection, and any
+answer on OTP 26 (whose `:httpc` has no such limit), is bounded by the request's timeout only. It prints a warning when a target is plain `http://` off loopback.
 
 Plain HTTP is refused off loopback. The client always verifies TLS certificates (trust a
 private CA with `--cacert ca.pem` or `HOTCODE_CACERT`, or `cacertfile:` in `Hotcode.Client.new/2`).
 
+A locked node (the kill switch) answers `423` to an authenticated request; anyone else gets the
+same `401` as for every other failure, and learns nothing about the lock.
+
 A tunnel or reverse proxy in front of the node changes none of this: the signature covers the
-method, the path, the body's hash and a challenge only the node can issue, so a proxy can read
-a request but cannot alter or replay it. What it does change is who sees the traffic in clear:
-with TLS ending at the proxy (a Cloudflare tunnel, a load balancer), the proxy's operator sees the
-patch. Keep the proxy-to-node hop on the same host (loopback) or on TLS. Setups:
+method, the path, the authority, the body's hash and a challenge only the node can issue, so a
+proxy can read a request but cannot alter or replay it. With a proxy, list the URL operators use
+(the proxy's) in `public_urls`: the node checks the authority the client signed, not the `Host`
+header it receives. What a proxy does change is who sees the traffic in clear: with TLS ending
+at the proxy (a Cloudflare tunnel, a load balancer), the proxy's operator sees the patch. Keep
+the proxy-to-node hop on the same host (loopback) or on TLS. Setups:
 [Reaching the node](getting-started.md#reaching-the-node).
 
 ## Brakes
@@ -353,15 +411,20 @@ patch. Keep the proxy-to-node hop on the same host (loopback) or on TLS. Setups:
 * **Failure lockout.** Five rejected *envelopes* in a minute lock deploys for five minutes.
   Rejections that reach this point already carry a valid request signature (or came over
   distribution), so only key or cookie holders can trigger it. Anonymous traffic never counts,
-  so strangers cannot lock operators out. A signed rollback still works during a lockout.
+  so strangers cannot lock operators out. What counts: every refusal of the verification of a
+  deploy, a plan (which needs one signature), a preflight, a signed promote or a signed resume
+  (signatures, audience, expiry, replay, hash, archive, manifest, beams, module policy), not
+  operational refusals (a base that moved, `requires`, a hook's veto, lingering old code). During
+  a lockout deploys, plans, promotes and resumes are refused; a signed rollback still works.
 * **Self-lock.** If an undo cannot be completed or a crash cannot be recovered from, the
   node locks itself until an operator has inspected it.
 
 ## Audit
 
 Every attempt, accepted or refused, goes to three places: `Logger` (at `:notice`), telemetry
-(`[:hotcode, :audit]`) and an append-only JSON-lines `audit.log` in `store_dir`. Unauthenticated
-request noise goes to Logger and telemetry only, so nobody can flood the file. Alert on
+(`[:hotcode, :audit]`) and an append-only JSON-lines `audit.log` in `store_dir`; that includes
+signed promotes and resumes, and their refusals. Unauthenticated request noise (a `401`) goes to
+telemetry and to Logger at `:debug` only, so nobody can flood the file or the log. Alert on
 `rejected`, `lockout`, `node_locked`, `deploy_crashed`, `persist_failed` and
 `app_restore_degraded`.
 
@@ -410,6 +473,7 @@ convergence never stretches what the signers authorized past their deadline.
 - [ ] `trusted_keys`, `audience` and a narrow `allowed_prefixes` set
 - [ ] `threshold: 2` in production
 - [ ] the HTTP endpoint behind TLS (or loopback behind your own proxy), not plain HTTP
+- [ ] `public_urls` set on every node to the URLs operators and CI use to reach it
 - [ ] `store_dir` set, owned by the service user, mode `0700`, on durable storage
 - [ ] the distribution cookie secret, distribution not exposed, ideally TLS distribution
 - [ ] alerting on audit events `rejected`, `lockout`, `node_locked`, `deploy_crashed`

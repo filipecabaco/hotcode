@@ -16,6 +16,10 @@ Hotcode.Rollout.deploy_cluster(signed_envelope)
 (`mix hotcode.deploy` calls this on the node it talks to; every node that runs Hotcode and is
 connected to it is a target. Tooling nodes, a remote shell or an observer, are not.)
 
+0. **Wait for old code** (only with `--wait-for-old-code` or `config :hotcode, wait_for_old_code:`).
+   Every node verifies the envelope (signatures, audience, expiry, replay counter, module policy)
+   and then waits for processes on the code it replaces to end. An envelope that does not verify
+   makes no node wait. The wait comes before the roll lock below is taken, so it holds nothing.
 1. **Preflight.** Every node is asked, one by one, whether it would accept the patch *right now*
    (`Hotcode.Loader.preflight_binary/1`). That runs every check a deploy runs, the signature
    threshold, audience, expiry, replay counter, base code, `requires`, module policy and the
@@ -333,6 +337,7 @@ It acts only in `mode: :auto`:
 | `:report` (default) | yes | no | no |
 | `:converge` | yes | yes | no |
 | `:auto` | yes | yes | yes, for releases whose statement carries `auto_rollback` |
+| `:spread` | yes | yes, releases without a rollout policy | no deadman; only the undo of a halted spread, for a release whose statement carries both a rollout policy and `auto_rollback` |
 
 ```elixir
 config :hotcode,
@@ -402,7 +407,9 @@ For a large cluster, a roll driven by one node is slow and needs someone watchin
 only (`hotcode push r.hcp TARGET --canary 2`); they soak and promote themselves, and every other
 node pulls the release from a node that has it, region by region, at most a capped share of a
 region at a time, verifying it itself. Too many failures halt it, and a release that also carries
-`auto_rollback` is then undone with the deadman's rails. The version table can be kept in a
+`auto_rollback` is then undone with the deadman's rails. A node that runs the release decides with
+the policy of its own stack entry, which its loader verified; nodes that report different
+policies for the same release halt it (`{:policy_conflict, nodes}`). The version table can be kept in a
 `:syn` scope (`members_backend: :syn`) instead of probing every node. Everything above about
 message formats applies with more force: the mixed window lasts the whole spread, across
 regions. [Rolling out to a large cluster](epidemic-rollout.md) has the roles, the policy, the

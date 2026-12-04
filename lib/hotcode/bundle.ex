@@ -37,7 +37,8 @@ defmodule Hotcode.Bundle do
         }
 
   @doc """
-  Packs `[{module, beam_binary}]`. Options: `:removed` (modules to delete on the target) and
+  Packs `[{module, beam_binary}]`. Options: `:removed` (modules, or full module names such as
+  `"Elixir.MyApp.Old"`, to delete on the target) and
   `:apps` (`%{module => app_name}`: which OTP application owns each module, so the node can
   attribute modules that are not in its `.app` files, and a later patch can remove them) and
   `:versions` (`%{app_name => version}`: the version of every application the patch changes
@@ -50,7 +51,7 @@ defmodule Hotcode.Bundle do
       "otp" => System.otp_release(),
       "elixir" => System.version(),
       "mix_env" => mix_env(),
-      "removed" => opts |> Keyword.get(:removed, []) |> Enum.map(&Atom.to_string/1),
+      "removed" => opts |> Keyword.get(:removed, []) |> Enum.map(&to_string/1),
       "apps" =>
         opts
         |> Keyword.get(:apps, %{})
@@ -64,29 +65,18 @@ defmodule Hotcode.Bundle do
     }
 
     files =
-      [{~c"manifest.json", Hotcode.JSON.encode!(manifest)}] ++
-        for {m, bin} <- entries, do: {~c"ebin/#{m}.beam", bin}
+      [{"manifest.json", Hotcode.JSON.encode!(manifest)}] ++
+        for {m, bin} <- entries, do: {"ebin/#{m}.beam", bin}
 
-    tmp = Path.join(System.tmp_dir!(), "hotcode_#{System.unique_integer([:positive])}.tgz")
-
-    try do
-      create_tar(tmp, files)
-    after
-      remove_tmp(tmp)
-    end
+    pack(files)
   end
 
-  # The path is a fresh name `build/3` makes under the system temp directory.
-  # sobelow_skip ["Traversal.FileModule"]
-  defp create_tar(tmp, files) do
-    with :ok <- :erl_tar.create(String.to_charlist(tmp), files, [:compressed]) do
-      {:ok, File.read!(tmp)}
-    end
+  # a module name `Hotcode.Archive` does not accept (characters, length) cannot travel
+  defp pack(files) do
+    {:ok, Hotcode.Archive.pack(files)}
+  rescue
+    e in ArgumentError -> {:error, {:cannot_pack, Exception.message(e)}}
   end
-
-  # The path is a fresh name `build/3` makes under the system temp directory.
-  # sobelow_skip ["Traversal.FileModule"]
-  defp remove_tmp(tmp), do: File.rm(tmp)
 
   @doc "Packs every `*.beam` in `dir`."
   # The directory is the caller's own build output (`mix hotcode.build`, tests).
@@ -116,6 +106,9 @@ defmodule Hotcode.Bundle do
   def unpack(binary) do
     with {:ok, files} <- extract(binary),
          {:ok, manifest} <- manifest(files),
+         # the names first: a beam is only parsed (`Hotcode.Hash.code/1`) once the manifest
+         # lists exactly the beams the archive holds
+         :ok <- same_names(manifest, files),
          {:ok, modules} <- beams(files),
          :ok <- check(manifest, modules) do
       {:ok,
@@ -175,9 +168,17 @@ defmodule Hotcode.Bundle do
 
   defp manifest(_), do: {:error, :missing_manifest}
 
+  defp same_names(manifest, files) do
+    listed = for {name, _} <- manifest["modules"], into: MapSet.new(), do: "#{name}.beam"
+    held = for {"ebin/" <> name, _} <- files, into: MapSet.new(), do: name
+    if MapSet.equal?(listed, held), do: :ok, else: {:error, :manifest_mismatch}
+  end
+
+  # Only an uncompressed beam (`FOR1`): `:beam_lib` inflates a gzip-compressed one without any
+  # limit, and a bundle never carries one.
   defp beams(files) do
     Enum.reduce_while(files, {:ok, %{}}, fn
-      {"ebin/" <> name, bin}, {:ok, acc} ->
+      {"ebin/" <> name, <<"FOR1", _::binary>> = bin}, {:ok, acc} ->
         with {:ok, {mod, md5}} <- :beam_lib.md5(bin),
              true <- name == "#{mod}.beam" do
           entry = %{md5: Base.encode16(md5), hash: Hotcode.Hash.code(bin), binary: bin}
@@ -185,6 +186,9 @@ defmodule Hotcode.Bundle do
         else
           _ -> {:halt, {:error, {:bad_beam, name}}}
         end
+
+      {"ebin/" <> name, _}, _acc ->
+        {:halt, {:error, {:bad_beam, name}}}
 
       _, acc ->
         {:cont, acc}

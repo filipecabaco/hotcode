@@ -86,17 +86,29 @@ defmodule Hotcode.Fleet.HTTP do
     profile = Client.profile()
     request = {String.to_charlist(url), Client.host_header(url)}
 
-    case :httpc.request(:get, request, http_opts(url, ctx), [], profile) do
+    # the body is not used: at most 1 MB of it is read
+    case :httpc.request(
+           :get,
+           request,
+           http_opts(url, ctx),
+           Client.request_opts(1_048_576),
+           profile
+         ) do
       {:ok, {{_, status, _}, _, _}} when status in 200..299 -> :ok
       {:ok, {{_, status, _}, _, _}} -> {:error, {:http_status, status}}
       {:error, reason} -> {:error, {:request_failed, reason}}
     end
   end
 
+  # a redirect is an answer, not a place to go: a 3xx fails the check
   defp http_opts("https" <> _, ctx),
-    do: [timeout: 5_000, ssl: [verify: :verify_peer, depth: 3] ++ trust(ctx[:cacertfile])]
+    do: [
+      timeout: 5_000,
+      autoredirect: false,
+      ssl: [verify: :verify_peer, depth: 3] ++ trust(ctx[:cacertfile])
+    ]
 
-  defp http_opts(_url, _ctx), do: [timeout: 5_000]
+  defp http_opts(_url, _ctx), do: [timeout: 5_000, autoredirect: false]
 
   defp trust(none) when none in [nil, false], do: [cacerts: :public_key.cacerts_get()]
   defp trust(cacertfile), do: [cacertfile: String.to_charlist(cacertfile)]

@@ -16,22 +16,80 @@ defmodule Hotcode.Client do
   @call_ms 120_000
   @roll_ms 900_000
 
+  # The largest response body read from a node: JSON answers are small; `/manifest` lists every
+  # module of the release (about 100 bytes each), so it gets more room.
+  @max_body 8 * 1024 * 1024
+  @max_manifest_body 64 * 1024 * 1024
+
   defstruct [:transport, :target, :key, :cacertfile]
 
   def new(target, opts \\ [])
 
   # `:cacertfile` pins the CA for https (private CAs, tests); default is the system store.
-  def new("http" <> _ = url, opts),
-    do: %__MODULE__{
+  def new("http" <> _ = url, opts) do
+    target = String.trim_trailing(url, "/")
+    warn_plain_http(target)
+
+    %__MODULE__{
       transport: :http,
-      target: String.trim_trailing(url, "/"),
+      target: target,
       key: Keyword.fetch!(opts, :key),
       cacertfile: opts[:cacertfile]
     }
+  end
 
   def new(node, _opts) when is_atom(node), do: %__MODULE__{transport: :node, target: node}
 
-  def manifest(%{transport: :http} = c), do: http(c, :get, "/manifest")
+  @doc """
+  The authority (`host:port`, lower case, the port always written, an IPv6 address in brackets)
+  of a URL, as a request to it signs it. A node with `config :hotcode, public_urls: [...]`
+  accepts only requests signed for one of its own URLs (`Hotcode.Server`).
+  """
+  @spec authority(String.t()) :: String.t() | nil
+  def authority(url) do
+    case URI.parse(url) do
+      %URI{host: host, port: port} when is_binary(host) and host != "" and is_integer(port) ->
+        "#{bracketed(String.downcase(host))}:#{port}"
+
+      _ ->
+        nil
+    end
+  end
+
+  defp bracketed(host), do: if(String.contains?(host, ":"), do: "[#{host}]", else: host)
+
+  # Plain HTTP off loopback sends the patch, and every signed request, in clear text: allowed
+  # (a node behind its own TLS-terminating proxy on the same host), but said once per target.
+  defp warn_plain_http("http://" <> _ = url) do
+    host = URI.parse(url).host || ""
+
+    if not loopback?(host) and :persistent_term.get({__MODULE__, :warned, url}, false) == false do
+      :persistent_term.put({__MODULE__, :warned, url}, true)
+
+      IO.puts(
+        :stderr,
+        "warning: #{url} is plain HTTP on a non-loopback address: the requests and the patch " <>
+          "cross the network in clear text. Use https://"
+      )
+    end
+
+    :ok
+  end
+
+  defp warn_plain_http(_url), do: :ok
+
+  defp loopback?(host) do
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, {127, _, _, _}} -> true
+      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
+      {:ok, _other} -> false
+      {:error, _} -> String.downcase(host) == "localhost"
+    end
+  end
+
+  def manifest(%{transport: :http} = c),
+    do: http(c, :get, "/manifest", "", @call_ms, @max_manifest_body)
+
   def manifest(%{transport: :node} = c), do: rpc(c, Hotcode.Manifest, :local, [])
 
   @doc """
@@ -136,21 +194,27 @@ defmodule Hotcode.Client do
       {:error, {:request_failed, {:remote_exception, reason}}}
   end
 
-  defp http(c, method, path, body \\ "", timeout \\ @call_ms) do
+  # Each request is signed over a fresh challenge the target hands out, and over the target's
+  # authority (`host:port` as this client addresses it): a target that relays the request to
+  # another node gets it refused there when that node knows its own URLs (`public_urls`).
+  defp http(c, method, path, body \\ "", timeout \\ @call_ms, max_body \\ @max_body) do
     profile = profile()
-    # each request is signed over a fresh challenge issued by this very node
-    with {:ok, %{"nonce" => nonce}} <- challenge(c, profile) do
-      {fp, sig, len, sha} = Hotcode.Trust.sign_request(c.key, nonce, method, path, body)
+    authority = authority(c.target)
+
+    with {:ok, nonce} <- challenge(c, profile) do
+      {fp, sig, len, sha} =
+        Hotcode.Trust.sign_request(c.key, nonce, method, path, body, authority)
 
       headers = [
         {~c"x-hotcode-key", String.to_charlist(fp)},
         {~c"x-hotcode-sig", String.to_charlist(sig)},
         {~c"x-hotcode-nonce", String.to_charlist(nonce)},
+        {~c"x-hotcode-authority", String.to_charlist(authority)},
         {~c"x-hotcode-length", String.to_charlist(Integer.to_string(len))},
         {~c"x-hotcode-body-sha256", String.to_charlist(sha)}
       ]
 
-      send_signed(c, method, path, body, headers, timeout, profile)
+      send_signed(c, {method, path, body, headers}, {timeout, max_body}, profile)
     end
   end
 
@@ -192,16 +256,19 @@ defmodule Hotcode.Client do
            :get,
            {String.to_charlist(c.target <> "/challenge"), host_header(c.target)},
            http_opts(c),
-           [],
+           request_opts(64 * 1024),
            profile
          ) do
-      {:ok, {{_, 200, _}, _, resp}} -> {:ok, Hotcode.JSON.decode!(to_string(resp))}
+      {:ok, {{_, 200, _}, _, resp}} -> challenge_body(Hotcode.JSON.decode(resp))
       {:ok, {{_, status, _}, _, _}} -> {:error, {status, :no_challenge}}
       {:error, reason} -> {:error, {:request_failed, reason}}
     end
   end
 
-  defp send_signed(c, method, path, body, headers, timeout, profile) do
+  defp challenge_body({:ok, %{"nonce" => nonce}}) when is_binary(nonce), do: {:ok, nonce}
+  defp challenge_body(_other), do: {:error, {200, :no_challenge}}
+
+  defp send_signed(c, {method, path, body, headers}, {timeout, max_body}, profile) do
     url = String.to_charlist(c.target <> path)
 
     headers = host_header(c.target) ++ headers
@@ -211,19 +278,19 @@ defmodule Hotcode.Client do
         do: {url, headers},
         else: {url, headers, ~c"application/octet-stream", body}
 
-    case :httpc.request(method, request, http_opts(c, timeout), [], profile) do
-      {:ok, {{_, status, _}, _, resp}} when status < 300 ->
-        {:ok, Hotcode.JSON.decode!(to_string(resp))}
-
-      {:ok, {{_, status, _}, _, resp}} ->
-        {:error, {status, decode(resp)}}
-
-      {:error, reason} ->
-        {:error, {:request_failed, reason}}
+    case :httpc.request(method, request, http_opts(c, timeout), request_opts(max_body), profile) do
+      {:ok, {{_, status, _}, _, resp}} when status < 300 -> answer(Hotcode.JSON.decode(resp))
+      {:ok, {{_, status, _}, _, _resp}} when status < 400 -> {:error, {status, :redirect_refused}}
+      {:ok, {{_, status, _}, _, resp}} -> {:error, {status, decode(resp)}}
+      {:error, reason} -> {:error, {:request_failed, reason}}
     end
   end
 
-  # certificates are always verified for https targets
+  defp answer({:ok, decoded}), do: {:ok, decoded}
+  defp answer(_not_json), do: {:error, {:request_failed, :bad_response}}
+
+  # Certificates are always verified for https targets. A redirect is never followed: it would
+  # send the signed request (or the patch) to whatever the answer names; a 3xx is an error.
   defp http_opts(c, timeout \\ @call_ms)
 
   defp http_opts(%{target: "https" <> _} = c, timeout) do
@@ -232,10 +299,24 @@ defmodule Hotcode.Client do
         do: [cacertfile: String.to_charlist(c.cacertfile)],
         else: [cacerts: :public_key.cacerts_get()]
 
-    [timeout: timeout, ssl: [verify: :verify_peer, depth: 3] ++ trust]
+    [timeout: timeout, autoredirect: false, ssl: [verify: :verify_peer, depth: 3] ++ trust]
   end
 
-  defp http_opts(_, timeout), do: [timeout: timeout]
+  defp http_opts(_, timeout), do: [timeout: timeout, autoredirect: false]
+
+  @doc false
+  # `:httpc` options shared by every Hotcode request: the body as a binary, at most `max` bytes
+  # (a larger one is `{:error, {:request_failed, :body_too_big}}`). The cap applies to a body
+  # that announces its length or is chunked; one delimited only by the connection closing is
+  # bounded by the request's timeout. `:httpc` has the option from OTP 27 on (OTP 26 ignores it
+  # and logs that it did): there, only the timeout bounds an answer.
+  def request_opts(max) do
+    if body_cap?(),
+      do: [body_format: :binary, max_body_size: max],
+      else: [body_format: :binary]
+  end
+
+  defp body_cap?, do: List.to_integer(:erlang.system_info(:otp_release)) >= 27
 
   defp decode(resp) do
     case Hotcode.JSON.decode(to_string(resp)) do

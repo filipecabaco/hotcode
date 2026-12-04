@@ -308,7 +308,10 @@ https://10.0.2.7:4747 region=us-east health=https://10.0.2.7/healthz
 
 `--targets -` reads the list from standard input, `--targets-cmd CMD` from a command's output
 (see the recipes below), `--target URL[=REGION]` (repeatable) from the command line; they
-combine. What happens:
+combine. One `--target` value is one target: a value with whitespace or a control character
+(a CI variable holding a newline) is refused. `--targets-cmd` runs without `HOTCODE_KEY`,
+`HOTCODE_COOKIE`, `RELEASE_COOKIE` and the variables named by `--key env:NAME` and
+`--cookie env:NAME` in its environment. What happens:
 
 1. **Survey.** Each target is asked its status and a dry run, `--max-parallel` at a time. One
    already on the release (in its history) is `skipped`: running the same command again after an
@@ -327,7 +330,9 @@ combine. What happens:
    rollback signed by the same `--key`s. When one key is below the threshold, sign a rollback in
    advance and pass it: `mix hotcode.rollback https://node-1:4747 --key a.key --out rb.hcp`,
    `hotcode sign rb.hcp --key b.key`, then `--rollback-file rb.hcp` (the nodes share the
-   audience, and a rollback names only the version it undoes; mind its expiry). `--no-rollback`
+   audience, and a rollback names only the version it undoes; mind its expiry). The file is
+   checked before anything is deployed: it must be a rollback of this release's version and
+   audience that does not expire before `--soak` has passed (exit 2 otherwise). `--no-rollback`
    leaves the done targets on the release. A target whose request timed out is `unknown`: it may
    still finish, so it is not rolled back blindly and is listed under `needs_attention`. A target
    whose own `health_check` failed has already undone its deploy itself.

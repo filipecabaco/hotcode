@@ -201,16 +201,30 @@ defmodule Hotcode.Shadow do
   defp rename_literals(<<0::32, table::binary>>, real, shadow),
     do: <<0::32, rename_literal_table(table, real, shadow)::binary>>
 
-  # The literal table of a beam from a bundle whose signatures were already checked, and which
-  # was itself read through the size-capped `Hotcode.Archive`.
-  # sobelow_skip ["DOS.Decompression"]
+  # The archive cap does not bound what a zlib stream inflates to, so the table is inflated in
+  # bounded steps, up to @max_literals bytes (a beam whose literals are larger is not shadowed;
+  # it is checked after loading instead, as for any module without a shadow).
+  @max_literals 16 * 1024 * 1024
+
+  defp rename_literals(<<size::32, _::binary>>, _real, _shadow) when size > @max_literals,
+    do: raise(ArgumentError, "literal table larger than #{@max_literals} bytes")
+
   defp rename_literals(<<_size::32, compressed::binary>>, real, shadow) do
-    table = compressed |> :zlib.uncompress() |> rename_literal_table(real, shadow)
-    <<byte_size(table)::32, :zlib.compress(table)::binary>>
+    case Hotcode.Archive.inflate_zlib(compressed, @max_literals) do
+      {:ok, table} ->
+        table = rename_literal_table(table, real, shadow)
+        <<byte_size(table)::32, :zlib.compress(table)::binary>>
+
+      {:error, reason} ->
+        raise ArgumentError, "literal table: #{inspect(reason)}"
+    end
   end
 
-  # The literals of a beam from a bundle whose signatures were already checked; `:safe` cannot be
-  # used because a literal may hold atoms that do not exist yet.
+  # Literals are decoded without `:safe` because a literal may name atoms that do not exist yet,
+  # and loading the module creates them anyway. A shadow is only made during a deploy
+  # (`Hotcode.Loader` checks tables, versioned state and structs before loading), which runs after
+  # `Hotcode.Trust.verify/2` accepted the full signature threshold; never in a `:plan`, which needs
+  # one signature. The table was inflated within @max_literals bytes.
   # sobelow_skip ["Misc.BinToTerm"]
   defp rename_literal_table(<<count::32, rest::binary>>, real, shadow) do
     {terms, <<>>} =

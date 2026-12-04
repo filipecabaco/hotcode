@@ -207,8 +207,22 @@ defmodule Hotcode.Envelope do
 
   defp describe_auto_rollback(other), do: %{after_ms: other, attempts: nil}
 
+  @default_max_bytes 64 * 1024 * 1024
+
+  @doc """
+  The largest envelope `unpack/1` reads, in bytes: `config :hotcode, max_envelope_bytes:`
+  (default 64 MB).
+  """
+  def max_bytes, do: Application.get_env(:hotcode, :max_envelope_bytes, @default_max_bytes)
+
   @doc false
-  def unpack(binary) do
+  # Every reader of an envelope goes through here, so the size cap applies before anything is
+  # inflated, whoever the caller is (verification, the store, `describe` on a signer's machine).
+  def unpack(binary) when is_binary(binary) do
+    if byte_size(binary) > max_bytes(), do: {:error, :too_large}, else: do_unpack(binary)
+  end
+
+  defp do_unpack(binary) do
     with {:ok, files} <- Hotcode.Archive.extract(binary),
          %{"statement.json" => statement, "signatures.json" => sigs} <- files,
          {:ok, sigs} when is_list(sigs) <- Hotcode.JSON.decode(sigs) do
@@ -291,20 +305,11 @@ defmodule Hotcode.Envelope do
   @doc false
   def signed_message(statement_bytes), do: @sign_prefix <> statement_bytes
 
-  # The path is a fresh name this function makes under the system temp directory.
-  # sobelow_skip ["Traversal.FileModule"]
   defp pack(bundle, statement, sigs) do
-    tmp = Path.join(System.tmp_dir!(), "hotcode_env_#{System.unique_integer([:positive])}.hcp")
-
     files =
-      if(bundle, do: [{~c"bundle.tgz", bundle}], else: []) ++
-        [{~c"statement.json", statement}, {~c"signatures.json", Hotcode.JSON.encode!(sigs)}]
+      if(bundle, do: [{"bundle.tgz", bundle}], else: []) ++
+        [{"statement.json", statement}, {"signatures.json", Hotcode.JSON.encode!(sigs)}]
 
-    try do
-      :ok = :erl_tar.create(String.to_charlist(tmp), files, [:compressed])
-      File.read!(tmp)
-    after
-      File.rm(tmp)
-    end
+    Hotcode.Archive.pack(files)
   end
 end

@@ -100,36 +100,38 @@ defmodule Hotcode.Trust do
 
   @doc """
   Header values `{fingerprint, signature_b64, body_length, body_sha256}` for a request
-  bound to `nonce`, a challenge issued by THE node being called
-  (`Hotcode.Guard.issue_nonce/0`). The signature covers the body's length and hash, so
+  bound to `nonce`, a challenge handed out by the node being called
+  (`Hotcode.Guard.issue_nonce/0`), and to `authority`, the `host:port` the client addresses
+  (`Hotcode.Client.authority/1`). The signature covers the body's length and hash, so
   the server can check it BEFORE reading the body: a caller without a trusted key never
-  makes the node buffer anything. Only that node can have issued the nonce and it is
-  used up on first use, so the request cannot be replayed or aimed at another node.
+  makes the node buffer anything. The nonce is used up on first use, so the request cannot be
+  replayed.
+
+  The client cannot tell which node issued a nonce. A target that relays the request (and a
+  nonce it fetched from another node) to that other node is stopped by the authority: a node
+  with `config :hotcode, public_urls: [...]` refuses a request signed for any other address. A
+  node without `public_urls` accepts any authority, and such a relay works against it.
   """
-  def sign_request(private_key, nonce, method, path, body) do
+  def sign_request(private_key, nonce, method, path, body, authority) do
     len = byte_size(body)
     sha = Hotcode.Hash.sha256(body)
-
-    sig =
-      :crypto.sign(:eddsa, :none, request_message(nonce, method, path, len, sha), [
-        private_key,
-        :ed25519
-      ])
+    message = request_message({nonce, authority}, method, path, len, sha)
+    sig = :crypto.sign(:eddsa, :none, message, [private_key, :ed25519])
 
     {fingerprint(public_from_private(private_key)), Base.encode64(sig), len, sha}
   end
 
-  @doc "Verifies the signature over the CLAIMED body length and hash, then uses the nonce up."
-  def verify_request(fp, sig_b64, nonce, method, path, len, sha) do
+  @doc """
+  Verifies the signature over the CLAIMED body length and hash and the claimed `authority`,
+  then uses the nonce up. Whether the authority is one of this node's is the caller's check
+  (`Hotcode.Server`).
+  """
+  def verify_request(fp, sig_b64, {nonce, authority}, method, path, len, sha) do
     with {:ok, {pub, name}} <- Map.fetch(trusted_keys(), fp) |> tag(:unknown_key),
          {:ok, sig} <- Base.decode64(sig_b64 || ""),
-         true <-
-           (is_binary(nonce) and is_integer(len) and is_binary(sha)) or {:error, :bad_request},
-         true <-
-           :crypto.verify(:eddsa, :none, request_message(nonce, method, path, len, sha), sig, [
-             pub,
-             :ed25519
-           ]) or {:error, :bad_signature},
+         true <- request_fields?(nonce, authority, len, sha) or {:error, :bad_request},
+         message = request_message({nonce, authority}, method, path, len, sha),
+         true <- :crypto.verify(:eddsa, :none, message, sig, [pub, :ed25519]) or bad_signature(),
          :ok <- Hotcode.Guard.consume_nonce(nonce) do
       {:ok, name || fp}
     else
@@ -138,8 +140,17 @@ defmodule Hotcode.Trust do
     end
   end
 
-  defp request_message(nonce, method, path, len, sha),
-    do: "hotcode-v1-req\n#{nonce}\n#{String.upcase(to_string(method))}\n#{path}\n#{len}\n#{sha}"
+  defp request_fields?(nonce, authority, len, sha) do
+    strings? = is_binary(nonce) and is_binary(authority) and is_binary(sha)
+    strings? and is_integer(len)
+  end
+
+  defp bad_signature, do: {:error, :bad_signature}
+
+  defp request_message({nonce, authority}, method, path, len, sha) do
+    method = String.upcase(to_string(method))
+    "hotcode-v2-req\n#{nonce}\n#{authority}\n#{method}\n#{path}\n#{len}\n#{sha}"
+  end
 
   defp tag(:error, reason), do: {:error, reason}
   defp tag({:ok, v}, _), do: {:ok, v}
@@ -268,6 +279,89 @@ defmodule Hotcode.Trust do
   defp check_size(bin) when byte_size(bin) <= @max_envelope, do: :ok
   defp check_size(_), do: {:error, :too_large}
 
+  @doc false
+  # How many atoms the beams of `bundle` name that this VM does not have yet: `{:ok, count}`, or
+  # `{:error, {:bad_beam, module}}` for an atom table that does not read. Each beam's atom table
+  # (`AtU8`, or `Atom`) is read by hand and every name is only looked up: no atom is created.
+  # Reading the beams with `:beam_lib` (exports, attributes) creates EVERY atom of the table,
+  # and the atom table never shrinks.
+  @spec new_atoms(Hotcode.Bundle.t()) :: {:ok, non_neg_integer()} | {:error, term()}
+  def new_atoms(%{modules: modules}) do
+    Enum.reduce_while(modules, {:ok, 0}, fn {mod, %{binary: bin}}, {:ok, acc} ->
+      case beam_atom_names(bin) do
+        {:ok, names, encoding} ->
+          {:cont, {:ok, acc + Enum.count(names, &(not atom?(&1, encoding)))}}
+
+        :error ->
+          {:halt, {:error, {:bad_beam, mod}}}
+      end
+    end)
+  end
+
+  defp atom?(name, encoding) do
+    _ = :erlang.binary_to_existing_atom(name, encoding)
+    true
+  rescue
+    ArgumentError -> false
+  end
+
+  defp beam_atom_names(<<"FOR1", _size::32, "BEAM", chunks::binary>>), do: atom_chunk(chunks)
+  defp beam_atom_names(_bin), do: :error
+
+  defp atom_chunk(<<"AtU8", size::32, data::binary-size(size), _::binary>>),
+    do: atom_table(data, :utf8)
+
+  defp atom_chunk(<<"Atom", size::32, data::binary-size(size), _::binary>>),
+    do: atom_table(data, :latin1)
+
+  defp atom_chunk(<<_id::binary-4, size::32, rest::binary>>) do
+    skip = size + rem(4 - rem(size, 4), 4)
+
+    if skip <= byte_size(rest),
+      do: atom_chunk(binary_part(rest, skip, byte_size(rest) - skip)),
+      else: :error
+  end
+
+  defp atom_chunk(_rest), do: :error
+
+  # a negative count: the lengths are in the compact encoding (OTP 28 and later)
+  defp atom_table(<<count::signed-32, names::binary>>, :utf8) when count < 0,
+    do: long_names(names, [], :utf8)
+
+  defp atom_table(<<_count::32, names::binary>>, encoding), do: short_names(names, [], encoding)
+  defp atom_table(_data, _encoding), do: :error
+
+  defp short_names(<<>>, acc, encoding), do: {:ok, acc, encoding}
+
+  defp short_names(<<len, name::binary-size(len), rest::binary>>, acc, encoding),
+    do: short_names(rest, [name | acc], encoding)
+
+  defp short_names(_rest, _acc, _encoding), do: :error
+
+  defp long_names(<<>>, acc, encoding), do: {:ok, acc, encoding}
+
+  defp long_names(bin, acc, encoding) do
+    case compact_length(bin) do
+      {len, rest} when len <= byte_size(rest) ->
+        long_names(
+          binary_part(rest, len, byte_size(rest) - len),
+          [binary_part(rest, 0, len) | acc],
+          encoding
+        )
+
+      _ ->
+        :error
+    end
+  end
+
+  # the length of an atom in the compact term encoding of the BEAM file format (0..2047)
+  defp compact_length(<<n::4, 0::1, _tag::3, rest::binary>>), do: {n, rest}
+
+  defp compact_length(<<high::3, 0::1, 1::1, _tag::3, low, rest::binary>>),
+    do: {Bitwise.bor(Bitwise.bsl(high, 8), low), rest}
+
+  defp compact_length(_bin), do: :error
+
   @doc "Is this key fingerprint trusted? Cheap pre-check before reading a request body."
   def known_key?(fp), do: is_binary(fp) and Map.has_key?(trusted_keys(), fp)
 
@@ -287,26 +381,45 @@ defmodule Hotcode.Trust do
     end
   end
 
-  # a dry run only needs proof that a trusted person asked; a deploy needs the threshold
+  @max_signatures 64
+
+  @doc "The most entries a `signatures.json` may hold; above it the envelope is malformed."
+  def max_signatures, do: @max_signatures
+
+  # A dry run only needs proof that a trusted person asked; a deploy needs the threshold.
+  # The list comes from the sender: it is bounded before any signature is checked, and only the
+  # first entry naming each trusted key is verified, so its cost is at most one Ed25519
+  # verification per trusted key, whatever the list holds.
+  defp check_signatures(%{signatures: sigs}, _mode) when length(sigs) > @max_signatures,
+    do: {:error, {:bad_envelope, :too_many_signatures}}
+
   defp check_signatures(env, mode) do
     required = if mode == :plan, do: 1, else: threshold()
     keys = trusted_keys()
+    message = Hotcode.Envelope.signed_message(env.statement)
 
     signers =
-      for %{"fp" => fp, "sig" => sig} <- env.signatures,
-          is_binary(fp) and is_binary(sig),
-          {:ok, {pub, name}} <- [Map.fetch(keys, fp)],
+      for {fp, sig} <- first_per_key(env.signatures, keys),
+          {:ok, {pub, name}} = Map.fetch(keys, fp),
           {:ok, raw} <- [Base.decode64(sig)],
-          :crypto.verify(:eddsa, :none, Hotcode.Envelope.signed_message(env.statement), raw, [
-            pub,
-            :ed25519
-          ]),
+          :crypto.verify(:eddsa, :none, message, raw, [pub, :ed25519]),
           uniq: true,
           do: name || fp
 
     if length(signers) >= required,
       do: {:ok, signers},
       else: {:error, {:insufficient_signatures, %{valid: length(signers), required: required}}}
+  end
+
+  # [{fp, sig}]: the first well-formed entry of each trusted fingerprint, in list order
+  defp first_per_key(entries, keys) do
+    entries
+    |> Enum.flat_map(fn
+      %{"fp" => fp, "sig" => sig} when is_binary(fp) and is_binary(sig) -> [{fp, sig}]
+      _ -> []
+    end)
+    |> Enum.filter(fn {fp, _sig} -> Map.has_key?(keys, fp) end)
+    |> Enum.uniq_by(&elem(&1, 0))
   end
 
   # Types are validated here, once, so nothing downstream can crash on a field that

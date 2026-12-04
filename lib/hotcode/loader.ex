@@ -15,7 +15,7 @@ defmodule Hotcode.Loader do
        supervisor processes whose callback module changed, plus processes of
        configured `:carriers`, plus processes of configured `:hosts` (GenStage, gen_event, ...)
        whose hosted user module changed, plus (when a struct changes) processes running code under
-       `allowed_prefixes` whose state holds it, plus processes whose initial call is in a
+       `allowed_prefixes` that answer `:sys` and whose state holds it, plus processes whose initial call is in a
        changed module (a Phoenix channel or LiveView runs its module inside Phoenix's
        server), and `:sys.suspend` them. Messages queue, sockets stay open
     5. check on copies, before loading: the new modules are loaded under other names
@@ -80,7 +80,9 @@ defmodule Hotcode.Loader do
 
   @doc """
   Dry run of a SIGNED envelope: verifies it (one trusted signer is enough for a plan) and
-  returns what would change without changing anything.
+  returns what would change without changing anything. Below the threshold of signers, a plan
+  whose beams would create too many new atoms is refused (`{:too_many_atoms, count, limit}`,
+  `config :hotcode, plan_new_atoms:`).
 
   The plan is `%{version:, changed:, new:, removed:, restart:, processes:, findings:}`;
   each finding is `%{severity: :block | :warn | :info, module:, code:, message:}`.
@@ -153,11 +155,14 @@ defmodule Hotcode.Loader do
   release `version` applied by the signed statement `seq`, only if all of this holds on this
   node, and otherwise changes nothing:
 
-    * this node's own `convergence` mode is `:auto` (else `{:error, :auto_rollback_disabled}`);
+    * this node's own `convergence` mode is `:auto`, or `:spread` for the undo of a halted spread
+      (else `{:error, :auto_rollback_disabled}`);
     * no newer entry on the stack `requires` it (else `{:error, {:required_by, versions}}`);
     * it is on top of the stack (else `{:error, {:not_top, version, top}}`);
     * its stack entry carries the `auto_rollback` policy of its signed statement
       (else `{:error, :no_auto_rollback_policy}`);
+    * in `:spread` mode, it also carries a rollout policy: only such a release spreads, and the
+      deadman does not run in that mode (else `{:error, :no_rollout_policy}`);
     * the node is not locked (`{:error, :locked}`).
 
   A node where that release is not on the stack at all (already undone) answers
@@ -297,13 +302,11 @@ defmodule Hotcode.Loader do
   end
 
   def handle_call({:preflight_signed, envelope}, _from, st) do
+    # the steps after verification run the analyzer and the operator's hooks: guarded like a
+    # deploy, so nothing they raise, throw or exit with can take the loader (and its history) down
     with :ok <- Guard.check(),
          {:ok, bundle, ctx} <- verify(envelope, st, :preflight),
-         :ok <- check_base(ctx.statement, bundle),
-         :ok <- check_requires(ctx.requires, st),
-         plan = build_plan(bundle, st, apps(ctx.restart_apps), false, ctx.accept_major),
-         :ok <- check_not_blocked(plan, ctx.force),
-         :ok <- check_hooks_and_purge(plan) do
+         {:ok, plan} <- guarded(fn -> preflight_checks(bundle, ctx, st) end) do
       {:reply, {:ok, plan}, st}
     else
       {:error, reason} = error ->
@@ -315,9 +318,9 @@ defmodule Hotcode.Loader do
   def handle_call({:plan_signed, envelope}, _from, st) do
     with :ok <- Guard.check(),
          {:ok, bundle, ctx} <- verify(envelope, st, :plan),
-         :ok <- check_base(ctx.statement, bundle),
-         :ok <- check_requires(ctx.requires, st) do
-      {:reply, {:ok, build_plan(bundle, st, apps(ctx.restart_apps), false, ctx.accept_major)}, st}
+         :ok <- plan_atom_gate(bundle, ctx),
+         {:ok, plan} <- guarded(fn -> plan_checks(bundle, ctx, st) end) do
+      {:reply, {:ok, plan}, st}
     else
       {:error, reason} = error ->
         reject(reason)
@@ -370,8 +373,8 @@ defmodule Hotcode.Loader do
       above != [] ->
         {:reply, {:error, {:not_top, version, hd(st.stack).version}}, st}
 
-      Map.get(hd(st.stack), :auto_rollback) == nil ->
-        {:reply, {:error, :no_auto_rollback_policy}, st}
+      entry_refusal(hd(st.stack)) != nil ->
+        {:reply, {:error, entry_refusal(hd(st.stack))}, st}
 
       not_locked() != :ok ->
         {:reply, {:error, :locked}, st}
@@ -421,6 +424,7 @@ defmodule Hotcode.Loader do
 
   def handle_call(:reset, _from, _st) do
     :persistent_term.erase({__MODULE__, :seq})
+    :persistent_term.erase({__MODULE__, :plan_atoms})
 
     st = %{current: %{}, stack: [], version: nil, last_seq: 0, owners: %{}, versions: %{}}
     {:reply, :ok, publish_modules(st)}
@@ -441,7 +445,8 @@ defmodule Hotcode.Loader do
   end
 
   # the retry a signed deploy names, if `allow_retry/2` armed it: the replay check is lowered for
-  # that seq alone
+  # that seq alone, on a copy of the state used for verification only (`check_retry/2` then
+  # requires that exact statement); the stored counter is not touched
   defp armed_retry({_v, s} = r, st) when is_integer(s) do
     if MapSet.member?(Map.get(st, :armed, MapSet.new()), r),
       do: {%{st | last_seq: min(st.last_seq, s - 1)}, r},
@@ -498,6 +503,17 @@ defmodule Hotcode.Loader do
 
       true ->
         :ok
+    end
+  end
+
+  # what the entry on top must carry for an automatic undo: the signed `auto_rollback` policy, and
+  # in spread mode a rollout policy too (the only automatic undo there is that of a halted spread,
+  # only a release with a rollout policy spreads, and the deadman does not run in that mode)
+  defp entry_refusal(top) do
+    cond do
+      Map.get(top, :auto_rollback) == nil -> :no_auto_rollback_policy
+      auto_mode() == :spread and Map.get(top, :rollout) == nil -> :no_rollout_policy
+      true -> nil
     end
   end
 
@@ -690,30 +706,9 @@ defmodule Hotcode.Loader do
     Base.encode16(md5)
   end
 
-  defp reject(reason) do
-    # only rejections that could be an attack feed the lockout; operational
-    # refusals (locked, base mismatch) do not
-    if match?({:error, _}, Guard.check()) == false and attack?(reason), do: Guard.failure(reason)
-    Audit.record(:rejected, %{reason: inspect(reason, limit: 8)})
-  end
-
-  defp attack?({:insufficient_signatures, _}), do: true
-  defp attack?({:wrong_audience, _}), do: true
-  defp attack?({:policy_denied, _}), do: true
-
-  defp attack?(reason)
-       when reason in [
-              :bundle_hash_mismatch,
-              :malformed_envelope,
-              :bad_statement,
-              :version_mismatch,
-              :expired
-            ],
-       do: true
-
-  defp attack?({:bad_envelope, _}), do: true
-  defp attack?({:replayed_or_stale, _}), do: true
-  defp attack?(_), do: false
+  # only rejections that could be an attack feed the lockout (`Hotcode.Guard.reject/2`);
+  # operational refusals (locked, base mismatch) do not
+  defp reject(reason), do: Guard.reject(reason)
 
   # Nothing that goes wrong while deploying may take the loader down with it: a crash
   # forgets the rollback history of everything already deployed.
@@ -732,9 +727,18 @@ defmodule Hotcode.Loader do
       {:error, {:crashed, {kind, reason}}}
   end
 
+  # The replay counter only ever goes up. An armed retry (`allow_retry/2`) re-applies a statement
+  # whose seq is below the counter; it must not pull the counter down to that seq, or every
+  # statement accepted since (a signed rollback among them) would become replayable.
   defp bump_seq(st, seq) do
+    seq = max(st.last_seq, seq)
     Store.write_seq(seq)
-    :persistent_term.put({__MODULE__, :seq}, seq)
+
+    :persistent_term.put(
+      {__MODULE__, :seq},
+      max(seq, :persistent_term.get({__MODULE__, :seq}, 0))
+    )
+
     %{st | last_seq: seq}
   end
 
@@ -927,7 +931,26 @@ defmodule Hotcode.Loader do
         closure_finding(severity, mod, defined_in, path, pid, length(all))
       end)
 
-    closures ++ limit_findings(scan.limit) ++ sampled_findings(scan.sampled)
+    closures ++
+      limit_findings(scan.limit) ++ sampled_findings(scan.sampled) ++ silent_findings(scan.silent)
+  end
+
+  # processes the struct scan would have looked at, but that do not answer `:sys`
+  defp silent_findings([]), do: []
+
+  defp silent_findings([{pid, mod} | _] = silent) do
+    [
+      Analyzer.finding(
+        :warn,
+        mod,
+        :state_not_read,
+        "#{length(silent)} process(es) running code under allowed_prefixes do not answer :sys " <>
+          "(a Task, an Agent started with a fun, a spawned loop; one is #{inspect(pid)}, " <>
+          "#{inspect(mod)}): their state is not read and they are not suspended. One that holds " <>
+          "a struct this deploy changes keeps the old shape"
+      )
+      |> Map.put(:processes, length(silent))
+    ]
   end
 
   defp limit_findings(nil), do: []
@@ -1702,6 +1725,54 @@ defmodule Hotcode.Loader do
   # What a real deploy would still refuse after the signatures and the analysis: the operator's
   # `before_deploy` veto, and old code that processes still run (`:lingering_old_code`). A deploy
   # that changes nothing consults neither.
+  # what a preflight checks once the envelope is verified: everything a deploy would refuse
+  defp preflight_checks(bundle, ctx, st) do
+    with {:ok, plan} <- plan_checks(bundle, ctx, st),
+         :ok <- check_not_blocked(plan, ctx.force),
+         :ok <- check_hooks_and_purge(plan),
+         do: {:ok, plan}
+  end
+
+  # A plan needs one signature, not the threshold. Analyzing it reads the beams with `:beam_lib`,
+  # which creates every atom of their atom tables, and atoms are never freed: below the threshold
+  # a plan may create at most `plan_new_atoms: [per_plan:]` new atoms (default 20_000), and all
+  # such plans together at most `[per_boot:]` (default 100_000) until the node restarts. The
+  # count is read from the atom tables without creating any (`Hotcode.Trust.new_atoms/1`); over
+  # either limit the plan is refused, `{:too_many_atoms, count, limit}`, which counts toward the
+  # failure lockout. Atoms that already exist cost nothing, so planning the same patch again is
+  # free.
+  defp plan_atom_gate(bundle, ctx) do
+    if length(ctx.signers) >= Trust.threshold(),
+      do: :ok,
+      else: below_threshold_atoms(bundle)
+  end
+
+  @plan_atoms_per_plan 20_000
+  @plan_atoms_per_boot 100_000
+
+  defp below_threshold_atoms(bundle) do
+    cfg = Application.get_env(:hotcode, :plan_new_atoms, [])
+    per_plan = Keyword.get(cfg, :per_plan, @plan_atoms_per_plan)
+    per_boot = Keyword.get(cfg, :per_boot, @plan_atoms_per_boot)
+    used = :persistent_term.get({__MODULE__, :plan_atoms}, 0)
+
+    with {:ok, new} <- Trust.new_atoms(bundle),
+         :ok <- within(new, per_plan),
+         :ok <- within(used + new, per_boot) do
+      # an integer: putting it again does not make the VM copy anything
+      :persistent_term.put({__MODULE__, :plan_atoms}, used + new)
+    end
+  end
+
+  defp within(count, limit) when count <= limit, do: :ok
+  defp within(count, limit), do: {:error, {:too_many_atoms, count, limit}}
+
+  defp plan_checks(bundle, ctx, st) do
+    with :ok <- check_base(ctx.statement, bundle),
+         :ok <- check_requires(ctx.requires, st),
+         do: {:ok, build_plan(bundle, st, apps(ctx.restart_apps), false, ctx.accept_major)}
+  end
+
   defp check_hooks_and_purge(%{changed: [], removed: []}), do: :ok
 
   defp check_hooks_and_purge(plan) do
@@ -1778,16 +1849,20 @@ defmodule Hotcode.Loader do
     # visible in the host's state, see Hotcode.Hosted
     chosen = Hotcode.Hosted.merge(chosen, changed, &hotcode_own?/1)
 
-    {holders, holder_hits, limit} = struct_holders(changed, chosen, opts, cfg)
+    {holders, holder_hits, limit, silent} = struct_holders(changed, chosen, opts, cfg)
     {chosen_hits, sampled} = sample_closures(chosen, opts.closures, cfg)
 
     %{
       pids: Enum.sort(chosen ++ holders),
       closures: chosen_hits ++ holder_hits,
       limit: limit,
-      sampled: sampled
+      sampled: sampled,
+      silent: silent
     }
   end
+
+  # the default of `struct_scan: [max_processes: n]` (documented in the operations guide)
+  @default_max_processes 50_000
 
   # config :hotcode, struct_scan: [concurrency: 16, suspend_concurrency: 1, timeout_ms: 300,
   #                               max_processes: n, only: [...]]
@@ -1804,7 +1879,7 @@ defmodule Hotcode.Loader do
       concurrency: Keyword.get(cfg, :concurrency, 16),
       suspend_concurrency: Keyword.get(cfg, :suspend_concurrency, 1),
       timeout: Keyword.get(cfg, :timeout_ms, 300),
-      max: Keyword.get(cfg, :max_processes, :infinity),
+      max: Keyword.get(cfg, :max_processes, @default_max_processes),
       only: only
     }
   end
@@ -1883,28 +1958,78 @@ defmodule Hotcode.Loader do
   #
   # Such a process whose initial call is in a CHANGED module is reached too, struct or not: it
   # runs that module's code, so it must be suspended across the switch, or a request it is
-  # handling at that moment runs half on the old code and half on the new. It is only
-  # suspended if it answers `:sys` (a process that does not, a `Task`, say, is left alone).
+  # handling at that moment runs half on the old code and half on the new.
+  #
+  # Only a process that speaks the `:sys` protocol (a gen_server, gen_statem or gen_event loop:
+  # what a LiveView or a channel runs in) is read or suspended. A `Task`, an `Agent` started
+  # through a fun or a plain spawned loop under `allowed_prefixes` also carries an
+  # `$initial_call` in the operator's code, but a `:sys` request would wait for a reply that never
+  # comes, and the deploy would then wait for it and fail. Such a process is not sent anything:
+  # the plan names it in a `:state_not_read` warning (see `sys_speaker/1`).
   #
   # `struct_scan: [only: [...]]` narrows the processes looked at for a changed struct to those
   # whose initial-call module matches (modules or prefixes, as in `allowed_prefixes`), before
   # any state is read. `max_processes` refuses, in the plan, a scan that would read more states.
   #
-  # Returns `{holders, closure_hits, limit}`; the same read serves the closure check.
+  # Returns `{holders, closure_hits, limit, silent}`; the same read serves the closure check.
   defp struct_holders(changed, chosen, opts, cfg) do
     structs = Enum.filter(changed, &function_exported?(&1, :__struct__, 0))
     changed_set = MapSet.new(changed)
     prefixes = Application.get_env(:hotcode, :allowed_prefixes, [])
     taken = MapSet.new(chosen, &elem(&1, 0))
-    candidates = holder_candidates(prefixes, taken, {structs, changed_set}, cfg)
+    found = holder_candidates(prefixes, taken, {structs, changed_set}, cfg)
+    {silent, candidates} = Enum.split_with(found, &(sys_speaker(elem(&1, 0)) == :no))
     count = length(candidates)
 
     if opts.limit? and cfg.max != :infinity and count > cfg.max do
-      {[], [], {count, cfg.max}}
+      {[], [], {count, cfg.max}, silent}
     else
-      read_holders(candidates, {structs, changed_set}, opts, cfg)
+      {holders, hits} = read_holders(candidates, {structs, changed_set}, opts, cfg)
+      {holders, hits, nil, silent}
     end
   end
+
+  # Whether `pid` answers `:sys` messages: `:yes` when a frame of its stack is a gen_server,
+  # gen_statem or gen_event server loop (or `:sys`'s own handling), `:no` when its whole stack is
+  # visible and holds none, `:unknown` when part of it may not be visible (as many frames as the
+  # default backtrace depth, 8: the rest is cut off; or a hibernating process, which has none).
+  # `:unknown` is read like `:yes`: as before, a process that does not answer in time is then
+  # treated as a holder.
+  defp sys_speaker(pid) do
+    case Process.info(pid, :current_stacktrace) do
+      {:current_stacktrace, frames} -> sys_frames(frames)
+      nil -> :unknown
+    end
+  end
+
+  defp sys_frames([]), do: :unknown
+
+  defp sys_frames(frames) do
+    cond do
+      Enum.any?(frames, &sys_frame?/1) -> :yes
+      length(frames) >= 8 -> :unknown
+      true -> :no
+    end
+  end
+
+  # the server side of the OTP behaviours, never the caller side (`:gen_server.call/3` runs in
+  # whoever calls, a Task included)
+  @server_frames %{
+    gen_server: ~w(loop handle_msg try_dispatch try_handle_call try_handle_continue decode_msg
+                   wake_hib handle_common_reply init_it enter_loop)a,
+    gen_statem: ~w(loop loop_receive loop_hibernate loop_event loop_state_callback
+                   loop_state_callback_result loop_actions loop_done loop_next_events
+                   loop_timeouts loop_receive_result wakeup_from_hibernate init_it enter)a,
+    gen_event: ~w(fetch_msg handle_msg server_update server_notify server_call init_it
+                  enter_loop wake_hib)a,
+    gen: ~w(init_it init_it2)a,
+    sys: ~w(handle_system_msg do_cmd)a
+  }
+
+  defp sys_frame?({mod, fun, _arity, _location}),
+    do: fun in Map.get(@server_frames, mod, [])
+
+  defp sys_frame?(_frame), do: false
 
   defp holder_candidates([], _taken, _changes, _cfg), do: []
 
@@ -1931,7 +2056,7 @@ defmodule Hotcode.Loader do
 
     holders = for {{pid, mod}, {true, _}} <- results, do: {pid, mod, :carrier}
     hits = for {{pid, mod}, {_, hits}} <- results, hits != [], do: {pid, mod, hits}
-    {holders, hits, nil}
+    {holders, hits}
   end
 
   # busy inside a long call: it may well hold the struct, and skipping it would

@@ -139,7 +139,7 @@ defmodule Hotcode.Spread do
 
   @doc false
   def view(rows, local) do
-    live = Plan.release(rows)
+    live = Plan.release(rows, node())
     rel = live || last_release(rows)
     base = %{node: node(), mode: mode(), up: count_up(rows), known: length(rows), local: local}
     Map.merge(base, release_view(rel, live, rows, local))
@@ -255,9 +255,14 @@ defmodule Hotcode.Spread do
   def promote(envelope), do: promote(envelope, true)
 
   @doc false
-  def promote(envelope, forward?) do
-    with {:ok, p} <- Hotcode.Trust.verify_promote(envelope),
-         :ok <- GenServer.call(__MODULE__, {:promote_signed, p.version, p.release_seq}) do
+  # Like a deploy: refused while the node is locked or locked out, and every refusal is audited
+  # (`:rejected`) and counts toward the failure lockout when it could be an attack.
+  def promote(envelope, forward?), do: envelope |> do_promote(forward?) |> audited(:promote)
+
+  defp do_promote(envelope, forward?) do
+    with :ok <- Hotcode.Guard.check(),
+         {:ok, p} <- Hotcode.Trust.verify_promote(envelope),
+         :ok <- call_spread({:promote_signed, p.version, p.release_seq}, 5_000) do
       forwarded = forward_promote(envelope, p, forward?)
 
       Hotcode.Audit.record(:spread_promote_signed, %{
@@ -268,6 +273,22 @@ defmodule Hotcode.Spread do
 
       {:ok, Map.put(Map.take(p, [:version, :release_seq]), :forwarded, forwarded)}
     end
+  end
+
+  defp audited({:error, reason} = error, statement) do
+    Hotcode.Guard.reject(reason, %{statement: statement})
+    error
+  end
+
+  defp audited(result, _statement), do: result
+
+  # the spread process may be down (restarting) or busy: a clean refusal, never an exit in the
+  # caller (an HTTP request would answer 500)
+  defp call_spread(message, timeout) do
+    GenServer.call(__MODULE__, message, timeout)
+  catch
+    :exit, {:timeout, _} -> {:error, :spread_busy}
+    :exit, _ -> {:error, :spread_not_running}
   end
 
   # to every node this one sees as a canary of the release, each verifying it itself
@@ -295,20 +316,53 @@ defmodule Hotcode.Spread do
   Refused: `{:error, :undone}` when no node runs the release any more (the undo ran),
   `{:error, :superseded}` when another release is at the head, `{:error, :not_halted}`,
   `{:error, {:busy, :roll_lock}}` while an undo (or a roll, or a pull) holds the lock: try again,
-  and if an undo was under way the answer becomes `:undone`. Returns
+  and if an undo was under way the answer becomes `:undone`; `{:error, :locked}` or
+  `{:error, {:locked_out, ms}}` as for a deploy; `{:error, :spread_not_running}` while the spread
+  process restarts. Every refusal is audited (`:rejected`), and one that could be an attack
+  counts toward the failure lockout (`Hotcode.Guard`). Returns
   `{:ok, %{version:, release_seq:, resumed: [node], refused: %{node => reason}}}`.
   """
   @spec resume(binary()) :: {:ok, map()} | {:error, term()}
-  def resume(envelope) do
-    local = GenServer.call(__MODULE__, :local, 5_000)
+  def resume(envelope), do: envelope |> do_resume() |> audited(:resume)
 
-    with {:ok, r} <- Hotcode.Trust.verify_resume(envelope, last_seq: local.epoch),
+  defp do_resume(envelope) do
+    with {:ok, local} <- call_spread(:local, 5_000) |> wrap_ok(),
+         :ok <- Hotcode.Guard.check(),
+         {:ok, r} <-
+           Hotcode.Trust.verify_resume(envelope, last_seq: resumed_seq(local.epoch, local.rel)),
          true <-
            local.rel == {r.version, r.release_seq} or
              {:error, {:not_current_release, local.rel}} do
       nodes = Enum.uniq([node() | for({n, %{status: :up}} <- Members.rows(), do: n)])
       with_roll_lock(nodes, fn -> resume_locked(envelope, r, nodes, local) end)
     end
+  end
+
+  defp wrap_ok({:error, _} = error), do: error
+  defp wrap_ok(local), do: {:ok, local}
+
+  # The seq of the last resume this node applied to `rel`: kept outside the process too
+  # (`:persistent_term`), so a restart of the spread process does not reopen the replay window
+  # of a resume that has not expired yet. A restart of the node clears it, with the retries the
+  # loader armed (`Hotcode.Loader.allow_retry/2`).
+  defp resumed_seq(epoch, rel), do: max(epoch, stored_epoch(rel))
+
+  defp stored_epoch(nil), do: 0
+  defp stored_epoch(rel), do: Map.get(:persistent_term.get({__MODULE__, :epochs}, %{}), rel, 0)
+
+  # the last few releases only: a resume names one release, and old releases are gone
+  @kept_epochs 16
+
+  defp store_epoch(rel, seq) do
+    epochs =
+      {__MODULE__, :epochs}
+      |> :persistent_term.get(%{})
+      |> Map.update(rel, seq, &max(&1, seq))
+      |> Enum.sort_by(&elem(&1, 1), :desc)
+      |> Enum.take(@kept_epochs)
+      |> Map.new()
+
+    :persistent_term.put({__MODULE__, :epochs}, epochs)
   end
 
   # the roll lock on every node of `nodes`, without waiting, held while `fun` runs
@@ -329,7 +383,7 @@ defmodule Hotcode.Spread do
   defp resume_locked(envelope, r, nodes, local) do
     rows = Members.refresh(nodes)
 
-    with :ok <- resumable(rows, Plan.release(rows), r, local.epoch) do
+    with :ok <- resumable(rows, Plan.release(rows, node()), r, local.epoch) do
       results = Map.new(nodes, &{&1, resume_on(&1, envelope)})
       resumed = for {n, {:ok, _}} <- results, do: n
       refused = for {n, other} <- results, not match?({:ok, _}, other), into: %{}, do: {n, other}
@@ -371,7 +425,15 @@ defmodule Hotcode.Spread do
 
   @doc false
   # one node's part of a resume: verified and applied by this node's spread process
-  def resume_local(envelope), do: GenServer.call(__MODULE__, {:resume, envelope}, 10_000)
+  def resume_local(envelope) do
+    case call_spread({:resume, envelope}, 10_000) do
+      {:error, reason} = error when reason in [:spread_not_running, :spread_busy] ->
+        audited(error, :resume)
+
+      result ->
+        result
+    end
+  end
 
   @doc """
   Called by a spreader on a pending node with `{version, seq}` of the release, the envelopes of
@@ -457,6 +519,8 @@ defmodule Hotcode.Spread do
   # a verified resume applied here: what was said before it no longer counts toward a halt, a
   # failed node is retried (once per resume), a canary that missed its deadline soaks again
   defp resumed(st, r, now) do
+    store_epoch(st.rel, r.seq)
+
     st = %{
       st
       | epoch: r.seq,
@@ -586,8 +650,9 @@ defmodule Hotcode.Spread do
       attempts: 0,
       last_error: nil,
       undo_attempts: 0,
-      # the seq of the last signed resume applied to this release (0: none)
-      epoch: 0,
+      # the seq of the last signed resume applied to this release (0: none), kept across a
+      # restart of this process
+      epoch: stored_epoch(rel),
       failed_epoch: 0,
       pull_failures: 0,
       wants_push: false,
@@ -643,14 +708,18 @@ defmodule Hotcode.Spread do
   end
 
   # a signed resume of a halted release, verified HERE against this node's own keys, audience,
-  # expiry, and its replay counter for the release (the seq of the last resume it applied)
+  # expiry, and its replay counter for the release (the seq of the last resume it applied, kept
+  # across a restart of this process); only while this node sees the release halted
   def handle_call({:resume, envelope}, _from, st) do
-    with {:ok, r} <- Hotcode.Trust.verify_resume(envelope, last_seq: st.epoch),
-         true <- st.rel == {r.version, r.release_seq} or {:error, {:not_current_release, st.rel}} do
+    with :ok <- Hotcode.Guard.check(),
+         {:ok, r} <-
+           Hotcode.Trust.verify_resume(envelope, last_seq: resumed_seq(st.epoch, st.rel)),
+         true <- st.rel == {r.version, r.release_seq} or {:error, {:not_current_release, st.rel}},
+         :ok <- halted_here(st) do
       st = resumed(st, r, System.monotonic_time(:millisecond))
       {:reply, {:ok, %{node: node(), epoch: r.seq}}, st}
     else
-      {:error, _} = e -> {:reply, e, st}
+      {:error, _} = e -> {:reply, audited(e, :resume), st}
     end
   end
 
@@ -660,6 +729,17 @@ defmodule Hotcode.Spread do
     if st.rel == {version, seq},
       do: {:reply, :ok, %{st | promote_signed: true}},
       else: {:reply, {:error, {:not_current_release, st.rel}}, st}
+  end
+
+  # halted here, or halted as this node's table shows it (a pull in flight may not have acted
+  # on the halt yet)
+  defp halted_here(%{halted: halted}) when halted != nil, do: :ok
+  defp halted_here(%{release: nil}), do: {:error, :not_halted}
+
+  defp halted_here(st) do
+    if Plan.summary(Members.rows(), st.release, st.epoch).halted != nil,
+      do: :ok,
+      else: {:error, :not_halted}
   end
 
   # what this node would do now, for a push: only a pull of that release takes it
@@ -730,8 +810,20 @@ defmodule Hotcode.Spread do
 
   defp step(st, now) do
     rows = Members.rows()
+    st = own_release(st, Plan.release(rows, node()))
     node() |> Plan.decide(rows, st, now) |> act(st, now)
   end
+
+  # Once this node runs the release, its policy (and the `fanout` it serves under) is the one of
+  # its own stack entry, which its loader verified (`Plan.release/2`), not what the first row said
+  # when the release was first seen.
+  defp own_release(%{rel: {v, s}, release: old} = st, %{version: v, seq: s} = rel)
+       when old != rel do
+    :ets.insert(@table, {:fanout, rel.policy.fanout})
+    %{st | release: rel}
+  end
+
+  defp own_release(st, _rel), do: st
 
   # carries out what `Plan.decide/4` answered, one clause per answer
   defp act(:none, st, _now) do

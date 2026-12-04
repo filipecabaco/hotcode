@@ -438,12 +438,14 @@ defmodule Hotcode.SecurityTest do
     # a request signed over a challenge the node really issued (or any given nonce)
     defp headers(priv, method, path, body, nonce \\ nil) do
       nonce = nonce || challenge()
-      {fp, sig, len, sha} = Hotcode.Trust.sign_request(priv, nonce, method, path, body)
+      authority = Client.authority(Process.get(:hc_url))
+      {fp, sig, len, sha} = Hotcode.Trust.sign_request(priv, nonce, method, path, body, authority)
 
       [
         {~c"x-hotcode-key", String.to_charlist(fp)},
         {~c"x-hotcode-sig", String.to_charlist(sig)},
         {~c"x-hotcode-nonce", String.to_charlist(nonce)},
+        {~c"x-hotcode-authority", String.to_charlist(authority)},
         {~c"x-hotcode-length", String.to_charlist(Integer.to_string(len))},
         {~c"x-hotcode-body-sha256", String.to_charlist(sha)}
       ]

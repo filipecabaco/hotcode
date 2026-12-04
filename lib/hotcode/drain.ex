@@ -104,30 +104,43 @@ defmodule Hotcode.Drain do
 
   @doc """
   `wait_for_old_code/3` for the modules a signed envelope replaces or removes (the keys of its
-  statement's `base`). The envelope is NOT verified here: its module names only pick what to
-  wait for, and waiting changes nothing. The deploy that follows verifies everything. Module
-  names that are not atoms on this node already have no old code to wait for and are skipped (no
-  atom is created). Returns `:ok` for an envelope it cannot read: the deploy will refuse it.
+  statement's `base`).
+
+  The envelope is verified first, as a preflight would (`Hotcode.Trust.verify/2` with
+  `mode: :preflight`: the threshold of signatures from this node's trusted keys, the audience,
+  the expiry, the replay counter, the hash, the module policy), so that only a release the
+  signers authorized for this node can make anyone wait. An envelope that does not verify
+  returns `{:error, reason}` at once, without waiting; the deploy that follows refuses it (and
+  counts the refusal). Module names that are not atoms on this node already have no old code to
+  wait for and are skipped (no atom is created).
   """
   @spec await_envelope(binary(), non_neg_integer()) ::
-          :ok | {:error, {:lingering_old_code, map()}}
+          :ok | {:error, term()}
   def await_envelope(envelope, timeout_ms) do
-    case modules_of(envelope) do
-      [] -> :ok
-      mods -> wait_for_old_code(mods, timeout_ms)
+    case verified_modules(envelope) do
+      {:ok, []} -> :ok
+      {:ok, mods} -> wait_for_old_code(mods, timeout_ms)
+      {:error, _} = error -> error
     end
   end
 
-  defp modules_of(envelope) do
-    with {:ok, %{statement: st}} <- Hotcode.Envelope.unpack(envelope),
-         {:ok, %{"base" => %{} = base}} <- Hotcode.JSON.decode(st) do
-      for name <- Map.keys(base), is_binary(name), mod = existing(name), do: mod
-    else
-      _ -> []
+  defp verified_modules(envelope) do
+    last_seq = :persistent_term.get({Hotcode.Loader, :seq}, 0)
+
+    case Hotcode.Trust.verify(envelope, mode: :preflight, last_seq: last_seq) do
+      {:ok, _bundle, ctx} -> {:ok, base_modules(ctx.statement["base"])}
+      {:error, _} = error -> error
     end
   rescue
-    _ -> []
+    _ -> {:error, :malformed_envelope}
+  catch
+    _, _ -> {:error, :malformed_envelope}
   end
+
+  defp base_modules(%{} = base),
+    do: for(name <- Map.keys(base), is_binary(name), mod = existing(name), do: mod)
+
+  defp base_modules(_base), do: []
 
   defp existing(name) do
     String.to_existing_atom(name)

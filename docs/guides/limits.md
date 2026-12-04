@@ -115,6 +115,26 @@ release does not contain. Use it to veto, for example while a long backfill is s
   purpose-built applications (`examples/pulse` restarts one inside a live Phoenix node), never by
   restarting Bandit or Phoenix themselves.
 
+## Archive format
+
+Envelopes (`.hcp`) and bundles are gzip-compressed ustar archives, read by `Hotcode.Archive`
+before any signature is checked. What it accepts:
+
+* at most 64 MB per envelope (`config :hotcode, max_envelope_bytes:`), 128 MB once inflated;
+* regular files only: no pax or GNU extension headers, links or directories;
+* at most 4096 entries, each name at most 255 bytes, made of `A-Z a-z 0-9 . _ - + @ /`, no
+  absolute path, no `.` or `..` component, no name twice. So a module whose beam file name
+  (`Elixir.MyApp.Name.beam`) is longer than 100 bytes needs a name of at most 95 bytes after
+  `ebin/`, and module names with other characters cannot travel in a patch
+  (`{:cannot_pack, _}` from `mix hotcode.build`);
+* beams uncompressed (`FOR1`); a gzip-compressed beam is refused.
+
+A beam's `Attr` chunk is hashed without creating atoms: up to 1 MB it is decoded with `:safe`;
+when it names an atom the node does not have yet, or is larger, its top-level list is split
+without decoding (same digest for a chunk the compiler wrote); a compressed term or a shape the
+reader does not know is hashed as raw bytes. A shadow (the checks run before loading) is not made
+for a beam whose literal table inflates past 16 MB: its checks run after loading instead.
+
 ## What has been demonstrated, and how
 
 `examples/pulse` demonstrates the features together on three nodes (Phoenix Channels, Postgres, a

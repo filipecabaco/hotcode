@@ -126,6 +126,14 @@ defmodule Mix.Tasks.Hotcode.Build do
     end
   end
 
+  # the builder's own policy: a manifest's `allowed_prefixes` can only narrow it (`Hotcode.Patch`)
+  defp local_prefixes do
+    case Application.get_env(:hotcode, :allowed_prefixes, []) do
+      list when is_list(list) -> Enum.filter(list, &is_binary/1)
+      _ -> []
+    end
+  end
+
   defp ttl_ms(opts), do: (opts[:ttl_minutes] || 15) * 60_000
 
   @doc false
@@ -134,7 +142,11 @@ defmodule Mix.Tasks.Hotcode.Build do
          audience when is_binary(audience) <-
            opts[:audience] || remote["audience"] || no_audience(target),
          {:ok, bundle, summary} <-
-           Hotcode.Patch.build(remote, Hotcode.CLI.compile_dirs(), Keyword.take(opts, [:version])) do
+           Hotcode.Patch.build(
+             remote,
+             Hotcode.CLI.compile_dirs(),
+             Keyword.take(opts, [:version]) ++ [allowed_prefixes: local_prefixes()]
+           ) do
       envelope =
         Hotcode.Envelope.build(bundle,
           audience: audience,

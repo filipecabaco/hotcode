@@ -74,7 +74,8 @@ fingerprint: 4a7cd66871f7376c
 config :hotcode, trusted_keys: [%{name: "alice", public: "QwsIC7hunlG7OYwKtkI7..."}]
 ```
 
-`alice.key` is created with mode `0600` and the task refuses to overwrite an existing key.
+`alice.key` is created with mode `0600` and the task refuses to overwrite an existing key, or an
+existing `alice.pub` unless you pass `--force`.
 **Keep it off servers.** The line starting `config` contains only the public half, and is
 what you give to the node.
 

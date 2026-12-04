@@ -32,8 +32,11 @@ defmodule PrePush do
 
     {root, 0} = System.cmd("git", ["rev-parse", "--show-toplevel"])
     root = String.trim(root)
-    dir = Path.join(System.tmp_dir!(), "hotcode_prepush_#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
+    # a fresh directory only this user can read (mktemp -d: random name, mode 0700), never a
+    # predictable name another user could create first
+    {dir, 0} =
+      System.cmd("mktemp", ["-d", Path.join(System.tmp_dir!(), "hotcode_prepush.XXXXXX")])
+    dir = String.trim(dir)
 
     try do
       # what is committed, not the working tree

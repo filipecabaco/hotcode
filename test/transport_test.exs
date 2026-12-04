@@ -74,12 +74,19 @@ defmodule Hotcode.TransportTest do
       assert inspect(body) =~ "insufficient_signatures"
     end
 
-    test "an unknown route is a 404, and a locked node answers 423 to everyone", %{client: c} do
+    test "an unknown route is a 404; a locked node answers 423 to an authenticated client only",
+         %{client: c} do
       assert {:ok, {404, _}} = raw_get("/nope", c)
 
       Hotcode.lock()
       on_exit(&Hotcode.unlock/0)
       assert {:error, {423, _}} = Client.status(c)
+
+      # anyone else learns nothing about the kill switch
+      assert {:error, {401, _}} = Client.status(Client.new(c.target, key: priv(:mallory)))
+
+      {:ok, {{_, 401, _}, _, _}} =
+        :httpc.request(:get, {String.to_charlist(c.target <> "/status"), []}, [], [])
     end
 
     test "a client without a trusted key is refused", %{client: c} do
@@ -95,12 +102,16 @@ defmodule Hotcode.TransportTest do
         :httpc.request(:get, {String.to_charlist(c.target <> "/challenge"), []}, [], [])
 
       nonce = Hotcode.JSON.decode!(to_string(resp))["nonce"]
-      {fp, sig, len, sha} = Hotcode.Trust.sign_request(priv(:alice), nonce, :get, path, "")
+      authority = Client.authority(c.target)
+
+      {fp, sig, len, sha} =
+        Hotcode.Trust.sign_request(priv(:alice), nonce, :get, path, "", authority)
 
       headers = [
         {~c"x-hotcode-key", String.to_charlist(fp)},
         {~c"x-hotcode-sig", String.to_charlist(sig)},
         {~c"x-hotcode-nonce", String.to_charlist(nonce)},
+        {~c"x-hotcode-authority", String.to_charlist(authority)},
         {~c"x-hotcode-length", String.to_charlist(Integer.to_string(len))},
         {~c"x-hotcode-body-sha256", String.to_charlist(sha)}
       ]

@@ -375,6 +375,101 @@ use to block all later deploys; and several paths in the in-place application re
 an application stopped or a socket closed. Each has a regression test that fails without the
 fix. See [SECURITY.md](SECURITY.md).
 
+Fixed after the fourth review (archives, beam parsing, boot replay, build tools):
+
+- Envelopes and bundles are read by `Hotcode.Archive`, a small ustar reader, instead of
+  `:erl_tar`: regular files only (no pax or GNU extension headers, links or directories), names of
+  at most 255 bytes from `A-Z a-z 0-9 . _ - + @ /` with no absolute or `..` path, at most 4096
+  entries, no name twice, checked header checksums, contents returned without copies. A 30 KB
+  unsigned envelope with pax long-name records cost about 1.6 GB before; it is now refused in
+  about 15 ms. `Hotcode.Archive.pack/1` writes the format (archives written by earlier versions
+  still read). the envelope reader refuses an envelope above `max_envelope_bytes`
+  (default 64 MB) for every caller, including `mix hotcode.sign` and `describe`
+  ([limits](docs/guides/limits.md#archive-format)).
+- `Hotcode.Hash.code/1` decodes a beam's `Attr` chunk with `:safe` and never inflates a
+  compressed term; a chunk that names atoms this VM lacks is hashed without decoding, with the
+  same digest a VM that has the atoms computes. An unsigned 12 KB envelope created 200 000 atoms
+  in `describe`, and one trusted key could do the same through a `:plan`; a 2 KB one inflated
+  2 GB. `Hotcode.Bundle.unpack/1` compares the manifest with the archive's beams before parsing
+  any of them, and refuses a gzip-compressed beam (`{:bad_beam, name}`). A shadow's literal table
+  inflates within 16 MB.
+- Boot replay: a `store_fetch` envelope is verified before its `seq` orders anything; one that
+  fails verification, does not apply or claims the `seq` of another envelope is skipped and
+  reported on its own, an exact copy is skipped, and a fetched envelope never makes the node
+  rename the files of `store_dir` (one unsigned file claiming `seq: 1`, or the same envelope
+  twice, discarded the whole local store). `fetch_dir/1` and the store read only regular files
+  (no symlinks followed, no FIFOs or devices) up to `max_envelope_bytes`.
+- `Hotcode.Patch` filters the names a manifest lists by the module policy before making atoms
+  of them (removed modules travel as names), and a manifest's `allowed_prefixes` can only narrow
+  the builder's own `config :hotcode, allowed_prefixes:`, never widen it.
+- `mix hotcode.install` takes prefixes only from top-level `defmodule`s under `lib/`, drops a
+  namespace owned by another application (`Plug`, `Phoenix`), and names every extra prefix in a
+  notice.
+- `mix hotcode.push`: `--targets-cmd` runs without `HOTCODE_KEY`, `HOTCODE_COOKIE`,
+  `RELEASE_COOKIE` and the variables named by `--key env:`/`--cookie env:`; a `--target` value with
+  whitespace or a control character is refused (a newline added targets and `health=` URLs);
+  `--rollback-file` is checked (type, version, audience, expiry past `--soak`) before anything is
+  deployed. `mix hotcode.gen_key` refuses to overwrite an existing `NAME.pub` without `--force`.
+- The pre-push hook works in a `mktemp -d` directory; the skill's audit script reads only
+  regular files (no symlinks) and at most 2 MB of each; `docker/Dockerfile` takes a `BASE`
+  build argument to pin the base image by digest.
+
+Fixed after the fourth review (loader, trust, rolls, spread, HTTP):
+
+- The replay counter is never lowered. The retry a signed resume arms (`allow_retry/2`) set the
+  counter back to that statement's `seq`, so an envelope a signed rollback had undone in the
+  meantime could be applied again; the counter now keeps its highest value, in memory and on
+  disk.
+- `signatures.json` holds at most 64 entries (more is `{:bad_envelope, :too_many_signatures}`,
+  refused before any signature is checked), and only the first entry naming each trusted key is
+  verified. One million copies of a trusted fingerprint in a 418 KB envelope held the loader for
+  40 s.
+- Every refusal `Hotcode.Trust` can give once one signature is checked counts toward the failure
+  lockout (`:manifest_mismatch`, `{:bad_beam, _}`, archive errors, `:issued_in_the_future`), so
+  repeated bad `POST /plan` calls with one key lock the node out like bad deploys
+  (`Hotcode.Guard`).
+- A plan signed by fewer than `threshold` keys may create at most 20 000 new atoms, and all such
+  plans together at most 100 000 per boot (`config :hotcode, plan_new_atoms:`): the atoms are
+  counted from the beams' atom tables without creating any, and a plan over the limit is refused
+  as `{:too_many_atoms, count, limit}`. One key could fill the atom table through the analyzer of
+  `/plan`.
+- `wait_for_old_code`: every node verifies the envelope before it waits, and the wait happens
+  before the roll lock is taken. One request key and an envelope no trusted key signed held the
+  cluster's roll lock for up to 10 minutes.
+- A `before_deploy` hook that exits or throws is a veto like one that raises, and the steps of a
+  preflight or plan after verification run guarded like a deploy's. Such a hook crashed the
+  loader during a preflight and lost its rollback history.
+- The struct scan reads only processes that answer `:sys`: a `Task`, an `Agent` started with a
+  fun or a spawned loop under `allowed_prefixes` is no longer sent `:sys.get_state` (it never
+  answered, was counted as a holder, and every struct-changing deploy then failed
+  `{:suspend_failed, pid, :timeout}`); the plan lists such processes in a `:state_not_read`
+  warning. `struct_scan: [max_processes:]` defaults to 50 000. `StructMigrator.holds?/3` walks at
+  most 20 000 terms and 24 levels (a larger state counts as a holder).
+- The check of a `Hotcode.Table` on a copy runs in a task bounded by
+  `table_check: [timeout_ms: 60_000]` and refuses tables above `max_rows: 10_000_000`; an upgrade
+  step that never returned held the loader for good.
+- HTTP: a request signs the authority it was sent to (`host:port`), and a node with
+  `config :hotcode, public_urls: [...]` refuses a request signed for another address, so a
+  hostile fleet target can no longer relay an operator's signed `/deploy`, `/rollback`,
+  `/manifest` or `/status` to another node that sets it (`Hotcode.Trust.sign_request/6`, header
+  `x-hotcode-authority`; client and server change together). The client follows no redirect (a
+  3xx is an error; `:httpc` re-sent the signed headers to the new location), reads at most 8 MB
+  of an answer (64 MB for `/manifest`, 1 MB for a fleet health check; OTP 27 and later), and
+  warns on plain `http://` off loopback. A locked node answers `423` only after authentication (anyone else gets
+  `401`), an anonymous `401` is logged at `:debug` (telemetry still gets it), and the
+  `Hotcode.Server` docs describe the challenge scheme.
+- Spread: a node that runs the release decides with the policy of its own verified stack entry
+  (and serves with its `fanout`), and rows that report different policies for the same
+  `{version, seq}` halt the release (`{:policy_conflict, nodes}`); a forged row made an honest
+  canary promote without the signed promote. Once a node has verified a resume, only failures
+  and halts said under that resume count (a row claiming epoch 10^16 kept the release halted past
+  every resume). Refused signed promotes and resumes are audited and count toward the lockout,
+  and are refused during it; a node takes its part of a resume only while it sees the release
+  halted, and keeps the seq of the last resume across a restart of the spread process;
+  `POST /resume` and `/promote` answer `:spread_not_running` instead of a 500 while that process
+  restarts. In `mode: :spread`, `Loader.auto_rollback/2` undoes only an entry that carries a
+  rollout policy (`:no_rollout_policy`).
+
 ### Known limits
 
 See [Limits](docs/guides/limits.md). In particular, leave

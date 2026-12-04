@@ -27,7 +27,9 @@ every analyzer finding without changing anything.
 | `:bad_statement`, `:malformed_envelope`, `{:bad_envelope, _}` | not a valid envelope | rebuild with `mix hotcode.build` |
 | `:bundle_hash_mismatch` | the patch does not match what was signed | someone modified the file; rebuild and re-sign |
 | `:version_mismatch` | the patch version differs from the signed version | rebuild |
-| `:too_large` | the envelope or its contents exceed the size cap | ship less in one patch |
+| `:too_large` | the envelope or its contents exceed the size cap (`max_envelope_bytes`, default 64 MB) | ship less in one patch |
+| `{:bad_envelope, {:bad_archive, reason}}` | the archive is not the format `Hotcode.Archive` reads: an extension header, a link, a bad name, more than 4096 entries (see [Limits](limits.md#archive-format)) | rebuild with `mix hotcode.build`; do not repack envelopes with `tar` |
+| `:manifest_mismatch`, `{:bad_beam, name}` | the bundle's manifest does not list exactly its beams, or a beam is not an uncompressed beam file | rebuild with `mix hotcode.build` |
 | `{:policy_denied, modules}` | the patch touches modules outside `allowed_prefixes`, or core/Hotcode modules | allow the prefix, or do not patch those modules |
 | `{:base_mismatch, modules}` | the node runs different code than the patch was built against | rebuild against the node as it is now (someone else deployed, or a node is out of step) |
 | `{:unbound_modules, modules}` | the signed `base` does not cover every module the patch touches | rebuild with `mix hotcode.build` |

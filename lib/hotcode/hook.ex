@@ -19,8 +19,9 @@ defmodule Hotcode.Hook do
       # config/runtime.exs
       config :hotcode, hooks: [MyApp.HotHooks]
 
-  `before_deploy/1` may veto a deploy by returning `{:error, reason}`. Hooks run on
-  every node, inside the loader process, so keep them quick.
+  `before_deploy/1` may veto a deploy by returning `{:error, reason}`; one that raises, throws
+  or exits vetoes it too (`{:vetoed_by_hook, mod, message}`). Hooks run on every node, inside
+  the loader process, so keep them quick.
   """
 
   @callback before_deploy(plan :: map()) :: :ok | {:error, term()}
@@ -53,6 +54,8 @@ defmodule Hotcode.Hook do
   @doc false
   def notify(event, arg), do: Enum.each(hooks(), &call_safely(&1, event, arg))
 
+  # Hooks run inside the loader: an exception, a throw or an exit (a `GenServer.call` to a process
+  # that is not running, say) is turned into a refusal, so it can never take the loader down.
   defp call(mod, fun, arg) do
     # under interactive code loading (`mix run`, dev) a module is loaded on first use, and
     # function_exported?/3 answers false for a module that is not loaded yet
@@ -60,6 +63,8 @@ defmodule Hotcode.Hook do
     if function_exported?(mod, fun, 1), do: apply(mod, fun, [arg]), else: :ok
   rescue
     e -> {:error, Exception.message(e)}
+  catch
+    kind, reason -> {:error, Exception.format_banner(kind, reason)}
   end
 
   defp call_safely(mod, fun, arg) do

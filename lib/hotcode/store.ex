@@ -48,7 +48,11 @@ defmodule Hotcode.Store do
   strictly increasing `seq` (they are replayed in `seq` order, merged with whatever `store_dir`
   holds; a `seq` already in `store_dir` is taken from there), and the `base` fit. Whoever
   controls the fetched list can therefore withhold or reorder patches, never run code the
-  signers did not sign. The list must name what should be live: an envelope that was rolled back
+  signers did not sign. A fetched envelope is verified before its `seq` is used for ordering;
+  one that fails verification, that does not apply, or that claims the `seq` of a different
+  envelope is skipped and reported on its own (`Hotcode.Audit` `:rejected`), and an exact copy
+  of another is skipped silently. A fetched envelope never causes the files of `store_dir` to be
+  discarded. The list must name what should be live: an envelope that was rolled back
   must be removed from it (a node with a durable `store_dir` remembers its own rollbacks; a fresh
   container does not). With `store_dir` set as well, fetched envelopes that apply are written
   there, so a peer can pull them (`convergence`).
@@ -231,22 +235,18 @@ defmodule Hotcode.Store do
     end
   end
 
-  # The path is `store_dir` (operator configuration) and a file name listed from it.
-  # sobelow_skip ["Traversal.FileModule"]
   defp read_if(file, version, revoked) do
     with {:ok, %{version: ^version, seq: seq}} <- label(file),
          false <- MapSet.member?(revoked, seq) do
-      File.read(file)
+      read_regular(file)
     else
       _ -> nil
     end
   end
 
   # the version and seq a stored envelope's statement names; a label, not a verification
-  # The path is `store_dir` (operator configuration) and a file name listed from it.
-  # sobelow_skip ["Traversal.FileModule"]
   defp label(file) do
-    with {:ok, bytes} <- File.read(file),
+    with {:ok, bytes} <- read_regular(file),
          {:ok, %{statement: statement}} <- Hotcode.Envelope.unpack(bytes),
          {:ok, %{"version" => v, "seq" => seq}} when is_binary(v) and is_integer(seq) <-
            Hotcode.JSON.decode(statement) do
@@ -292,11 +292,11 @@ defmodule Hotcode.Store do
   @doc """
   A `store_fetch` function for a directory: the `*.hcp` files in `dir`, in file-name order (the
   replay order is the statements' `seq` anyway). `{:ok, []}` when the directory does not exist.
+  Only regular files are read (a symlink, a FIFO or a device is skipped, and a symlink is never
+  followed), and only up to the envelope size cap (`Hotcode.Envelope.max_bytes/0`): a larger
+  file is skipped.
   """
   @spec fetch_dir(Path.t()) :: {:ok, [binary()]}
-  # The directory is the operator's own `store_fetch` configuration; only `*.hcp` names listed
-  # in it are read, and every envelope read is verified like a stored one.
-  # sobelow_skip ["Traversal.FileModule"]
   def fetch_dir(dir) do
     case File.ls(dir) do
       {:ok, names} ->
@@ -304,12 +304,29 @@ defmodule Hotcode.Store do
          for(
            name <- Enum.sort(names),
            Path.extname(name) == ".hcp",
-           {:ok, bin} <- [File.read(Path.join(dir, name))],
+           {:ok, bin} <- [read_regular(Path.join(dir, name))],
            do: bin
          )}
 
       {:error, _} ->
         {:ok, []}
+    end
+  end
+
+  # A regular file (checked with lstat: a symlink is not followed), read up to the envelope size
+  # cap. The read itself is bounded too, in case the file is swapped after the lstat.
+  # The paths are `store_dir` or the operator's `store_fetch` directory (configuration) and names
+  # listed from them; every envelope read is verified before anything in it is used.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp read_regular(path) do
+    max = Hotcode.Envelope.max_bytes()
+
+    with {:ok, %File.Stat{type: :regular, size: size}} when size <= max <- File.lstat(path),
+         {:ok, {:ok, bytes}} when byte_size(bytes) <= max <-
+           File.open(path, [:read, :binary, :raw], &:file.read(&1, max + 1)) do
+      {:ok, bytes}
+    else
+      _ -> {:error, :not_a_regular_file_within_the_size_cap}
     end
   end
 
@@ -322,23 +339,84 @@ defmodule Hotcode.Store do
 
   # What to replay: the files of store_dir, as before, plus what `store_fetch` returns. Without a
   # fetch the order is the files' (unchanged); with one, everything is ordered by the statements'
-  # seq (an unreadable one last, where its verification fails), and a seq that store_dir already
-  # holds is taken from store_dir.
+  # seq (an unreadable local file last, where its verification fails), and a seq that store_dir
+  # already holds is taken from store_dir.
+  #
+  # Whoever controls the fetch source must not be able to touch the local store, so a fetched
+  # envelope is verified BEFORE its seq is used for ordering, and one that fails verification,
+  # repeats another one, or claims the seq of a different envelope is dropped on its own.
   defp sources do
     local = if enabled?(), do: Enum.map(files(), &{:file, &1}), else: []
 
     case fetch_hook() && fetched() do
-      nil ->
-        local
-
-      [] ->
-        local
-
-      fetched ->
-        have = local |> Enum.map(&seq_of/1) |> MapSet.new()
-        new = Enum.reject(fetched, &MapSet.member?(have, seq_of(&1)))
-        Enum.sort_by(local ++ new, &(seq_of(&1) || :infinity))
+      nil -> local
+      [] -> local
+      fetched -> merge(local, fetched)
     end
+  end
+
+  defp merge(local, fetched) do
+    have = Map.new(local, &{seq_of(&1), &1})
+
+    new =
+      fetched
+      |> Enum.flat_map(&verified/1)
+      |> Enum.reduce({[], %{}}, &dedupe(&1, &2, have))
+      |> elem(0)
+      |> Enum.reverse()
+
+    Enum.sort_by(local ++ new, &(seq_of(&1) || :infinity))
+  end
+
+  defp verified({:fetched, i, bin} = source) do
+    case Hotcode.Trust.verify(bin, mode: :stored) do
+      {:ok, bundle, ctx} -> [{:fetched, i, bin, loaded(bundle, ctx)}]
+      {:error, reason} -> refuse_fetched(source, {:verification_failed, reason})
+    end
+  rescue
+    e -> refuse_fetched(source, {:verification_failed, Exception.message(e)})
+  end
+
+  # an equal seq with the same bytes is a copy (skipped); with other bytes it is refused
+  defp dedupe(source, {kept, seen}, have) do
+    seq = seq_of(source)
+    sha = sha(source)
+
+    case Map.get(seen, seq) || stored_sha(have[seq]) do
+      nil ->
+        {[source | kept], Map.put(seen, seq, sha)}
+
+      ^sha ->
+        {kept, seen}
+
+      _other ->
+        refuse_fetched(source, {:seq_conflict, seq})
+        {kept, seen}
+    end
+  end
+
+  defp sha({:fetched, _, bin, _}), do: Hotcode.Hash.file(bin)
+
+  defp stored_sha(nil), do: nil
+
+  defp stored_sha({:file, path}) do
+    case read_regular(path) do
+      {:ok, bytes} -> Hotcode.Hash.file(bytes)
+      _ -> :unreadable
+    end
+  end
+
+  defp refuse_fetched(source, reason) do
+    Logger.error(
+      "hotcode: fetched patch #{name(source)} rejected (#{inspect(reason, limit: 6)}); skipping it"
+    )
+
+    Hotcode.Audit.record(:rejected, %{
+      stored_patch: name(source),
+      reason: inspect(reason, limit: 6)
+    })
+
+    []
   end
 
   defp fetched do
@@ -372,19 +450,12 @@ defmodule Hotcode.Store do
     end
   end
 
-  defp seq_of({:fetched, _, bin}) do
-    with {:ok, %{statement: statement}} <- Hotcode.Envelope.unpack(bin),
-         {:ok, %{"seq" => seq}} when is_integer(seq) <- Hotcode.JSON.decode(statement) do
-      seq
-    else
-      _ -> nil
-    end
-  rescue
-    _ -> nil
-  end
+  # verified already (see `verified/1`)
+  defp seq_of({:fetched, _, _, loaded}), do: elem(loaded, 3)
 
   defp name({:file, path}), do: Path.basename(path)
   defp name({:fetched, i, _}), do: "fetched ##{i}"
+  defp name({:fetched, i, _, _}), do: "fetched ##{i}"
 
   defp do_reapply([], _prev_seq, _revoked), do: :ok
 
@@ -423,12 +494,22 @@ defmodule Hotcode.Store do
         do_reapply(rest, prev_seq, revoked)
 
       true ->
-        discard(all, source, :no_longer_fits_this_release)
+        failed(all, source, :no_longer_fits_this_release, prev_seq, revoked)
 
       {:error, reason} ->
-        discard(all, source, reason)
+        failed(all, source, reason, prev_seq, revoked)
     end
   end
+
+  # A fetched envelope that does not apply is skipped on its own: the fetch source must never be
+  # able to make the node give up its local store. A local file that does not apply discards
+  # itself and every later file, as before.
+  defp failed([_ | rest], {:fetched, _, _, _} = source, reason, prev_seq, revoked) do
+    refuse_fetched(source, reason)
+    do_reapply(rest, prev_seq, revoked)
+  end
+
+  defp failed(all, source, reason, _prev_seq, _revoked), do: discard(all, source, reason)
 
   # a fetched envelope is not ours to delete
   # The path is `store_dir` (operator configuration) and a file name listed from it.
@@ -437,27 +518,21 @@ defmodule Hotcode.Store do
   defp drop_revoked(_fetched), do: :ok
 
   defp label_of({:file, _}), do: "stored"
-  defp label_of({:fetched, _, _}), do: "fetched"
+  defp label_of({:fetched, _, _, _}), do: "fetched"
 
   # a fetched envelope that applied is kept in store_dir too (when there is one), where peers
   # converging forward can pull it and where its rollback can be remembered
-  defp keep({:fetched, _, bin}), do: if(enabled?(), do: write("hcp", bin), else: :ok)
+  defp keep({:fetched, _, bin, _}), do: if(enabled?(), do: write("hcp", bin), else: :ok)
   defp keep(_), do: :ok
 
   # -> {:ok, bundle, force, seq, base}  where base: %{module_name => md5 | nil}
-  defp load({:fetched, _, envelope}) do
-    case Hotcode.Trust.verify(envelope, mode: :stored) do
-      {:ok, bundle, ctx} -> loaded(bundle, ctx)
-      {:error, reason} -> {:error, {:verification_failed, reason}}
-    end
-  end
+  # verified when it was fetched (see `verified/1`)
+  defp load({:fetched, _, _, loaded}), do: loaded
 
   defp load({:file, file}), do: load_file(Path.extname(file), file)
 
-  # The path is `store_dir` (operator configuration) and a file name listed from it.
-  # sobelow_skip ["Traversal.FileModule"]
   defp load_file(".hcp", file) do
-    with {:ok, envelope} <- File.read(file),
+    with {:ok, envelope} <- read_regular(file),
          {:ok, bundle, ctx} <- Hotcode.Trust.verify(envelope, mode: :stored) do
       loaded(bundle, ctx)
     else
@@ -517,8 +592,8 @@ defmodule Hotcode.Store do
     })
 
     # kept, renamed, as evidence (and so one failure at boot does not destroy every patch for
-    # good): they no longer match the *.hcp pattern, so nothing replays them. A fetched one is
-    # not ours to rename: it is skipped, with every later one.
+    # good): they no longer match the *.hcp pattern, so nothing replays them. Only local files
+    # are renamed: a fetched one is not ours.
     stamp = System.os_time(:second)
     for {:file, file} <- all, do: File.rename(file, "#{file}.rejected-#{stamp}")
     :ok

@@ -253,6 +253,11 @@ defmodule Hotcode.Table do
   # `{:error, name, reason}` for a table the real migration would refuse. A table whose module
   # has no shadow is left to the real migration, and so is an exception that may come from a
   # call to another module of the patch (`raises_trusted: false`).
+  #
+  # The check runs in a task of its own, bounded by `table_check: [timeout_ms:]` (default 60 s):
+  # an upgrade step that never returns refuses the release (`{:check_timed_out, ms}`) instead of
+  # holding the loader. A table with more rows than `table_check: [max_rows:]` (default
+  # 10_000_000) is refused before any row is copied (`{:too_many_rows, rows, max}`).
   def check_changed(changed, shadows) do
     entries =
       for {name, mod, vsn, tid} <- Keeper.all(),
@@ -262,12 +267,53 @@ defmodule Hotcode.Table do
           function_exported?(shadow.mod, :__hotcode_table__, 0),
           do: {name, vsn, tid, shadow}
 
+    limits = check_limits()
+
     Enum.reduce_while(entries, :ok, fn {name, from, tid, shadow}, :ok ->
-      case check_table(from, tid, shadow) do
+      case bounded_check(from, tid, shadow, limits) do
         :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, name, Hotcode.Shadow.from_shadow(reason, shadow)}}
       end
     end)
+  end
+
+  @check_timeout_ms 60_000
+  @check_max_rows 10_000_000
+
+  defp check_limits do
+    cfg = Application.get_env(:hotcode, :table_check, [])
+
+    %{
+      timeout: Keyword.get(cfg, :timeout_ms, @check_timeout_ms),
+      max_rows: Keyword.get(cfg, :max_rows, @check_max_rows)
+    }
+  end
+
+  defp bounded_check(from, tid, shadow, limits) do
+    rows = :ets.info(tid, :size)
+
+    if is_integer(rows) and rows > limits.max_rows,
+      do: {:error, {:too_many_rows, rows, limits.max_rows}},
+      else: timed_check(from, tid, shadow, limits.timeout)
+  end
+
+  defp timed_check(from, tid, shadow, timeout) do
+    task = Task.async(fn -> safe_check(from, tid, shadow) end)
+
+    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      {:exit, reason} -> {:error, {:check_crashed, reason}}
+      nil -> {:error, {:check_timed_out, timeout}}
+    end
+  end
+
+  # never lets the task crash: it is linked to the loader
+  defp safe_check(from, tid, shadow) do
+    check_table(from, tid, shadow)
+  rescue
+    e -> {:error, {:check_crashed, Exception.message(e)}}
+  catch
+    kind, reason -> {:error, {:check_crashed, {kind, reason}}}
   end
 
   defp check_table(from, tid, %{mod: mod} = shadow) do
@@ -328,6 +374,17 @@ defmodule Hotcode.Table do
 
   def describe_failure(name, {:step_failed, fun, step, message}),
     do: "table #{inspect(name)}: #{fun}(#{step}, row) raised: #{message}"
+
+  def describe_failure(name, {:check_timed_out, ms}),
+    do:
+      "table #{inspect(name)}: the check of its rows on a copy did not finish within #{ms} ms " <>
+        "(table_check: [timeout_ms: #{ms}]); an upgrade/2 or downgrade/2 step may never return"
+
+  def describe_failure(name, {:too_many_rows, rows, max}),
+    do:
+      "table #{inspect(name)} has #{rows} rows, more than table_check: [max_rows: #{max}]: the " <>
+        "migration copies every row into memory. Raise max_rows, or keep the rows versioned " <>
+        "(row_vsn/1) and migrate them on read"
 
   def describe_failure(name, other), do: "table #{inspect(name)}: #{inspect(other)}"
 

@@ -238,7 +238,11 @@ and its own state, and carries out the answer. There is no coordinator for the s
     statement (`Hotcode.Loader.allow_retry/2`), and only because a resume it verified itself asked
     for it. The replay counter is not lowered; another statement, an older one, or a release
     undone by anything else (a signed rollback, a roll, the deadman's or a halted spread's undo)
-    is never re-applied this way. A restart forgets the arming.
+    is never re-applied this way. A restart forgets the arming. A node that already runs the
+    release decides from the rollout policy of its own verified stack entry, never from a row in
+    the table. When rows disagree about the policy for the same `{version, seq}`, the release
+    halts with `{:policy_conflict, nodes}`. Once a node has verified a resume, a row's epoch
+    counts only up to that resume's `seq`, so a forged epoch cannot keep a release halted.
 11. **Done.** Every reachable node runs it, past its health check, or failed.
 
 **Resume and undo, the race.** Both take the roll lock `{Hotcode.Rollout, _}` on every reachable

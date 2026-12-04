@@ -10,7 +10,8 @@ if Code.ensure_loaded?(Igniter) do
 
     * adds `config :hotcode` to `config/runtime.exs` for `:prod`: the `audience` (`--audience`,
       default `"prod"`), `allowed_prefixes` (your application's module prefix, plus `MyAppWeb`
-      for a Phoenix application and every other top-level namespace defined under `lib/`), `store_dir`
+      for a Phoenix application and the first segment of every other top-level `defmodule` under
+      `lib/` that no other application owns, each named in a notice), `store_dir`
       (`--store-dir`, default `/var/lib/<app>/hotcode`) and `threshold: 1`;
     * adds Credo to your dev and test dependencies and the Hotcode rules to `.credo.exs`
       (`--no-credo` to skip), see `mix hotcode.check`;
@@ -50,7 +51,9 @@ if Code.ensure_loaded?(Igniter) do
 
       {igniter, prefixes} = prefixes(igniter, app, prefix)
 
-      igniter
+      prefixes
+      |> Enum.reject(&(&1 in [prefix, prefix <> "Web"]))
+      |> Enum.reduce(igniter, &extra_prefix_notice/2)
       |> configure_node(opts[:audience], prefixes, store_dir, opts[:threshold])
       |> jason_on_old_elixir()
       |> credo(opts[:credo])
@@ -65,7 +68,20 @@ if Code.ensure_loaded?(Igniter) do
 
       allowed_prefixes: #{inspect(prefixes)}. A patch ships only modules under these names
       ("#{prefix}" does not match "#{prefix}Web"): add any namespace you ship that is not listed.
+
+      Set `public_urls: ["https://this-node.example:4747"]` in the same `config :hotcode`, to the
+      URLs clients use to reach this node. Without it a hostile entry in a fleet push list can
+      relay a request the operator signed to this node (security guide, "The HTTP endpoint").
       """)
+    end
+
+    defp extra_prefix_notice(name, igniter) do
+      Igniter.add_notice(
+        igniter,
+        "allowed_prefixes includes #{inspect(name)}: a top-level module defined under lib/. " <>
+          "Every module named #{name} or #{name}.* can then be replaced by a signed patch; " <>
+          "remove it from config/runtime.exs if that is not your code."
+      )
     end
 
     # A value that is already configured stays: running the installer again must not lower a
@@ -93,36 +109,66 @@ if Code.ensure_loaded?(Igniter) do
           do: [prefix <> "Web"],
           else: []
 
-      {igniter, found} = lib_namespaces(igniter)
+      {igniter, found} = lib_namespaces(igniter, app)
       {igniter, Enum.uniq([prefix | web] ++ Enum.sort(found))}
     end
 
-    # The first segment of every `defmodule` under lib/, except Elixir's own namespaces (a
-    # `Mix.Tasks.*` task must not open `Mix` to patches).
-    defp lib_namespaces(igniter) do
+    # The first segment of every TOP-LEVEL `defmodule` under lib/ (a nested `defmodule Plug`
+    # inside `MyApp` is `MyApp.Plug`, and code inside a `@moduledoc` is text, so neither counts),
+    # except a namespace that belongs to another application (Elixir's own, so that a
+    # `Mix.Tasks.*` task does not open `Mix` to patches, or a dependency's: `defimpl` or a
+    # `defmodule Plug.Something` must not open `Plug`).
+    defp lib_namespaces(igniter, app) do
       igniter = Igniter.include_glob(igniter, "lib/**/*.ex")
 
       found =
         for source <- Rewrite.sources(igniter.rewrite),
             String.starts_with?(source.path, "lib/"),
-            [_, name] <-
-              Regex.scan(~r/^\s*defmodule\s+([A-Z]\w*)/m, Rewrite.Source.get(source, :content)),
-            not elixir_namespace?(name),
+            name <- top_level_namespaces(Rewrite.Source.get(source, :content)),
+            name not in ["", "Elixir"],
+            not other_app?(name, app),
             uniq: true,
             do: name
 
       {igniter, found}
     end
 
-    defp elixir_namespace?(name) do
-      mod = Module.concat([name])
-
-      Code.ensure_loaded?(mod) and
-        match?(
-          {:ok, app} when app in [:elixir, :mix, :iex, :logger, :ex_unit, :eex],
-          :application.get_application(mod)
-        )
+    defp top_level_namespaces(content) do
+      case Code.string_to_quoted(content) do
+        {:ok, {:__block__, _, forms}} -> Enum.flat_map(forms, &defmodule_namespace/1)
+        {:ok, form} -> defmodule_namespace(form)
+        {:error, _} -> []
+      end
     end
+
+    defp defmodule_namespace({:defmodule, _, [{:__aliases__, _, [first | _]}, _]})
+         when is_atom(first),
+         do: [Atom.to_string(first)]
+
+    defp defmodule_namespace(_form), do: []
+
+    # a module of that name exists here and is owned by an application other than this one
+    defp other_app?(name, app) do
+      mod = Module.concat([name])
+      Code.ensure_loaded?(mod) and owner(mod) not in [nil, Atom.to_string(app)]
+    end
+
+    defp owner(mod) do
+      case :application.get_application(mod) do
+        {:ok, owner} -> Atom.to_string(owner)
+        :undefined -> owner_from_path(:code.which(mod))
+      end
+    end
+
+    # .../lib/<app>/ebin/<Module>.beam
+    defp owner_from_path(path) when is_list(path) do
+      case path |> to_string() |> Path.split() |> Enum.reverse() do
+        [_beam, "ebin", owner | _] -> owner
+        _ -> nil
+      end
+    end
+
+    defp owner_from_path(_), do: nil
 
     # `JSON` is in Elixir from 1.18; before that Hotcode uses Jason (an optional dependency)
     defp jason_on_old_elixir(igniter) do

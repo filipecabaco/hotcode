@@ -18,6 +18,7 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `store_fetch` | none | `{m, f, a}` returning `{:ok, [signed_envelope]}`, called at boot: the envelopes this node should run, verified and re-applied like stored ones. For nodes without a durable disk; see [Ephemeral disks and immutable images](#ephemeral-disks-and-immutable-images) |
 | `wait_for_old_code` | `0` | ms a deploy waits, before its preflight, for processes that still run the old version of a module it replaces (at most 10 minutes); a caller's `--wait-for-old-code` overrides it. See [Draining long-running work](#draining-long-running-work) |
 | `server` | none | `[port: 4747, ip: {127,0,0,1}, tls: [certfile: "...", keyfile: "..."]]` |
+| `public_urls` | `[]` | the URLs operators and CI use to reach THIS node (`["https://node-a.internal:4747", "https://10.0.0.5:4747"]`, as written in `--targets`). Every request signs the address it was sent to; with this set the node refuses a request signed for any other address, so a hostile fleet target cannot relay an operator's signed request to it. Empty: any address is accepted. See [The HTTP endpoint](security.md#the-http-endpoint) |
 | `allow_app_restart` | `[]` | applications that may be restarted in place (the signers must also ask) |
 | `retain_state` | `[]` | supervisor child ids whose state survives a spec change |
 | `supervision` | `:auto` | `:report` reports child changes instead of applying them |
@@ -25,7 +26,9 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `hosts` | `[]` | libraries that host your behaviour, so a deploy changing your module reaches their processes: `GenStage` and `:gen_event` (built in), `{Host, mod_key}`, `{Host, mod_key, state_key}` or `{Host, {M, F}}`. See [State migration](state-migration.md#behaviours-hosted-by-a-library) |
 | `hooks` | `[]` | modules implementing `Hotcode.Hook` |
 | `block_on_closure_in_state` | `false` | `true`: a closure of a patched module found in the state of a process the deploy touches is a block (`:closure_in_state`), not a warning. See [Troubleshooting](troubleshooting.md#analyzer-findings) |
-| `struct_scan` | `[concurrency: 16, suspend_concurrency: 1, timeout_ms: 300]` | how a deploy reads states and suspends processes: states read at the same time, suspensions at the same time (1: one after the other), the `:sys.get_state` timeout per process (a process slower than that counts as a holder and is suspended); `max_processes: n` refuses in the plan a struct scan that would read more states (`:struct_scan_limit`) and caps the states read for closures; `only: [MyApp.Session, "MyAppWeb.*"]` reads, for a changed struct, only processes whose initial-call module matches. See [Struct scan at scale](#struct-scan-at-scale) |
+| `struct_scan` | `[concurrency: 16, suspend_concurrency: 1, timeout_ms: 300, max_processes: 50_000]` | how a deploy reads states and suspends processes: states read at the same time, suspensions at the same time (1: one after the other), the `:sys.get_state` timeout per process (a process slower than that counts as a holder and is suspended); `max_processes: n` refuses in the plan a struct scan that would read more states (`:struct_scan_limit`) and caps the states read for closures (`:infinity` removes the cap); `only: [MyApp.Session, "MyAppWeb.*"]` reads, for a changed struct, only processes whose initial-call module matches. Only processes that answer `:sys` are read. See [Struct scan at scale](#struct-scan-at-scale) |
+| `plan_new_atoms` | `[per_plan: 20_000, per_boot: 100_000]` | a plan signed by fewer than `threshold` keys may create at most `per_plan` atoms this node does not have yet, and all such plans together at most `per_boot` until the node restarts; over either, `{:too_many_atoms, count, limit}`. See [Security](security.md#what-the-node-checks-in-order) |
+| `table_check` | `[timeout_ms: 60_000, max_rows: 10_000_000]` | the check of a `Hotcode.Table`'s rows on a copy before loading: a check that does not finish in `timeout_ms` (an `upgrade/2` step that loops) refuses the release, and so does a table with more than `max_rows` rows, before any row is copied |
 | `health_check` | none | `{module, function, args}` returning `:ok`/`true` or `{:error, _}`, run on each upgraded node |
 | `settle` | `0` | ms to wait before the health check |
 | `node_timeout` | `600_000` | ms to wait for one node during a rollout |
@@ -205,9 +208,12 @@ hotcode push patch.hcp https://app-1:4747 --key env:HOTCODE_KEY --wait-for-old-c
 ```
 
 (also `mix hotcode.deploy --wait-for-old-code`, and the fleet push). Before its preflight, every
-node the deploy targets re-checks those modules every 250 ms until no process runs their old
-code, or the time is up (at most 10 minutes); whatever still lingers then is refused as before.
-The wait happens outside the loader, so status requests are answered meanwhile.
+node the deploy targets verifies the envelope (signatures from `threshold` trusted keys,
+audience, expiry, replay counter, module policy; one that does not verify makes no node wait),
+then re-checks those modules every 250 ms until no process runs their old code, or the time is
+up (at most 10 minutes); whatever still lingers then is refused as before. The wait happens
+outside the loader and before the roll lock is taken, so status requests, other rolls and a
+spread's pulls go on meanwhile.
 `config :hotcode, wait_for_old_code: 60_000` makes it the node's default for every deploy that
 does not ask for a time itself.
 
@@ -291,6 +297,15 @@ process whose initial call is a module under `allowed_prefixes` has its state re
 same reads serve the closure check (`:closure_in_state`). A deploy reads twice (its plan, then
 the processes to suspend), so its time includes two scans.
 
+Only processes that speak the `:sys` protocol are read: a gen_server, gen_statem or gen_event
+loop (a LiveView or a channel runs in one). A `Task`, an `Agent` started with a fun or a spawned
+loop under `allowed_prefixes` is sent nothing, since it would never answer: the plan lists such
+processes in one `:state_not_read` warning. One of them that holds a struct the patch changes
+keeps the old shape. The test is the process's current stack: a server loop frame in it means
+`:sys`; a stack of 8 frames or more (the rest is cut off) or none (hibernating) is read as before.
+A state larger than 20 000 terms or deeper than 24 levels is not walked to the end: the process
+counts as a holder and is suspended, as a process that does not answer in time is.
+
 Measured with `mix test --only bench test/struct_scan_bench_test.exs` on an Apple M5 Pro (18
 schedulers), OTP 29, Elixir 1.20. The holders are `GenServer`s whose state holds the struct;
 "busy" holders handle one 2 ms message after another, so the run queue holds about as many
@@ -330,10 +345,12 @@ The settings (`config :hotcode, struct_scan: [...]`):
   cheapest way to keep tens of thousands of unrelated processes out of the scan. A process whose
   own module is in the patch is always reached. A holder left out keeps the old struct shape under
   the new code: list every module whose processes can hold the struct.
-* `max_processes: n`: the plan refuses (`:struct_scan_limit`, a block) a struct scan that would
-  read more than `n` states, before reading any, and reads at most `n` states of the processes the
-  deploy suspends anyway when looking for closures (`:closure_scan_sampled`). Use it so that a
-  deploy on an unexpectedly large node stops with a reason instead of stalling.
+* `max_processes: n` (default 50 000): the plan refuses (`:struct_scan_limit`, a block) a struct
+  scan that would read more than `n` states, before reading any, and reads at most `n` states of
+  the processes the deploy suspends anyway when looking for closures (`:closure_scan_sampled`).
+  A deploy on an unexpectedly large node then stops with a reason instead of stalling. A node that
+  really holds more candidate processes narrows them with `only:` or raises the number
+  (`:infinity` turns the limit off).
 * `concurrency` (default 16) and `timeout_ms` (default 300): reads in flight and the time a
   process has to answer. Raising either helps only when the node has idle schedulers.
 * `suspend_concurrency` (default 1, one after the other): suspensions in flight. All or none, as
@@ -538,7 +555,10 @@ If `false` the node is locked: see above.
 ### Deploys refused after repeated failures (`lockout`)
 
 Five rejected envelopes in a minute lock deploys for five minutes. Find out who sent them
-(`rejected` entries). When resolved, wait, or call `Hotcode.unlock/0`.
+(`rejected` entries). When resolved, wait, or call `Hotcode.unlock/0`. Refused plans
+(`POST /plan`, which needs one signature), refused signed promotes and refused signed resumes
+count too, and a locked-out node refuses promotes and resumes as it refuses deploys. A signed
+rollback still works.
 
 ### Revoking a signer
 

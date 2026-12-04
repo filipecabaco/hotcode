@@ -54,18 +54,122 @@ defmodule Hotcode.Hash do
     |> sha256()
   end
 
-  # `@external_resource` holds absolute paths, so the same dependency built in two
-  # directories would otherwise differ. `:safe` is not usable here: an attribute can name an atom
-  # this VM has not seen yet, and the digest must not depend on which atoms exist. The beams
-  # reach this only after the envelope's signatures were checked (`Trust.verify` unpacks the
-  # bundle after `check_signatures`), or come from this node's own build and loaded code.
-  # sobelow_skip ["Misc.BinToTerm"]
+  # `@external_resource` holds absolute paths, so the same dependency built in two directories
+  # would otherwise differ: the `Attr` chunk is hashed without those entries.
+  #
+  # The chunk comes from a beam no one may have authenticated yet (`mix hotcode.sign` and
+  # `describe` read an envelope before anyone signed it; a `:plan` needs one signature, not the
+  # threshold), so decoding it must create no atom and inflate nothing:
+  #
+  #   1. a chunk of at most 1 MB that is not a compressed term is decoded with `:safe` (no new
+  #      atoms), the entries dropped, the rest encoded again. This is the digest of every
+  #      earlier version.
+  #   2. when that is refused (the chunk names an atom this VM does not have yet, which a
+  #      legitimate attribute may do) or the chunk is larger, the top-level list is split into its
+  #      elements by walking the external term format without decoding anything, and the
+  #      `external_resource` elements are left out. For a chunk the compiler wrote (canonical
+  #      encoding), these are exactly the bytes step 1 produces, so a node that lacks an atom gets
+  #      the same digest as a builder that has it.
+  #   3. anything else (a compressed term, a shape the walk does not know) is hashed as its raw
+  #      bytes, nothing removed.
+  @max_decoded_attrs 1024 * 1024
+
+  defp normalize_attrs(<<131, 80, _::binary>> = data), do: data
+  defp normalize_attrs(data) when byte_size(data) > @max_decoded_attrs, do: by_elements(data)
+
   defp normalize_attrs(data) do
-    data
-    |> :erlang.binary_to_term()
-    |> Enum.reject(fn {key, _} -> key in @build_attrs end)
-    |> :erlang.term_to_binary()
+    case safe_decode(data) do
+      {:ok, attrs} when is_list(attrs) ->
+        attrs |> Enum.reject(&build_attr?/1) |> :erlang.term_to_binary()
+
+      _ ->
+        by_elements(data)
+    end
   end
+
+  # `:safe` refuses any atom this VM does not have yet (and new external fun references), and
+  # the clauses above only let through a chunk of at most 1 MB that is not a compressed term, so
+  # this decoding creates no atom and inflates nothing.
+  # sobelow_skip ["Misc.BinToTerm"]
+  defp safe_decode(data) do
+    {:ok, :erlang.binary_to_term(data, [:safe])}
+  rescue
+    ArgumentError -> :error
+  end
+
+  defp build_attr?({key, _}), do: key in @build_attrs
+  defp build_attr?(_), do: false
+
+  defp by_elements(<<131, 108, n::32, rest::binary>> = data) do
+    case split(rest, n, []) do
+      {:ok, elements, <<106>>} -> elements |> Enum.reject(&build_attr_bytes?/1) |> encode_list()
+      _ -> data
+    end
+  end
+
+  defp by_elements(data), do: data
+
+  defp encode_list([]), do: <<131, 106>>
+
+  defp encode_list(elements),
+    do: IO.iodata_to_binary([<<131, 108, length(elements)::32>>, elements, <<106>>])
+
+  @build_attr_names Enum.map(@build_attrs, &Atom.to_string/1)
+
+  # a 2-tuple whose first element is one of the atoms in `@build_attrs`, in any atom encoding
+  defp build_attr_bytes?(<<104, 2, tag, len, name::binary-size(len), _::binary>>)
+       when tag in [115, 119],
+       do: name in @build_attr_names
+
+  defp build_attr_bytes?(<<104, 2, tag, len::16, name::binary-size(len), _::binary>>)
+       when tag in [100, 118],
+       do: name in @build_attr_names
+
+  defp build_attr_bytes?(_), do: false
+
+  # the byte spans of the next `n` terms
+  defp split(bin, 0, acc), do: {:ok, Enum.reverse(acc), bin}
+  defp split(bin, n, _acc) when n > byte_size(bin), do: :error
+
+  defp split(bin, n, acc) do
+    case skip(bin, 1) do
+      {:ok, rest} ->
+        split(rest, n - 1, [binary_part(bin, 0, byte_size(bin) - byte_size(rest)) | acc])
+
+      :error ->
+        :error
+    end
+  end
+
+  # Skips `k` terms of the external term format, without decoding any of them. Tail recursive,
+  # each term consumes at least one byte, so the work is bounded by the chunk's size. Pids,
+  # ports, references, funs and anything unknown return `:error`.
+  defp skip(bin, 0), do: {:ok, bin}
+  defp skip(bin, k) when k > byte_size(bin), do: :error
+  defp skip(<<97, r::binary>>, k), do: drop(r, 1, k - 1)
+  defp skip(<<98, r::binary>>, k), do: drop(r, 4, k - 1)
+  defp skip(<<99, r::binary>>, k), do: drop(r, 31, k - 1)
+  defp skip(<<70, r::binary>>, k), do: drop(r, 8, k - 1)
+  defp skip(<<t, len::16, r::binary>>, k) when t in [100, 107, 118], do: drop(r, len, k - 1)
+  defp skip(<<t, len, r::binary>>, k) when t in [115, 119], do: drop(r, len, k - 1)
+  defp skip(<<109, len::32, r::binary>>, k), do: drop(r, len, k - 1)
+  defp skip(<<77, len::32, _bits, r::binary>>, k), do: drop(r, len, k - 1)
+  defp skip(<<110, n, _sign, r::binary>>, k), do: drop(r, n, k - 1)
+  defp skip(<<111, n::32, _sign, r::binary>>, k), do: drop(r, n, k - 1)
+  defp skip(<<104, arity, r::binary>>, k), do: skip(r, k - 1 + arity)
+  defp skip(<<105, arity::32, r::binary>>, k), do: skip(r, k - 1 + arity)
+  defp skip(<<106, r::binary>>, k), do: skip(r, k - 1)
+  # a list: its elements and its tail
+  defp skip(<<108, n::32, r::binary>>, k), do: skip(r, k + n)
+  defp skip(<<116, arity::32, r::binary>>, k), do: skip(r, k - 1 + 2 * arity)
+  # an external fun: module, function, arity
+  defp skip(<<113, r::binary>>, k), do: skip(r, k + 2)
+  defp skip(_bin, _k), do: :error
+
+  defp drop(r, n, k) when byte_size(r) >= n,
+    do: skip(binary_part(r, n, byte_size(r) - n), k)
+
+  defp drop(_r, _n, _k), do: :error
 
   @doc "SHA-256 (lowercase hex) of the exact bytes, as signed."
   @spec file(binary()) :: String.t()

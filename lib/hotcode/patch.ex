@@ -16,6 +16,15 @@ defmodule Hotcode.Patch do
   `dirs` is `[{app_name | :consolidated, ebin_dir}]`; consolidated beams win over
   the regular beam of the same protocol.
 
+  ## Which module policy applies
+
+  Two prefix lists can limit what ships: `opts[:allowed_prefixes]` (the builder's own
+  `config :hotcode, allowed_prefixes:`, passed by `mix hotcode.build`) and the
+  `allowed_prefixes` the manifest reports for the node. A module ships only when every list that
+  is present allows it, so a manifest (which may be a file anyone handed you) can narrow what a
+  build contains but never widen it. Module names from the manifest are compared as strings and
+  never turned into atoms on the build machine.
+
   ## Protocol implementations that cannot ship
 
   `defimpl String.Chars, for: MyApp.Money` compiles to `String.Chars.MyApp.Money`, outside
@@ -50,14 +59,15 @@ defmodule Hotcode.Patch do
           not Map.has_key?(local, name),
           do: name
 
-    # Never ship what the node's module policy would refuse. Typical case: a
-    # dependency built in another directory differs byte for byte (source paths
-    # live inside beams) although nothing changed.
-    prefixes = Keyword.get(opts, :allowed_prefixes, remote["allowed_prefixes"] || [])
+    # Never ship what the module policy would refuse. Typical case: a dependency built in
+    # another directory differs byte for byte (source paths live inside beams) although nothing
+    # changed. Both the local policy (`:allowed_prefixes`) and the manifest's apply: the manifest
+    # can only narrow what ships, never widen it. Names are tested as strings, BEFORE any atom is
+    # made of them: the manifest may come from anywhere (`--manifest FILE`).
+    allowed? = allowed_fun([Keyword.get(opts, :allowed_prefixes, []), remote_prefixes(remote)])
 
-    {changed, skipped_changed} = split_allowed(changed, local, prefixes)
-    removed_mods = Map.new(removed, &{&1, %{module: module_atom(&1)}})
-    {removed, skipped_removed} = split_allowed(removed, removed_mods, prefixes)
+    {changed, skipped_changed} = Enum.split_with(changed, allowed?)
+    {removed, skipped_removed} = Enum.split_with(removed, allowed?)
     skipped = Enum.sort(skipped_changed ++ skipped_removed)
     findings = not_shipped_impls(skipped_changed, local)
     warn(findings)
@@ -76,7 +86,6 @@ defmodule Hotcode.Patch do
 
   defp package(changed, removed, skipped, %{local: local, dirs: dirs, opts: opts} = ctx) do
     entries = for name <- changed, do: {local[name].module, local[name].binary}
-    removed_atoms = Enum.map(removed, &module_atom/1)
     version = Keyword.get_lazy(opts, :version, &default_version/0)
 
     apps =
@@ -89,7 +98,7 @@ defmodule Hotcode.Patch do
 
     with {:ok, binary} <-
            Hotcode.Bundle.build(entries, version,
-             removed: removed_atoms,
+             removed: removed,
              apps: apps,
              versions: versions
            ) do
@@ -122,11 +131,42 @@ defmodule Hotcode.Patch do
     }
   end
 
-  # A module the node reports and the local build no longer has (so its atom may not exist
-  # here): the name comes from the manifest of the node being patched, read by this short-lived
-  # build task, and only names of applications that are part of the local build get here.
-  # sobelow_skip ["DOS.StringToAtom"]
-  defp module_atom(name), do: String.to_atom(name)
+  defp remote_prefixes(%{"allowed_prefixes" => list}) when is_list(list),
+    do: Enum.filter(list, &is_binary/1)
+
+  defp remote_prefixes(_remote), do: []
+
+  # A name passes when every non-empty prefix list allows it (no list at all: everything
+  # passes, as before). A name that is not an atom here (a module the node reports and the local
+  # build no longer has) cannot be a core module, so only the prefix rule applies to it.
+  defp allowed_fun(lists) do
+    checks = for list <- lists, list != [], do: {list, Hotcode.Trust.module_allowed_fun(list)}
+    fn name -> Enum.all?(checks, &name_allowed?(&1, name)) end
+  end
+
+  defp name_allowed?({prefixes, check}, name) do
+    case existing_atom(name) do
+      {:ok, mod} -> check.(mod)
+      :error -> prefix_allowed?(String.replace_prefix(name, "Elixir.", ""), prefixes)
+    end
+  end
+
+  defp existing_atom(name) do
+    {:ok, String.to_existing_atom(name)}
+  rescue
+    ArgumentError -> :error
+  end
+
+  # the `allowed_prefixes` rule of `Hotcode.Trust` on a name: `MyApp` matches `MyApp` and
+  # `MyApp.*`, `MyApp*` matches any name starting with `MyApp`; Hotcode itself never matches
+  defp prefix_allowed?("Hotcode" <> _, _prefixes), do: false
+  defp prefix_allowed?(name, prefixes), do: Enum.any?(prefixes, &prefix_match?(name, &1))
+
+  defp prefix_match?(name, prefix) do
+    if String.ends_with?(prefix, "*"),
+      do: String.starts_with?(name, String.trim_trailing(prefix, "*")),
+      else: name == prefix or String.starts_with?(name, prefix <> ".")
+  end
 
   # version (from the `.app` file next to the beams) of every application a changed module belongs to
   defp app_versions(changed, local, dirs) do
@@ -167,13 +207,6 @@ defmodule Hotcode.Patch do
 
   defp ship?(%{"md5" => md5}, md5, _hash, _app, _apps), do: false
   defp ship?(_, _, _, _, _), do: true
-
-  defp split_allowed(names, _by_name, []), do: {names, []}
-
-  defp split_allowed(names, by_name, prefixes) do
-    allowed? = Hotcode.Trust.module_allowed_fun(prefixes)
-    Enum.split_with(names, fn name -> allowed?.(by_name[name].module) end)
-  end
 
   # A left-out module that is a protocol implementation (the beam says so: Elixir persists
   # `__impl__: [protocol: P, for: T]`) gets a finding: unlike a dependency that merely differs

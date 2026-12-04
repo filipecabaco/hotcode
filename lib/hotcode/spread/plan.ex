@@ -23,27 +23,48 @@ defmodule Hotcode.Spread.Plan do
   The release being spread: the head of the reachable nodes' lineage when its signed statement
   carries a rollout policy, as `%{version:, seq:, policy:, auto_rollback:}`, else `nil` (no
   release, a release without a policy, or a fork, which is never spread).
+
+  The policy is what the rows say, and a row is only what its node says. `me` (the deciding
+  node) takes the policy from its own row when it runs the release: that entry is the one its
+  own loader verified. When the rows that report the same `{version, seq}` do not all carry the
+  same policy and `auto_rollback`, the release carries `conflict: [node]` (every node reporting
+  it) and `summary/3` reports it halted, `{:policy_conflict, nodes}`: a node that forges its
+  row can stop a spread, as it could already by saying it halted, but cannot widen its policy.
   """
-  def release(rows), do: rows |> Hotcode.Cluster.Members.lineage_of() |> release_of(rows)
+  def release(rows, me \\ nil),
+    do: rows |> Hotcode.Cluster.Members.lineage_of() |> release_of(rows, me)
 
-  defp release_of(%{state: state, head: head}, rows)
+  defp release_of(%{state: state, head: head}, rows, me)
        when state in [:behind, :converged] and head != nil,
-       do: Enum.find_value(rows, &policy_head(&1, head))
+       do: rows |> Enum.flat_map(&policy_head(&1, head)) |> chosen(me)
 
-  defp release_of(_lin, _rows), do: nil
+  defp release_of(_lin, _rows, _me), do: nil
+
+  defp chosen([], _me), do: nil
+
+  defp chosen([{_n, first} | _] = heads, me) do
+    rel = heads |> List.keyfind(me, 0, {me, first}) |> elem(1)
+    same = for {n, h} <- heads, {h.version, h.seq} == {rel.version, rel.seq}, do: {n, h}
+
+    if Enum.all?(same, fn {_n, h} -> signed_part(h) == signed_part(rel) end),
+      do: rel,
+      else: Map.put(rel, :conflict, same |> Enum.map(&elem(&1, 0)) |> Enum.sort())
+  end
+
+  defp signed_part(h), do: {h.policy, h.auto_rollback}
 
   # the head's entry on a reachable node, when its signed statement carries a rollout policy
-  defp policy_head({_n, %{status: :up} = r}, head) do
+  defp policy_head({n, %{status: :up} = r}, head) do
     case Map.get(r, :head) do
       %{version: ^head, seq: seq, rollout: %{} = policy} = h ->
-        %{version: head, seq: seq, policy: policy, auto_rollback: h[:auto_rollback]}
+        [{n, %{version: head, seq: seq, policy: policy, auto_rollback: h[:auto_rollback]}}]
 
       _ ->
-        nil
+        []
     end
   end
 
-  defp policy_head(_row, _head), do: nil
+  defp policy_head(_row, _head), do: []
 
   @doc "The role a row says it has for `rel` (`:pending` when it says nothing about it)."
   def role_of(row, %{version: _, seq: _} = rel), do: said_role(Map.get(row, :spread), row, rel)
@@ -70,14 +91,18 @@ defmodule Hotcode.Spread.Plan do
   wants_push:, passed_canaries:, soaking_canaries:, promoted?:, done?:, halted:, known:}`.
 
   `epoch` is the `seq` of the last signed resume this node applied to the release (0: none):
-  failures and halts said before it do not count toward a halt any more.
+  failures and halts said before it do not count toward a halt any more. A row's epoch is what
+  its node says: once this node has verified a resume, only failures and halts said under THAT
+  resume count, so a row claiming an epoch this node never verified (a forged one far in the
+  future, say) cannot keep the release halted past it.
+
+  A release whose rows disagree about its policy (`release/2`, `conflict`) is halted:
+  `{:policy_conflict, nodes}`.
   """
   def summary(rows, rel, epoch \\ 0) do
     up = for {n, %{status: :up} = r} <- rows, do: {n, r}
     holders = for {n, r} <- up, r.version == rel.version, do: n
     failed = for {n, r} <- rows, role_of(r, rel) == :failed, do: n
-    # the failures that count toward the halt: said since the last resume
-    failed_now = for {n, r} <- rows, role_of(r, rel) == :failed, epoch_of(r) >= epoch, do: n
 
     wants_push =
       for {n, r} <- up,
@@ -92,9 +117,6 @@ defmodule Hotcode.Spread.Plan do
     # reachable canaries without a verdict yet: none of them may be overruled by another passing
     soaking = for {n, r} <- up, soaking?(r, rel), do: n
 
-    said_halted = Enum.find_value(rows, fn {_n, r} -> said_halted(r, rel, epoch) end)
-    limit = Policy.halt_limit(rel.policy, length(rows))
-
     %{
       up: up,
       holders: holders,
@@ -105,10 +127,28 @@ defmodule Hotcode.Spread.Plan do
       soaking_canaries: soaking,
       promoted?: Enum.any?(up, fn {_n, r} -> source?(r, rel) end),
       done?: done?(up, upgrading, MapSet.new(failed), rel),
-      halted: halted(length(failed_now), limit, said_halted),
+      halted: conflict_halt(rel) || halt_of(rows, rel, epoch),
       known: length(rows)
     }
   end
+
+  defp conflict_halt(%{conflict: [_ | _] = nodes}), do: {:policy_conflict, nodes}
+  defp conflict_halt(_rel), do: nil
+
+  defp halt_of(rows, rel, epoch) do
+    # the failures that count toward the halt: said since the last resume
+    failed_now =
+      Enum.count(rows, fn {_n, r} ->
+        role_of(r, rel) == :failed and since_resume?(epoch_of(r), epoch)
+      end)
+
+    said_halted = Enum.find_value(rows, fn {_n, r} -> said_halted(r, rel, epoch) end)
+    halted(failed_now, Policy.halt_limit(rel.policy, length(rows)), said_halted)
+  end
+
+  # before any resume (0) everything a node said counts; after one, what was said under it
+  defp since_resume?(_said, 0), do: true
+  defp since_resume?(said, epoch), do: said == epoch
 
   # a canary that passed, or one that already promoted itself
   defp passed?(r, rel), do: passed_role?(role_of(r, rel), r, rel)
@@ -127,7 +167,7 @@ defmodule Hotcode.Spread.Plan do
 
   defp halt_said(%{version: v, seq: s, stage: :halted} = m, rel, epoch)
        when v == rel.version and s == rel.seq do
-    if Map.get(m, :epoch, 0) >= epoch, do: Map.get(m, :reason) || :halted
+    if since_resume?(Map.get(m, :epoch, 0), epoch), do: Map.get(m, :reason) || :halted
   end
 
   defp halt_said(_spread, _rel, _epoch), do: nil
@@ -264,7 +304,7 @@ defmodule Hotcode.Spread.Plan do
     * `:done`: every reachable node runs it (or failed)
     * `:idle`
   """
-  def decide(me, rows, local, now), do: decide_release(release(rows), me, rows, local, now)
+  def decide(me, rows, local, now), do: decide_release(release(rows, me), me, rows, local, now)
 
   defp decide_release(nil, _me, _rows, _local, _now), do: :none
 

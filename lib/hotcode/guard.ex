@@ -39,6 +39,55 @@ defmodule Hotcode.Guard do
 
   def failure(reason), do: GenServer.cast(__MODULE__, {:failure, reason})
 
+  @doc false
+  # A refused signed statement (a deploy, plan, preflight, rollback, promote or resume): audited
+  # as `:rejected`, and counted toward the failure lockout when it could be an attack and the
+  # node is not already locked or locked out. `meta` is added to the audit event.
+  def reject(reason, meta \\ %{}) do
+    if check() == :ok and attack?(reason), do: failure(reason)
+    Hotcode.Audit.record(:rejected, Map.put(meta, :reason, inspect(reason, limit: 8)))
+  end
+
+  @doc false
+  # Whether a refusal could come from someone probing the node: a statement that is not signed
+  # well enough, is not for this node, is stale, or carries bytes that do not hold together.
+  # Every refusal that `Hotcode.Trust` can give once one trusted signature is checked counts
+  # (a `:plan` needs only one). Operational refusals (locked, a base that moved, `requires` not
+  # applied, a hook's veto, lingering old code) do not.
+  def attack?({tag, _})
+      when tag in [
+             :insufficient_signatures,
+             :wrong_audience,
+             :policy_denied,
+             :bad_envelope,
+             :replayed_or_stale,
+             :bad_beam,
+             :bad_archive
+           ],
+      do: true
+
+  def attack?(reason)
+      when reason in [
+             :bundle_hash_mismatch,
+             :malformed_envelope,
+             :bad_statement,
+             :version_mismatch,
+             :expired,
+             :issued_in_the_future,
+             :manifest_mismatch,
+             :bad_manifest,
+             :missing_manifest,
+             :bad_gzip,
+             :bad_zlib,
+             :too_many_entries,
+             :too_large
+           ],
+      do: true
+
+  # a plan below the threshold whose beams would create too many atoms (`Hotcode.Loader`)
+  def attack?({:too_many_atoms, _count, _limit}), do: true
+  def attack?(_reason), do: false
+
   @doc "A fresh challenge for a client to sign a request over. Stores nothing."
   def issue_nonce do
     random = :crypto.strong_rand_bytes(16)

@@ -35,8 +35,11 @@ defmodule Mix.Tasks.Hotcode.Push do
   host; a `health=URL` field in the file overrides it) must answer 2xx within
   `--health-timeout`. More than `--max-failures` failed targets (default 0; a canary failure
   always) halts the push and rolls back the targets it changed with a rollback signed by the same
-  `--key`s, or `--rollback-file F` (pre-signed: needed when one key is below the threshold), or
-  nothing with `--no-rollback`. `--dry-run` surveys only.
+  `--key`s, or `--rollback-file F` (pre-signed: needed when one key is below the threshold;
+  checked before anything is deployed: a rollback of this release's version and audience that
+  outlives `--soak`), or nothing with `--no-rollback`. `--dry-run` surveys only. One `--target`
+  value is one target (no whitespace or control characters); `--targets-cmd` runs without the
+  signing key and cookie variables in its environment.
 
   The result (`--json`) lists every target with its `status`: `deployed`, `skipped`, `planned`,
   `failed`, `unknown` (the request timed out: may still finish, not rolled back),
@@ -200,6 +203,7 @@ defmodule Mix.Tasks.Hotcode.Push do
       do: Hotcode.CLI.fail(:usage, "--key is required: it signs every request to every target")
 
     rollback = rollback_opt(opts, keys)
+    check_rollback_file!(rollback, envelope, opts)
     counts!(opts)
 
     envelope
@@ -222,6 +226,47 @@ defmodule Mix.Tasks.Hotcode.Push do
         {:keys, keys}
     end
   end
+
+  # A pre-signed rollback is only used when the push halts, so a wrong one would be found out at
+  # the worst moment (`rollback_failed`): it is checked before any target is deployed.
+  defp check_rollback_file!({:envelope, rb}, envelope, opts) do
+    with {:ok, release} <- Hotcode.Envelope.describe(envelope),
+         {:ok, undo} <- Hotcode.Envelope.describe(rb),
+         :ok <- rollback_type(undo),
+         :ok <- rollback_target(undo, release),
+         :ok <- rollback_expiry(undo, Hotcode.CLI.duration_opt(opts, :soak, 0)) do
+      :ok
+    else
+      {:error, :unreadable_envelope} ->
+        Hotcode.CLI.fail(:usage, "--rollback-file or the envelope is not a readable envelope")
+
+      {:error, why} ->
+        Hotcode.CLI.fail(:usage, "--rollback-file: " <> why)
+    end
+  end
+
+  defp check_rollback_file!(_rollback, _envelope, _opts), do: :ok
+
+  defp rollback_type(%{type: "rollback"}), do: :ok
+  defp rollback_type(%{type: type}), do: {:error, "it is a #{inspect(type)}, not a rollback"}
+
+  defp rollback_target(%{version: v, audience: a}, %{version: v, audience: a}), do: :ok
+
+  defp rollback_target(undo, release),
+    do:
+      {:error,
+       "it undoes #{inspect(undo.version)} for audience #{inspect(undo.audience)}, " <>
+         "this push deploys #{inspect(release.version)} for #{inspect(release.audience)}"}
+
+  defp rollback_expiry(%{expires_at: %DateTime{} = at}, soak_ms) do
+    needed = DateTime.add(DateTime.utc_now(), soak_ms, :millisecond)
+
+    if DateTime.compare(at, needed) == :gt,
+      do: :ok,
+      else: {:error, "it expires at #{DateTime.to_iso8601(at)}, before this push can finish"}
+  end
+
+  defp rollback_expiry(_undo, _soak_ms), do: {:error, "it has no expiry"}
 
   defp counts!(opts) do
     if (opts[:max_parallel] || 1) < 1, do: Hotcode.CLI.fail(:usage, "--max-parallel: 1 or more")
@@ -285,8 +330,8 @@ defmodule Mix.Tasks.Hotcode.Push do
     lines =
       [
         opts[:targets] && from_file(opts[:targets]),
-        opts[:targets_cmd] && from_cmd(opts[:targets_cmd])
-        | Keyword.get_values(opts, :target)
+        opts[:targets_cmd] && from_cmd(opts[:targets_cmd], opts)
+        | opts |> Keyword.get_values(:target) |> Enum.map(&one_target!/1)
       ]
       |> Enum.reject(&is_nil/1)
       |> Enum.join("\n")
@@ -307,10 +352,36 @@ defmodule Mix.Tasks.Hotcode.Push do
 
   defp from_file(path), do: read!(path)
 
-  defp from_cmd(cmd) do
-    case System.cmd("sh", ["-c", cmd]) do
+  # One `--target` value is ONE target, `URL[=REGION]`: a value with whitespace or a control
+  # character (a CI variable holding a newline) could otherwise add targets or a `health=` URL.
+  defp one_target!(value) do
+    if value =~ ~r/[\s[:cntrl:]]/u,
+      do: Hotcode.CLI.fail(:usage, "--target #{inspect(value)}: one URL[=REGION], no spaces")
+
+    case Hotcode.Fleet.parse_target(value) do
+      {:ok, _} -> value
+      {:error, why} -> Hotcode.CLI.fail(:usage, "--target #{inspect(value)}: #{why}")
+    end
+  end
+
+  # The command (`aws`, `fly`, `jq`...) does not need the signing key or the cookie: they are
+  # removed from its environment.
+  defp from_cmd(cmd, opts) do
+    case System.cmd("sh", ["-c", cmd], env: secret_env(opts)) do
       {out, 0} -> out
       {_, code} -> Hotcode.CLI.fail(:usage, "--targets-cmd exited with #{code}")
     end
+  end
+
+  @secret_vars ["HOTCODE_KEY", "HOTCODE_COOKIE", "RELEASE_COOKIE"]
+
+  @doc false
+  def secret_env(opts) do
+    named =
+      for value <- Keyword.get_values(opts, :key) ++ List.wrap(opts[:cookie]),
+          "env:" <> var <- [value],
+          do: var
+
+    for var <- Enum.uniq(@secret_vars ++ named), do: {var, nil}
   end
 end

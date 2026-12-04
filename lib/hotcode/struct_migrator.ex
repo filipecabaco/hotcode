@@ -45,27 +45,64 @@ defmodule Hotcode.StructMigrator do
   def migrate(term, targets) when map_size(targets) == 0, do: term
   def migrate(term, targets), do: walk(term, targets)
 
+  @max_depth 24
+  @max_terms 20_000
+
   @doc """
-  Whether `term` contains a struct of any of `modules`, at any depth.
+  Whether `term` contains a struct of any of `modules`.
+
+  The walk is bounded like `Hotcode.Closures.find/3`'s: at most `:max_terms` terms (default
+  20_000) and `:max_depth` levels of maps, lists and tuples (default 24). A term it cannot walk
+  whole within that budget counts as holding one (`true`): the loader then treats the process as
+  a holder and suspends it, as it does with a process too busy to show its state.
 
       iex> Hotcode.StructMigrator.holds?(%{a: [{:ok, %{__struct__: Item}}]}, [Item])
       true
       iex> Hotcode.StructMigrator.holds?(%{a: 1}, [Item])
       false
   """
-  @spec holds?(term(), [module()]) :: boolean()
-  def holds?(%{__struct__: mod} = struct, modules),
-    do: mod in modules or holds?(Map.from_struct(struct), modules)
+  @spec holds?(term(), [module()], keyword()) :: boolean()
+  def holds?(term, modules, opts \\ []) do
+    ctx = %{modules: modules, max_depth: Keyword.get(opts, :max_depth, @max_depth)}
+    _budget = look(term, 0, ctx, Keyword.get(opts, :max_terms, @max_terms))
+    false
+  catch
+    :hotcode_holds -> true
+  end
 
-  def holds?(map, modules) when is_map(map),
-    do: Enum.any?(map, fn {k, v} -> holds?(k, modules) or holds?(v, modules) end)
+  # returns the budget left; throws `:hotcode_holds` on a hit or when the budget runs out
+  defp look(_term, _depth, _ctx, budget) when budget <= 0, do: throw(:hotcode_holds)
 
-  def holds?([h | t], modules), do: holds?(h, modules) or holds?(t, modules)
+  defp look(term, depth, %{max_depth: max}, _budget)
+       when depth > max and (is_map(term) or is_list(term) or is_tuple(term)),
+       do: throw(:hotcode_holds)
 
-  def holds?(tuple, modules) when is_tuple(tuple),
-    do: tuple |> Tuple.to_list() |> Enum.any?(&holds?(&1, modules))
+  defp look(%{__struct__: mod} = struct, depth, ctx, budget) do
+    if mod in ctx.modules, do: throw(:hotcode_holds)
+    look(Map.from_struct(struct), depth, ctx, budget)
+  end
 
-  def holds?(_other, _modules), do: false
+  defp look(map, depth, ctx, budget) when is_map(map) do
+    Enum.reduce(map, budget - 1, fn {k, v}, left ->
+      left = look(k, depth + 1, ctx, left)
+      look(v, depth + 1, ctx, left)
+    end)
+  end
+
+  defp look(list, depth, ctx, budget) when is_list(list), do: look_list(list, depth, ctx, budget)
+
+  defp look(tuple, depth, ctx, budget) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> look_list(depth, ctx, budget)
+
+  defp look(_leaf, _depth, _ctx, budget), do: budget - 1
+
+  defp look_list([], _depth, _ctx, budget), do: budget - 1
+
+  defp look_list([h | t], depth, ctx, budget),
+    do: look_list(t, depth, ctx, look(h, depth + 1, ctx, budget - 1))
+
+  # the tail of an improper list
+  defp look_list(tail, depth, ctx, budget), do: look(tail, depth + 1, ctx, budget)
 
   defp walk(%{__struct__: mod} = struct, targets) do
     # structs are not Enumerable, so go through from_struct

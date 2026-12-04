@@ -230,7 +230,7 @@ defmodule HotcodeAudit do
                  do: acc,
                  else: walk(root, path, excludes, acc)
 
-            File.regular?(path) ->
+            regular?(path) ->
               [path | acc]
 
             true ->
@@ -245,6 +245,23 @@ defmodule HotcodeAudit do
 
   defp symlink?(path), do: match?({:ok, %File.Stat{type: :symlink}}, File.lstat(path))
 
+  # a regular file itself, not a symlink to one (lstat): a link may point outside the project or
+  # at a device
+  defp regular?(path), do: match?({:ok, %File.Stat{type: :regular}}, File.lstat(path))
+
+  # A source file larger than this is read only up to it: a scan reads text, and one generated
+  # or hostile file must not make it slow or large.
+  @max_file_bytes 2_000_000
+
+  defp read_capped(path, max \\ @max_file_bytes) do
+    with true <- regular?(path),
+         {:ok, {:ok, bin}} <- File.open(path, [:read, :binary, :raw], &:file.read(&1, max)) do
+      bin
+    else
+      _ -> ""
+    end
+  end
+
   # .ex/.exs under a lib/ directory (any depth: umbrellas, path deps, monorepos); not
   # scripts, configs or tests, which are not shipped in a patch
   defp source?(rel) do
@@ -258,11 +275,7 @@ defmodule HotcodeAudit do
   # -- parsing: lines, heredocs, comments, modules, function blocks ------------------------
 
   defp parse(root, path) do
-    raw =
-      case File.read(path) do
-        {:ok, bin} -> bin
-        _ -> ""
-      end
+    raw = read_capped(path)
 
     lines = raw |> String.split("\n") |> code_lines()
     modules = modules(lines)
@@ -675,7 +688,7 @@ defmodule HotcodeAudit do
   defp shape(root, files, parsed) do
     rel = fn path -> Path.relative_to(path, root) end
     named = fn pattern -> Enum.filter(files, &Regex.match?(pattern, Path.basename(&1))) end
-    read = fn path -> (File.stat!(path).size < 512_000 && File.read!(path)) || "" end
+    read = fn path -> (File.stat!(path).size < 512_000 && read_capped(path)) || "" end
 
     mix_files = named.(~r/^mix\.exs$/)
     mix_text = Enum.map_join(mix_files, "\n", read)
@@ -851,8 +864,8 @@ defmodule HotcodeAudit do
     tool = fn file, pattern ->
       path = Path.join(root, file)
 
-      if File.regular?(path) do
-        Regex.scan(pattern, File.read!(path))
+      if regular?(path) do
+        Regex.scan(pattern, read_capped(path))
         |> Enum.map(fn [_, k, v] -> {norm_tool(k), file, v} end)
       else
         []
