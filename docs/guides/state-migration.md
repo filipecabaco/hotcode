@@ -96,10 +96,12 @@ Rules the macro enforces:
 * **A step that raises is an error**, reported as `{:step_failed, :migrate, 2, message}`. That
   includes a `FunctionClauseError` raised *inside* a clause that matched (a helper that did not
   match, say): only a call to `migrate/2` itself with no clause for the step is `:no_step`.
-* **A release that could not be rolled back is refused.** Before it migrates a process, the
-  loader runs the `migrate/2` chain and then the `downgrade/2` chain on a copy of the process's
-  state (with its structs already in the new shape, exactly what a rollback would see). If a
-  downgrade step is missing or raises, the deploy is refused before anything is committed,
+* **A release that could not be rolled back is refused, before it is loaded.** While the
+  process is suspended and the old code is still the only code loaded, the loader runs the
+  new `migrate/2` chain and then the `downgrade/2` chain on a copy of the process's state (with
+  its structs already in the new shape, exactly what a rollback would see), from a copy of the
+  new module loaded under another name. If a migrate or downgrade step is missing or raises,
+  the deploy is refused before the release is loaded (`loaded: false` in the error),
   with `{:cannot_roll_back, {:no_step, :downgrade, 3}}` and a message such as
   *"MyApp.Cart has no downgrade(3, _) clause: add one so this deploy can be rolled back"*.
   Without this check you would find out at rollback time, when the process would have to be
@@ -237,7 +239,10 @@ several). Deploying a release whose `vsn` is higher than the one the rows are in
 over every row *before* processes are migrated; a rollback runs the **newer** module's
 `downgrade/2` steps before the old code is loaded. If any step is missing or raises, or the
 chain cannot be walked back (checked on a sample of the rewritten rows), the deploy is refused
-and the table is exactly as it was: the rows go through a copy, and the copy is the undo.
+and the table is exactly as it was: the rows go through a copy, and the copy is the undo. The
+same chain runs once before the release is loaded, on a copy of the rows, so a release refused
+for its table is never loaded (see
+[refused before or after loading](how-it-works.md#refused-before-or-after-loading)).
 
 Three things to know:
 

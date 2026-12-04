@@ -1,8 +1,8 @@
 defmodule Hotcode.SwapGapTest do
   @moduledoc """
   What reaches a *registered* process while `Swap.child/3` replaces it. The old mailbox is
-  re-sent; what is sent by name after it was read and before the new process is suspended is
-  not buffered (see the `Hotcode.Swap` moduledoc for why). Each window is held open with a gate
+  re-sent (a call in it is run by the new process, but its caller has already exited); what is
+  sent by name after it was read and before the new process is suspended is not buffered (see the `Hotcode.Swap` moduledoc for why). Each window is held open with a gate
   so the documented behaviour is checked deterministically, not by timing.
   """
   use ExUnit.Case, async: false
@@ -44,6 +44,9 @@ defmodule Hotcode.SwapGapTest do
     @impl true
     def handle_call(:log, _from, st), do: {:reply, Enum.reverse(st.log), st}
 
+    # a request with a side effect: it is in the log only if a process ran it
+    def handle_call({:note, n}, _from, st), do: {:reply, :noted, %{st | log: [n | st.log]}}
+
     @impl true
     def handle_cast({:note, n}, st), do: {:noreply, %{st | log: [n | st.log]}}
 
@@ -78,6 +81,15 @@ defmodule Hotcode.SwapGapTest do
 
   defp call_async, do: Task.async(fn -> catch_exit(Worker.log()) end)
 
+  defp queued?(pid, msg), do: msg in elem(Process.info(pid, :messages), 1)
+
+  defp call_queued?(pid, request) do
+    pid
+    |> Process.info(:messages)
+    |> elem(1)
+    |> Enum.any?(&match?({:"$gen_call", _, ^request}, &1))
+  end
+
   defp wait_until(fun, tries \\ 200) do
     cond do
       fun.() -> :ok
@@ -100,16 +112,37 @@ defmodule Hotcode.SwapGapTest do
     assert Process.whereis(@name) == old
     GenServer.cast(@name, {:note, :lost})
     caller = call_async()
-    wait_until(fn -> Process.info(old, :message_queue_len) == {:message_queue_len, 2} end)
+    wait_until(fn -> queued?(old, {:"$gen_cast", {:note, :lost}}) and call_queued?(old, :log) end)
     send(old, :go)
 
     assert {:ok, new} = Task.await(swap)
-    # a call caught there exits with the old process's shutdown (or noproc if it was only
-    # scheduled after the old process was gone: the call is lost either way)
-    assert {reason, {GenServer, :call, _}} = Task.await(caller)
-    assert reason in [:shutdown, :noproc]
+    # the call reached the old process (it is in its mailbox), so its caller monitors the old
+    # process and exits with that process's :shutdown. It was sent after the mailbox was read:
+    # it is not replayed, nobody runs it
+    assert {:shutdown, {GenServer, :call, _}} = Task.await(caller)
     assert Process.whereis(@name) == new
     assert Worker.log() == [:before, :queued]
+  end
+
+  test "a call queued in the old mailbox: the new process runs it, but its caller has exited",
+       %{sup: sup} do
+    old = Process.whereis(@name)
+    :sys.suspend(old)
+    caller = Task.async(fn -> catch_exit(GenServer.call(@name, {:note, :queued_call})) end)
+    wait_until(fn -> call_queued?(old, {:note, :queued_call}) end)
+
+    assert {:ok, new} = Swap.child(sup, :w)
+
+    # gen:call monitors the pid it called: the old one. It went down with :shutdown before the
+    # new process existed, so the caller exits, always, and the reply the new process sends
+    # later goes nowhere (the monitor's alias is gone with it)
+    assert {:shutdown, {GenServer, :call, [@name, {:note, :queued_call}, _]}} =
+             Task.await(caller)
+
+    # and yet the request was re-sent and run, by the new process: a caller that retries on
+    # this exit runs it a second time
+    assert Worker.log() == [:before, :queued_call]
+    assert Process.whereis(@name) == new
   end
 
   test "between the old process's exit and the new one's registration the name is free",

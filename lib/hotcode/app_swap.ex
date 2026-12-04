@@ -28,7 +28,9 @@ defmodule Hotcode.AppSwap do
 
   Stashed workers are killed (their supervisors are frozen first so nothing restarts
   them) before the application stops. Otherwise a worker that traps exits would run its
-  `terminate/2` and could close the very socket that was just handed away. Dynamic children
+  `terminate/2` and could close the very socket that was just handed away. So the
+  `terminate/2` of a stashed worker does not run at all, and `Hotcode.Swap.swapping?/0` is never
+  `true` here: the workers that were not stashed stop normally and close what they own. Dynamic children
   (`DynamicSupervisor`) cannot be recreated from outside: their state and sockets are
   stashed too and offered to `c:Hotcode.Hook.after_app_restart/1`, which can start
   replacements and `Hotcode.Handoff.restore/3` into them. Anything unclaimed expires

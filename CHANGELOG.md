@@ -77,6 +77,10 @@ and not yet run against a production fleet.
   deploys later), and a `Hotcode.Versioned` module with a missing `migrate/2` or `downgrade/2`
   step. `mix hotcode.check` runs them with no configuration, and `mix hotcode.credo.install` adds
   `Hotcode.Credo.Plugin` to your `.credo.exs`. Guide: [Credo rules](docs/guides/static-analysis.md).
+- Credo rule `HC0011` `Hotcode.Credo.Check.TerminateClosesSockets`: a GenServer or
+  `:gen_statem` `terminate` that closes a socket or port, or stops a listener, without calling
+  `Hotcode.Swap.swapping?/0`. During a swap it would close the connection handed to the
+  replacement process. There are now eleven rules.
 - Support for Elixir 1.17 and OTP 26. The test matrix runs eight pairs from Elixir 1.17 / OTP 26
   to Elixir 1.20 / OTP 29 (`.github/workflows/ci.yml`; locally `scripts/matrix.exs`). Hotcode
   reads JSON with the built-in `JSON` module from Elixir 1.18, and with the optional `jason` on
@@ -148,6 +152,26 @@ and not yet run against a production fleet.
   with the node name as an atom, HTTP with a string.
 
 ### Fixed (found by the `pulse` example)
+
+- A release the node refused could run for a moment. The loader loaded the new code, then
+  migrated tables and checked the `Hotcode.Versioned` chains, and only then refused and put the
+  old code back. Processes that were not suspended (Phoenix channels calling a changed module)
+  ran the refused code in between: `examples/pulse` saw 4 replies tagged with a refused release.
+  The loader now checks tables (missing `migrate/2` or `downgrade/2` clause, a step that raises,
+  a `vsn` going backwards) and the states of suspended `Hotcode.Versioned` processes (migrate
+  and downgrade chains, struct reshaping) before loading anything, by running the new modules
+  under another name on copies (`lib/hotcode/shadow.ex`). Such a refusal returns the same error as
+  before, `{:table_migration_failed, info}` or `{:migration_failed, info}`, with the new field
+  `loaded: false`; a refusal found after loading has `loaded: true` and is undone as before. The
+  CLI exit codes do not change. Which refusals are found before loading and which only after is
+  listed in [How it works](docs/guides/how-it-works.md#refused-before-or-after-loading).
+- `Hotcode.Swap` docs said a call waiting in the old mailbox is answered by the new process. It
+  is run by the new process, but its caller monitors the old one and always exits with
+  `:shutdown`, so the reply is lost and a caller that retries runs the request twice. The docs
+  now say so and advise retrying only idempotent requests; `test/swap_gap_test.exs` asserts
+  both the exit and the run, and its other `:shutdown`/`:noproc` assertion is now exact.
+- Docs: `Hotcode.Swap.swapping?/0` is never set by `Hotcode.AppSwap`, whose handed-over workers
+  are killed (their `terminate/2` does not run) while the others stop normally.
 
 - `Hotcode.Hook`: hooks were skipped under interactive code loading (`mix run`, dev). A hook
   module that nothing had called yet was not loaded, `function_exported?/3` returned false, and

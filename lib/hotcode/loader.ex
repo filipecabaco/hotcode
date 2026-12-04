@@ -18,16 +18,24 @@ defmodule Hotcode.Loader do
        `allowed_prefixes` whose state holds it, plus processes whose initial call is in a
        changed module (a Phoenix channel or LiveView runs its module inside Phoenix's
        server), and `:sys.suspend` them. Messages queue, sockets stay open
-    5. `:code.prepare_loading` + `:code.finish_loading`: every module switches at once
-    6. per process, in pid order: auto-migrate changed structs in its state
+    5. check on copies, before loading: the new modules are loaded under other names
+       (a shadow: no process can reach it) and run on copies of the rows of every
+       `Hotcode.Table` they own (before step 4's suspension) and of the state of every
+       suspended `Hotcode.Versioned` process (after it): migrate chain, then downgrade chain.
+       A failure refuses the release with nothing loaded (`loaded: false` in the error)
+    6. `:code.prepare_loading` + `:code.finish_loading`: every module switches at once
+    7. per process, in pid order: auto-migrate changed structs in its state
        (`Hotcode.StructMigrator`), then `:sys.change_code` (your `code_change/3`
        or `Hotcode.Versioned`)
-    7. any failure: reverse the processes already migrated (with the NEW code still
+    8. any failure: reverse the processes already migrated (with the NEW code still
        loaded, which is the only code able to downgrade its own state), then load
-       the old binaries back. A process whose downgrade fails is killed so its
-       supervisor restarts it clean
-    8. resume everything, soft-purge, persist the patch (`Hotcode.Store`), notify
+       the old binaries back (`loaded: true` in the error). A process whose downgrade
+       fails is killed so its supervisor restarts it clean
+    9. resume everything, soft-purge, persist the patch (`Hotcode.Store`), notify
        hooks and telemetry
+
+  Which refusals come before loading and which only after is listed in the "How it works"
+  guide, under "Refused before or after loading".
 
   Telemetry: `[:hotcode, :deploy]` and `[:hotcode, :rollback]` with
   `%{duration_ms: ms}` and `%{version:, result: :ok | :error}`.
@@ -745,6 +753,9 @@ defmodule Hotcode.Loader do
 
         with :ok <- before_deploy_hook(plan, opts),
              :ok <- preflight_purge(mods),
+             # tables are checked on a copy, by the new code loaded under another name, before
+             # the new code is loaded for real (see precheck_tables/2)
+             :ok <- precheck_tables(bundle, plan),
              # applications that must restart are stopped first, so that no process
              # of theirs still runs the code about to be replaced
              {:ok, stashes} <- stash_apps(plan.restart),
@@ -753,7 +764,9 @@ defmodule Hotcode.Loader do
              {:ok, suspended} <- suspend_or_recover(pids, stashes, opts) do
           result =
             try do
-              apply_up(bundle, plan, previous, pids, st, opts, t0)
+              # the suspended processes' states are checked the same way, still on the old code
+              with :ok <- precheck_states(bundle, plan, previous, pids),
+                   do: apply_up(bundle, plan, previous, pids, st, opts, t0)
             rescue
               e -> crashed_deploy(Exception.format(:error, e, __STACKTRACE__), previous)
             catch
@@ -863,7 +876,8 @@ defmodule Hotcode.Loader do
                 message: describe_failure(failed, reason),
                 reverted: length(done) - length(killed),
                 killed: killed,
-                code_restored: restored == :ok
+                code_restored: restored == :ok,
+                loaded: true
               }}}
           else
             # The old code cannot be put back (a process still runs a displaced
@@ -882,7 +896,8 @@ defmodule Hotcode.Loader do
                 message: describe_failure(failed, reason),
                 reverted: 0,
                 killed: stale,
-                code_restored: false
+                code_restored: false,
+                loaded: true
               }}}
           end
       end
@@ -913,8 +928,167 @@ defmodule Hotcode.Loader do
             table: name,
             reason: reason,
             message: Hotcode.Table.describe_failure(name, reason),
-            code_restored: restored == :ok
+            code_restored: restored == :ok,
+            loaded: true
           }}}
+    end
+  end
+
+  # -- checks before loading (Hotcode.Shadow) ----------------------------------------------
+
+  # A release the node refuses must not have been live, not even for the moment between loading
+  # it and finding out. Everything that can be checked on a COPY is checked here, by the new
+  # modules loaded under other names (`Hotcode.Shadow`), while every process still runs the old
+  # code. The real migration after loading runs the same checks again and keeps its undo, for
+  # what only the loaded code can show.
+
+  # Every registered table of a changed module: the whole migrate chain on a copy of its rows,
+  # and a sample back down the downgrade chain.
+  defp precheck_tables(bundle, plan) do
+    mods =
+      for {_name, mod, _vsn, _tid} <- Hotcode.Table.Keeper.all(), mod in plan.changed, do: mod
+
+    Hotcode.Shadow.with_shadows(bundle, mods, fn shadows ->
+      case Hotcode.Table.check_changed(plan.changed, shadows) do
+        :ok ->
+          :ok
+
+        {:error, name, reason} ->
+          {:error,
+           {:table_migration_failed,
+            %{
+              table: name,
+              reason: reason,
+              message: Hotcode.Table.describe_failure(name, reason),
+              code_restored: true,
+              loaded: false
+            }}}
+      end
+    end)
+  end
+
+  # Every suspended `Hotcode.Versioned` process (its callback module, or the user module of a
+  # host): its structs reshaped as the new code will reshape them, then the migrate chain and the
+  # downgrade chain, all on a copy of its state. The processes are suspended, so the state
+  # checked is the state that will be migrated.
+  defp precheck_states(bundle, plan, previous, pids) do
+    candidates =
+      for {pid, mod, kind} <- pids,
+          kind in [:callback, :hosted],
+          mod in plan.changed,
+          versioned_binary?(bundle.modules[mod].binary),
+          do: {pid, mod, kind}
+
+    if candidates == [] do
+      :ok
+    else
+      structs = for m <- plan.changed, exports_struct?(bundle.modules[m].binary), do: m
+      owners = candidates |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+
+      Hotcode.Shadow.with_shadows(bundle, owners ++ structs, fn shadows ->
+        up = shadow_struct_targets(structs, shadows)
+        vsns = Map.new(owners, &{&1, {vsn_of(previous[&1]), vsn_of(bundle.modules[&1].binary)}})
+
+        Enum.reduce_while(candidates, :ok, fn {pid, mod, kind}, :ok ->
+          case precheck_state(pid, mod, kind, shadows[mod], vsns[mod], up) do
+            :ok ->
+              {:cont, :ok}
+
+            {:error, reason} ->
+              {:halt,
+               {:error,
+                {:migration_failed,
+                 %{
+                   failed: {pid, mod},
+                   reason: reason,
+                   message: describe_failure({pid, mod}, reason),
+                   reverted: 0,
+                   killed: [],
+                   code_restored: true,
+                   loaded: false
+                 }}}}
+          end
+        end)
+      end)
+    end
+  end
+
+  # no shadow (an @on_load module, say): the check after loading covers it
+  defp precheck_state(_pid, _mod, _kind, nil, _vsns, _up), do: :ok
+
+  defp precheck_state(pid, mod, kind, shadow, {old, new}, up) do
+    task =
+      Task.async(fn ->
+        try do
+          case rollback_state(pid, mod, kind) do
+            {:ok, state} -> check_copy(state, shadow, old, new, up)
+            :unknown -> :ok
+          end
+        catch
+          :exit, {:noproc, _} -> :ok
+          # a state that cannot be read now, or a check that crashed: the migration decides
+          _, _ -> :ok
+        end
+      end)
+
+    case Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill) do
+      {:ok, {:error, reason}} ->
+        reason = Hotcode.Shadow.from_shadow(reason, shadow)
+        if shadow.raises_trusted or not raised?(reason), do: {:error, reason}, else: :ok
+
+      # passed, or the check itself timed out: the migration after loading decides
+      _ ->
+        :ok
+    end
+  end
+
+  # What the loaded code will do to the state: structs first, then `code_change`, which for a
+  # `Hotcode.Versioned` module is the migrate chain; then the downgrade chain a rollback runs.
+  defp check_copy(state, shadow, old, new, up) do
+    state = state |> StructMigrator.migrate(up) |> Hotcode.Shadow.to_shadow(shadow)
+
+    with {:ok, migrated} <- Hotcode.Versioned.code_change(shadow.mod, new, old, state, []) do
+      if is_integer(old) and is_integer(new) and old < new do
+        case Hotcode.Versioned.code_change(shadow.mod, new, {:down, old}, migrated, []) do
+          {:ok, _} -> :ok
+          {:error, reason} -> {:error, {:cannot_roll_back, reason}}
+        end
+      else
+        :ok
+      end
+    end
+  end
+
+  defp raised?({:step_failed, _, _, _}), do: true
+  defp raised?({:cannot_roll_back, reason}), do: raised?(reason)
+  defp raised?(_), do: false
+
+  # the new defaults of every struct whose fields change, from the shadows
+  defp shadow_struct_targets(structs, shadows) do
+    for m <- structs,
+        :code.is_loaded(m) != false,
+        function_exported?(m, :__struct__, 0),
+        %{} = shadow <- [shadows[m]],
+        new = Hotcode.Shadow.from_shadow(shadow.mod.__struct__(), shadow),
+        Map.keys(new) != Map.keys(m.__struct__()),
+        into: %{},
+        do: {m, new}
+  end
+
+  defp versioned_binary?(bin) do
+    case :beam_lib.chunks(bin, [:attributes]) do
+      {:ok, {_, [attributes: attrs]}} ->
+        Hotcode.Versioned in (attrs |> Keyword.get_values(:behaviour) |> List.flatten())
+
+      _ ->
+        false
+    end
+  end
+
+  defp exports_struct?(bin) do
+    case :beam_lib.chunks(bin, [:exports]) do
+      {:ok, {_, [exports: exports]}} -> {:__struct__, 0} in exports
+      _ -> false
     end
   end
 

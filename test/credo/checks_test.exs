@@ -14,6 +14,7 @@ defmodule Hotcode.Credo.ChecksTest do
     ProtocolImplOutsidePrefix,
     SupervisorInitSideEffects,
     TelemetryLocalHandler,
+    TerminateClosesSockets,
     VersionedChain
   }
 
@@ -31,7 +32,8 @@ defmodule Hotcode.Credo.ChecksTest do
                CompileTimeEnv,
                ProtocolImplOutsidePrefix,
                HostedBehaviour,
-               VersionedChain
+               VersionedChain,
+               TerminateClosesSockets
              ]
 
       for m <- mods, do: assert(m.__info__(:attributes)[:behaviour] |> Enum.member?(Credo.Check))
@@ -325,6 +327,67 @@ defmodule Hotcode.Credo.ChecksTest do
       """
       |> to_source_file()
       |> run_check(SupervisorInitSideEffects)
+      |> refute_issues()
+    end
+  end
+
+  describe "TerminateClosesSockets" do
+    test "flags a terminate/2 or terminate/3 that closes a socket or port, or stops a listener" do
+      """
+      defmodule A do
+        use GenServer
+        def terminate(_reason, %{socket: s}), do: :gen_tcp.close(s)
+      end
+
+      defmodule B do
+        @behaviour :gen_statem
+        def terminate(_reason, _state, data) do
+          :ssl.close(data.socket)
+          Port.close(data.port)
+        end
+      end
+
+      defmodule C do
+        use Hotcode.Versioned, vsn: 2
+        def terminate(_reason, st), do: :ranch.stop_listener(st.ref)
+      end
+      """
+      |> to_source_file()
+      |> run_check(TerminateClosesSockets)
+      |> assert_issues(4)
+    end
+
+    test "leaves a terminate that consults swapping?/0, other cleanup, and non-OTP modules" do
+      """
+      defmodule A do
+        use GenServer
+        def terminate(_reason, st) do
+          unless Hotcode.Swap.swapping?(), do: :gen_tcp.close(st.socket)
+          flush(st)
+        end
+        defp flush(_), do: :ok
+      end
+
+      defmodule B do
+        use GenServer
+        alias Hotcode.Swap
+        def terminate(_reason, st) do
+          if Swap.swapping?(), do: :ok, else: :gen_tcp.close(st.socket)
+        end
+      end
+
+      defmodule C do
+        use GenServer
+        def terminate(_reason, st), do: :ets.delete(st.table)
+      end
+
+      defmodule D do
+        def terminate(sock), do: :gen_tcp.close(sock)
+        def handle_info(:stop, st), do: (:gen_tcp.close(st.socket); {:stop, :normal, st})
+      end
+      """
+      |> to_source_file()
+      |> run_check(TerminateClosesSockets)
       |> refute_issues()
     end
   end

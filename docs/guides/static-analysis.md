@@ -22,7 +22,7 @@ mix hotcode.check
 mix hotcode.check --strict --format json lib/
 ```
 
-`mix hotcode.check` runs the ten rules and nothing else, with your own `.credo.exs` (files,
+`mix hotcode.check` runs the eleven rules and nothing else, with your own `.credo.exs` (files,
 `--strict`, `--format`, paths and every other Credo option apply). Add `--all` to run your own
 Credo checks too. Exit status is Credo's: 0 when clean, 16 when a rule found something, so a CI
 step fails by itself.
@@ -170,6 +170,20 @@ runtime.
 
 `:telemetry.attach` with an `fn` or a local capture: telemetry detaches the handler, silently,
 once a second deploy has replaced the module. Attach `&MyApp.Telemetry.handle/4`.
+
+### `HC0011` `Hotcode.Credo.Check.TerminateClosesSockets`
+
+```elixir
+def terminate(_reason, state), do: :gen_tcp.close(state.socket)   # flagged
+```
+
+A GenServer or `:gen_statem` whose `terminate` closes a socket or a port (`:gen_tcp`, `:ssl`,
+`:gen_udp`, `:socket`, `Port.close`) or stops a listener (`:ranch`, `:cowboy`,
+`ThousandIsland`) without calling `Hotcode.Swap.swapping?/0`. During a `Hotcode.Swap` the
+sockets have already been handed to the replacement process, the old process's `terminate`
+still runs, and any process can close a socket: the client is dropped and the swap returns
+`{:error, {:closed_in_terminate, ports}}`. Skip the close when `swapping?/0` is true. Only the
+body of `terminate` is read; a close inside a helper it calls is not seen.
 
 ## A demonstration
 

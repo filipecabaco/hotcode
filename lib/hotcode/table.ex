@@ -34,8 +34,13 @@ defmodule Hotcode.Table do
 
   ## What a deploy does to a table
 
-  After the new code is loaded and before processes are migrated, every registered table whose
-  module is in the patch is migrated, in this order:
+  Before the new code is loaded, every registered table whose module is in the patch is checked
+  on a copy: its rows go through the new module's chain (run from a copy of the module loaded
+  under another name, see `Hotcode.Loader`) and a sample comes back down the downgrade chain. A
+  table that fails refuses the release with nothing loaded.
+
+  After the new code is loaded and before processes are migrated, every such table is migrated,
+  in this order:
 
   1. the rows are copied (this is the undo), then
   2. each row goes through the chain, and a copy of the result goes back through the downgrade
@@ -232,6 +237,58 @@ defmodule Hotcode.Table do
       end
     end)
   end
+
+  @doc false
+  # The same migration as `migrate_changed/1`, run BEFORE the new code is loaded: each table's
+  # rows go through the chain of the new module's shadow (`Hotcode.Shadow`) and a sample comes
+  # back down its downgrade chain, on a copy. Nothing is written. `:ok`, or
+  # `{:error, name, reason}` for a table the real migration would refuse. A table whose module
+  # has no shadow is left to the real migration, and so is an exception that may come from a
+  # call to another module of the patch (`raises_trusted: false`).
+  def check_changed(changed, shadows) do
+    entries =
+      for {name, mod, vsn, tid} <- Keeper.all(),
+          mod in changed,
+          %{} = shadow <- [shadows[mod]],
+          table_alive?(tid),
+          function_exported?(shadow.mod, :__hotcode_table__, 0),
+          do: {name, vsn, tid, shadow}
+
+    Enum.reduce_while(entries, :ok, fn {name, from, tid, shadow}, :ok ->
+      case check_table(from, tid, shadow) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, name, Hotcode.Shadow.from_shadow(reason, shadow)}}
+      end
+    end)
+  end
+
+  defp check_table(from, tid, %{mod: mod} = shadow) do
+    to = mod.__hotcode_table__().vsn
+
+    cond do
+      to == from ->
+        :ok
+
+      to < from ->
+        {:error, {:vsn_went_backwards, from, to}}
+
+      true ->
+        steps = Enum.to_list(from..(to - 1)//1)
+        rows = tid |> :ets.tab2list() |> Hotcode.Shadow.to_shadow(shadow)
+
+        with {:ok, rewritten} <- rewrite_rows(rows, mod, :migrate, steps, from),
+             :ok <- check_rollback(mod, rewritten, steps, to) do
+          :ok
+        else
+          {:error, reason} = error ->
+            if shadow.raises_trusted or not raised?(reason), do: error, else: :ok
+        end
+    end
+  end
+
+  defp raised?({:step_failed, _, _, _}), do: true
+  defp raised?({:cannot_roll_back, reason}), do: raised?(reason)
+  defp raised?(_), do: false
 
   @doc false
   # Puts every table of `done` back exactly as it was before its migration.

@@ -147,7 +147,8 @@ defmodule Hotcode.MixProject do
           Hotcode.Credo.Check.LocalReceiveLoop,
           Hotcode.Credo.Check.ProtocolImplOutsidePrefix,
           Hotcode.Credo.Check.SupervisorInitSideEffects,
-          Hotcode.Credo.Check.TelemetryLocalHandler
+          Hotcode.Credo.Check.TelemetryLocalHandler,
+          Hotcode.Credo.Check.TerminateClosesSockets
         ],
         "Restart-free replacement": [
           Hotcode.Holder,

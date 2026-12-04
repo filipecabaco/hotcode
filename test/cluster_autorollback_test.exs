@@ -160,6 +160,61 @@ defmodule Hotcode.ClusterAutoRollbackTest do
     end
   end
 
+  describe "a restart" do
+    # A node BOOTED (not a running node asked to replay): the release's v1 beams are on its code
+    # path, its env is set before :hotcode starts, and the application replays the store itself.
+    defp boot(dir) do
+      {:ok, peer, node} =
+        :peer.start_link(%{
+          name: :"hc_boot_#{System.unique_integer([:positive])}",
+          host: ~c"127.0.0.1",
+          longnames: true,
+          connection: :standard_io,
+          args: peer_args() ++ [~c"-pa", String.to_charlist(dir(:v1))]
+        })
+
+      n = %{name: :boot, node: node, peer: peer}
+      :ok = call(n, Application, :load, [:hotcode])
+
+      env = [
+        trusted_keys: [%{name: "alice", public: pub(:alice)}],
+        audience: "test",
+        allowed_prefixes: ["Demo"],
+        unsafe_allow_unsigned: false,
+        store_dir: Path.join(dir, "boot"),
+        convergence: conf(after_ms: 600_000)
+      ]
+
+      for {k, v} <- env, do: :ok = call(n, Application, :put_env, [:hotcode, k, v])
+      {:ok, _} = call(n, Application, :ensure_all_started, [:hotcode])
+      n
+    end
+
+    test "a stored patch with a policy comes back at boot with the policy on its stack entry", %{
+      tmp_dir: dir
+    } do
+      n = boot(dir)
+      assert {:ok, _} = call(n, Hotcode.Loader, :deploy_binary, [v2(policy(600_000))])
+      before = head(n)
+      assert %{version: "2", auto_rollback: %{after_ms: 600_000, attempts: nil}} = before
+      stop(n)
+
+      # the same store directory, a fresh VM: the application replays the patch while it starts
+      n = boot(dir)
+
+      assert %{version: "2", seq: seq, auto_rollback: %{after_ms: 600_000, attempts: nil}} =
+               head(n)
+
+      assert seq == before.seq
+      assert call(n, Demo.Session, :module_info, [:attributes])[:vsn] == [2]
+
+      # the policy is the one that authorizes the deadman's undo, after the restart too
+      assert {:ok, _} = call(n, Hotcode.Loader, :auto_rollback, ["2", seq])
+      assert call(n, Demo.Session, :module_info, [:attributes])[:vsn] == [1]
+      stop(n)
+    end
+  end
+
   describe "rails" do
     test "never without the policy in the signed statement", %{tmp_dir: dir} do
       [a, b, c] = cluster([:a, :b, :c], dir, lagging: [:c])

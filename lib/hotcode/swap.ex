@@ -43,13 +43,23 @@ defmodule Hotcode.Swap do
   ## Messages during the swap
 
   Messages waiting in the old process's mailbox when it is terminated (casts, calls, timer
-  ticks) are re-sent to the new one. Not covered, for a *registered* process:
+  ticks) are re-sent to the new one.
+
+  A **call** waiting there is run by the new process, but its caller does not get the reply.
+  `GenServer.call/3` (and `:gen_statem.call/3`) monitors the pid it sent the request to, which
+  is the old process: that process exits with the supervisor's `:shutdown` before the new one
+  exists, so the caller always exits with `{:shutdown, {GenServer, :call, _}}`, and the reply
+  the new process sends later is dropped. The request has nevertheless been run. A caller that
+  retries on that exit runs it twice, so retry only requests that are idempotent (a read, a
+  write that sets rather than adds, a request carrying an id the server deduplicates).
+
+  Not covered, for a *registered* process:
 
     * from the moment the old mailbox is read until the new process registers the name (which
       `GenServer.start_link/3` does before `init/1`), a `GenServer.cast/2` by name is dropped,
       `send/2` to the name raises `ArgumentError`, and `GenServer.call/3` exits (`:noproc`, or
-      `:shutdown` when it reached the old process after its mailbox was read). Typically
-      sub-millisecond, plus the old `terminate/2`;
+      `:shutdown` when it reached the old process after its mailbox was read; such a call is
+      not re-sent and not run). Typically sub-millisecond, plus the old `terminate/2`;
     * between that registration and the moment the swap suspends the new process, it can
       handle a message with the fresh state from its `init/1`, ahead of the re-sent ones.
 
@@ -59,7 +69,8 @@ defmodule Hotcode.Swap do
   A forwarding proxy would also break `GenServer.call/3` (the caller monitors the proxy, which
   would have to outlive every forwarded call) and per-sender ordering (a forwarded message can
   be overtaken by one sent straight to the new pid). Callers of a process that may be swapped
-  should tolerate the gap with a short bounded retry (see the restart-free guide).
+  should tolerate the gap with a short bounded retry of idempotent requests (see the
+  restart-free guide).
 
   Result: `{:ok, new_pid}` or `{:error, reason}`. On `{:error, {:unsafe_state, _}}`
   nothing was touched, and `terminate_child` has not run.
@@ -75,7 +86,9 @@ defmodule Hotcode.Swap do
   @doc """
   `true` when the calling process is being stopped by `child/3` to be replaced (call it from
   `terminate/2`, or `terminate/3` of a `:gen_statem`). Its sockets have already been handed to
-  the replacement: do not close them. `false` in any other process and on any other shutdown.
+  the replacement: do not close them. `false` in any other process and on any other shutdown,
+  including an in-place application restart (`Hotcode.AppSwap` kills the workers it hands over,
+  so their `terminate/2` does not run, and the others stop normally).
   """
   @spec swapping?() :: boolean()
   def swapping?, do: Process.get(@signal, false) == true
@@ -208,10 +221,10 @@ defmodule Hotcode.Swap do
     end
   end
 
-  # What the old process had not handled yet and the new one should: casts, calls (the caller is
-  # still waiting, the reply goes to it from the new process), plain messages such as timer
-  # ticks. Not socket data (the holder keeps that), system messages, or the old process's own
-  # links and monitors.
+  # What the old process had not handled yet and the new one should: casts, calls, plain
+  # messages such as timer ticks. A call is run, but its caller monitors the old process and has
+  # exited by then, so the reply goes nowhere (see the moduledoc). Not socket data (the holder
+  # keeps that), system messages, or the old process's own links and monitors.
   defp pending_messages(old) do
     case Process.info(old, :messages) do
       {:messages, messages} -> Enum.filter(messages, &replayable?/1)

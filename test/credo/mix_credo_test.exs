@@ -64,7 +64,14 @@ defmodule Hotcode.Credo.MixCredoTest do
     assert [issue] = json["issues"]
     assert issue["check"] == "Hotcode.Credo.Check.VersionedChain"
     assert issue["trigger"] == "downgrade(2, state)"
-    assert issue["line_no"] == 6
+    # reported on the `use` line; found by content so an edit above it does not break this
+    line =
+      "examples/pulse/versions/v5/lib/pulse/ticker.ex"
+      |> File.read!()
+      |> String.split("\n")
+      |> Enum.find_index(&String.contains?(&1, "use Hotcode.Versioned"))
+
+    assert issue["line_no"] == line + 1
   end
 
   test "the NIF modules of the example are flagged by both NIF rules" do

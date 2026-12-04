@@ -67,7 +67,7 @@ A node loads a patch only when it carries enough Ed25519 signatures from keys th
 
 | feature | guide |
 |---|---|
-| ten Credo rules for hot-deploy mistakes (`@on_load`, NIFs, closures kept in state, missing migration steps, local receive loops, compile-time env and others) | [Credo rules](docs/guides/static-analysis.md) |
+| eleven Credo rules for hot-deploy mistakes (`@on_load`, NIFs, closures kept in state, missing migration steps, local receive loops, compile-time env, a `terminate` that closes a swapped socket and others) | [Credo rules](docs/guides/static-analysis.md) |
 | `mix hotcode.check` runs them with no configuration; `mix hotcode.credo.install` adds them to `.credo.exs` | [Credo rules](docs/guides/static-analysis.md) |
 | an Igniter installer: `mix igniter.install hotcode` (or `mix hotcode.install`) | [Getting started](docs/guides/getting-started.md) |
 | `use Hotcode.Test`: build the next version in a test, deploy it under live processes, and assert the same pid, migrated state, rollback, a second deploy, ETS rows, no lost messages, and mixed-version `:peer` clusters | [Testing your hot deploys](docs/guides/testing.md) |
@@ -349,7 +349,7 @@ management and a deployment checklist. To report a vulnerability, see [SECURITY.
 | [Restart-free replacement](docs/guides/restart-free.md) | the holder, swap, supervision changes, in-place application restart, NIFs |
 | [Clusters and mixed versions](docs/guides/clusters.md) | rolls, mixed versions, message format changes, convergence, deadman rollback |
 | [Deploying from CI](docs/guides/ci.md) | the toolchain image, `--json` and exit codes, GitHub Actions, Argo, Tailscale, keys in a secret manager |
-| [Credo rules](docs/guides/static-analysis.md) | `mix hotcode.check` and the ten rules |
+| [Credo rules](docs/guides/static-analysis.md) | `mix hotcode.check` and the eleven rules |
 | [Testing your hot deploys](docs/guides/testing.md) | `use Hotcode.Test` and its assertions |
 | [Operations](docs/guides/operations.md) | configuration reference, commands, audit events, telemetry, hooks, runbook |
 | [Troubleshooting](docs/guides/troubleshooting.md) | every refusal and failure, and what to do |

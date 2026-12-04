@@ -23,6 +23,7 @@ defmodule Hotcode.Credo do
   | `Hotcode.Credo.Check.ProtocolImplOutsidePrefix` | `defimpl` of a standard-library protocol | its module name is outside `allowed_prefixes` and the consolidated protocol it needs is a standard-library module: a patch does not ship it, and calls raise `Protocol.UndefinedError` until a release does |
   | `Hotcode.Credo.Check.HostedBehaviour` | `use GenStage`, `use Broadway`, `gen_event` | unless the host is listed in `config :hotcode, :hosts`, their `code_change/3` is not run and their structs are not migrated |
   | `Hotcode.Credo.Check.VersionedChain` | a `use Hotcode.Versioned` module with a missing `migrate/2` or `downgrade/2` step | a missing step aborts the deploy, or the rollback |
+  | `Hotcode.Credo.Check.TerminateClosesSockets` | a GenServer or `:gen_statem` `terminate` that closes a socket or port, or stops a listener, without checking `Hotcode.Swap.swapping?/0` | during a `Hotcode.Swap` it closes the connection handed to the replacement process |
 
   The checks read source, so they are hints: each one says what it saw and why. Silence one
   with `# credo:disable-for-next-line Hotcode.Credo.Check.NoNif` when you know better.
@@ -40,7 +41,8 @@ defmodule Hotcode.Credo do
       {Hotcode.Credo.Check.CompileTimeEnv, []},
       {Hotcode.Credo.Check.ProtocolImplOutsidePrefix, []},
       {Hotcode.Credo.Check.HostedBehaviour, []},
-      {Hotcode.Credo.Check.VersionedChain, []}
+      {Hotcode.Credo.Check.VersionedChain, []},
+      {Hotcode.Credo.Check.TerminateClosesSockets, []}
     ]
   end
 end

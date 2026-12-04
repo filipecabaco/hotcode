@@ -1,9 +1,11 @@
 defmodule Demo.Session do
   @moduledoc """
-  A v2 whose migration is buggy: it blows up for any connection with count == 2.
-  Used to prove that a failed deploy leaves every connection on v1.
+  A v2 whose code_change/3 refuses every state. It is a plain GenServer (no
+  `Hotcode.Versioned` chain to check on a copy), so only running the loaded code finds
+  out: the deploy is undone after the tables of the same release were migrated.
   """
-  use Hotcode.Versioned, vsn: 2
+  use GenServer
+  @vsn 2
 
   def start_link(socket), do: GenServer.start_link(__MODULE__, socket)
 
@@ -11,11 +13,7 @@ defmodule Demo.Session do
   def init(socket), do: {:ok, %{socket: socket, count: 0, history: []}}
 
   @impl true
-  def migrate(1, %{count: 2}), do: raise("cannot migrate a session with count 2")
-  def migrate(1, state), do: Map.put(state, :history, [])
-
-  @impl true
-  def downgrade(2, state), do: Map.delete(state, :history)
+  def code_change(_old, _state, _extra), do: {:error, :cannot_migrate_this_session}
 
   @impl true
   def handle_info(:socket_ready, %{socket: s} = st) do

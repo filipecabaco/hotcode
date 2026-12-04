@@ -92,7 +92,26 @@ initial call is in a changed module under `allowed_prefixes` (a Phoenix channel 
 handling at the switch would otherwise run half on the old code and half on the new. Messages
 queue in their mailboxes; sockets they own stay open. Nothing is lost.
 
-### 6. Load, atomically
+### 6. Check on copies, before loading
+
+A release the node refuses must not run, not even between loading it and finding out. So what
+can be checked on a copy is checked before anything is loaded. The node loads each module it
+needs under another name (a *shadow*: the module name is rewritten in the beam, so no process
+can reach it), runs it on copies of the live data, and unloads it again:
+
+* every `Hotcode.Table` whose module changes: all its rows through the new `migrate/2` chain,
+  and a sample of the result back down the `downgrade/2` chain. This runs before applications
+  are stopped for a restart and before processes are suspended.
+* every suspended `Hotcode.Versioned` process (and the user state of a hosted one): its
+  changed structs reshaped, then the `migrate/2` chain, then the `downgrade/2` chain. The
+  processes are suspended, so the state checked is the state that will be migrated.
+
+A failure here refuses the release with the error a failure after loading would give
+(`{:table_migration_failed, info}` or `{:migration_failed, info}`), with `info.loaded == false`.
+Step 8 runs the same checks again on the loaded code and keeps its undo, for what a shadow
+cannot show (see [refused before or after loading](#refused-before-or-after-loading)).
+
+### 7. Load, atomically
 
 All new modules switch at once (`:code.prepare_loading` + `:code.finish_loading`). There is
 no window in which half the modules are new. (`@on_load` modules cannot join an atomic load.
@@ -101,7 +120,7 @@ module that is not there yet, and it is unloaded again if the batch fails. *Repl
 one is blocked: it would unload its library under running processes.)
 
 ```elixir
-# what step 6 does for one process, in order (simplified from Hotcode.Loader):
+# what steps 7 and 8 do for one process, in order (simplified from Hotcode.Loader):
 :sys.suspend(pid)                                   # messages queue, sockets stay open
 :code.prepare_loading(binaries)                     # all or nothing
 :code.finish_loading(prepared)                      # every module switches at once
@@ -110,13 +129,13 @@ one is blocked: it would unload its library under running processes.)
 :sys.resume(pid)
 ```
 
-### 7. Migrate, per process
+### 8. Migrate, per process
 
 For each suspended process, in a fixed order: structs in its state that changed shape are
 rebuilt (`Hotcode.StructMigrator`), then `:sys.change_code/4` runs the module's
 `code_change/3` (or `Hotcode.Versioned`'s generated one).
 
-### 8. Resume, reconcile, persist
+### 9. Resume, reconcile, persist
 
 Processes resume. If a supervisor's module changed, its children are reconciled (added,
 removed or restarted, see the [restart-free guide](restart-free.md)). The patch is written to
@@ -136,6 +155,40 @@ the old code cannot be confirmed. It is never left half-upgraded without a repor
 | an application will not start on the new code | the whole deploy is undone, including state shapes; every application comes back on the old code |
 | writing the store fails | the code is already live, so the deploy still succeeds, reported as not persisted |
 | a rollout step times out | the node is reported as `needs_attention`, not rolled back blindly, because it may still finish |
+
+### Refused before or after loading
+
+Refused before any module of the release is loaded, so no process ever runs it:
+
+* verification, base, `requires`, policy (step 1); analyzer blocks and the `before_deploy`
+  veto (step 2); a module whose loaded beam cannot be snapshotted (step 3); old code still
+  running (step 4); a process that cannot be suspended in time (step 5);
+* a table chain: a missing `migrate/2` or `downgrade/2` clause, a step that raises, a `vsn`
+  lower than the rows' (step 6, `loaded: false`);
+* a `Hotcode.Versioned` chain on a live state: a missing `migrate/2` clause, a step that
+  raises, a missing or raising `downgrade/2` clause, a transition from a release that was not
+  `Hotcode.Versioned` (step 6, `loaded: false`).
+
+Found only once the release is loaded, then undone as described above (`loaded: true`):
+
+* a plain `code_change/3` (not `Hotcode.Versioned`) that returns an error or raises, and a
+  supervisor's `code_change`: they are your code and may have side effects, so they are not
+  run on a copy;
+* a struct migration a process cannot take (it died, or did not answer);
+* an application restarted in place (`Hotcode.AppSwap`) that does not start on the new code;
+* a check of step 6 that could not run there: a module with `@on_load` (loading a shadow would
+  run the hook); a step that raised in a module that calls another module of the same release
+  (the shadow calls that module's old version, so only the loaded code can tell); a state that
+  could not be read within 5 seconds;
+* rows written to a table, between step 6 and the migration, by a process the deploy does not
+  suspend.
+
+The check runs the `migrate/2` and `downgrade/2` chains that the generated `code_change/3` runs.
+A module that overrides `code_change/3` is still checked against those chains.
+
+When applications are restarted in place, they are stopped before processes are suspended, so a
+process state refused in step 6 still means those applications were stopped and started again,
+on the old code.
 
 A locked node refuses every deploy until an operator has looked and called
 `Hotcode.unlock/0`. See the [runbook](operations.md#runbook).
@@ -213,12 +266,14 @@ Found by reviewing the engine against the BEAM's behaviour. Design around each o
   `{:error, {:closed_in_terminate, ports}}` and logs it, but the client connection is gone.
   (`AppSwap` kills its workers instead, so their `terminate/2` does not run at all.)
 * **`Swap` does not buffer what is sent by name during the gap.** Messages already waiting in
-  the old mailbox are re-sent to the new process. From the moment that mailbox is read until
+  the old mailbox are re-sent to the new process; a call among them is run there, but its
+  caller monitors the old process and has already exited with `:shutdown`, so a caller that
+  retries runs it twice. From the moment that mailbox is read until
   the new process registers the name, a cast by name is dropped, a `send/2` to the name raises
   and a call exits (`:shutdown` or `:noproc`); right after registering, the new process can
   answer once with the fresh state of its `init/1`. A proxy holding the name cannot close this:
-  the child's start registers the name itself. Callers should retry
-  ([see restart-free](restart-free.md#when-others-call-the-process-you-swap)).
+  the child's start registers the name itself. Callers should retry requests that are safe to
+  run twice ([see restart-free](restart-free.md#when-others-call-the-process-you-swap)).
 * **A busy process is migrated, or the deploy fails.** A struct holder that does not answer
   `:sys.get_state` in 300 ms is treated as a holder (suspended, which waits for it), never
   skipped. Suspension is sequential: every affected process stays suspended until the last is

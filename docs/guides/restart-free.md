@@ -81,6 +81,12 @@ A `terminate/2` that ignores the signal is detected after the fact: `Swap.child/
 `{:error, {:closed_in_terminate, ports}}` and logs an error naming `swapping?/0`. The child is
 running again, with the fresh state of its `init/1`, but that client connection is lost.
 
+`swapping?/0` is only set by `Hotcode.Swap`. An in-place application restart
+(`Hotcode.AppSwap`, below) does not set it, because it does not need to: the workers whose
+state and sockets it hands over are killed, so their `terminate/2` does not run at all (nothing
+in it runs, the flush in the example above included), and the workers it does not hand over
+stop normally and should close what they own, which they do with `swapping?/0` false.
+
 ## Supervision reconciliation
 
 A supervisor's `init/1` can change in a deploy. `:sys.change_code` refreshes its child specs
@@ -107,13 +113,21 @@ through the holder again).
 ### When others call the process you swap
 
 A swap replaces a process. Messages already waiting in the old mailbox are re-sent to the new
-one, but nothing sent by name afterwards is buffered. If a *registered* process is swapped:
+one, but nothing sent by name afterwards is buffered.
+
+A call waiting in the old mailbox is run by the new process, yet its caller does not get the
+answer: `GenServer.call` monitors the pid it called, the old one, which exits with `:shutdown`
+before the new one starts. The caller exits with `{:shutdown, {GenServer, :call, _}}` every
+time, and the new process's reply is dropped. The request has run all the same, so a caller
+that retries on that exit runs it twice.
+
+If a *registered* process is swapped:
 
 * from the moment the old mailbox is read until the new process registers the name (which
   `GenServer.start_link/3` does before `init/1`; typically well under a millisecond, plus the
   old `terminate/2`), a `GenServer.cast/2` by name is dropped silently, `send/2` to the name
   raises `ArgumentError`, and a call exits (`:shutdown` if it reached the old process after its
-  mailbox was read, `:noproc` once the name is free);
+  mailbox was read, `:noproc` once the name is free; neither call is run);
 * between that registration and the swap suspending the new process, a call can be answered
   with the fresh state of the new `init/1`, before the old state is installed.
 
@@ -122,9 +136,13 @@ proxy holding it would make that start fail with `{:already_started, proxy}`, an
 proxy breaks `GenServer.call` (the caller monitors the proxy) and per-sender message order.
 A plain `GenServer.call/2` caught in that window in a connection process would crash that
 process and drop its socket. Callers of a process that may be swapped (or whose child spec you
-may change) should tolerate the gap, typically with a short bounded retry in the client API:
+may change) should tolerate the gap, typically with a short bounded retry in the client API.
+Retry only requests that are safe to run twice: after a `:shutdown` exit the request may have
+been run by the new process. A read is safe; for a write, make it set a value rather than add
+to one, or give each request an id the server remembers and ignores when it sees it again.
 
 ```elixir
+# a read: running it twice is harmless
 def count(tries \\ 50) do
   GenServer.call(__MODULE__, :count)
 catch
@@ -162,6 +180,7 @@ sockets held in the holder meanwhile (`Hotcode.AppSwap`):
 stash:    for every static worker in the app's tree, hand state and sockets to the holder
 freeze:   suspend the app's supervisors so killing a worker does not restart it
 kill:     the stashed workers, so a terminate/2 cannot close a socket that was handed away
+          (their terminate/2 does not run; Hotcode.Swap.swapping?/0 is not set)
 stop:     Application.stop(app)
 load:     the new code
 start:    Application.ensure_all_started(app, original_restart_type): the NEW start/2
