@@ -21,6 +21,7 @@ defmodule Hotcode.Envelope do
   | `force` | overriding analyzer blocks without the signers saying so |
   | `requires` | applying a release before the one it depends on (see `Hotcode.Cluster`) |
   | `auto_rollback` (optional) | an automatic cluster-wide undo the signers did not authorize (see "Deadman rollback" in `Hotcode.Cluster.Members`) |
+  | `rollout` (optional) | nodes spreading a release among themselves without the signers saying so, or outside the limits they set (see `Hotcode.Spread.Policy`) |
 
   Signers only need their private key. Nodes hold public keys only, so a
   compromised node cannot mint deploys for the others.
@@ -61,6 +62,13 @@ defmodule Hotcode.Envelope do
       case auto_rollback_field(Keyword.get(opts, :auto_rollback)) do
         nil -> statement
         policy -> Map.put(statement, "auto_rollback", policy)
+      end
+
+    # the same for the rollout policy (`Hotcode.Spread.Policy`): absent, no field at all
+    statement =
+      case Hotcode.Spread.Policy.field(Keyword.get(opts, :rollout)) do
+        nil -> statement
+        policy -> Map.put(statement, "rollout", policy)
       end
 
     pack(bundle_binary, Hotcode.JSON.encode!(statement), [])
@@ -107,8 +115,8 @@ defmodule Hotcode.Envelope do
       end
 
     case st["type"] do
-      "rollback" ->
-        if bundle == nil, do: :ok, else: raise(ArgumentError, "a rollback must not carry code")
+      type when type in ["rollback", "promote", "resume"] ->
+        if bundle == nil, do: :ok, else: raise(ArgumentError, "a #{type} must not carry code")
 
       "deploy" ->
         with true <- is_binary(bundle) or {:error, "the envelope has no patch"},
@@ -169,6 +177,9 @@ defmodule Hotcode.Envelope do
            accept_major: st["accept_major"] || [],
            requires: st["requires"] || [],
            auto_rollback: describe_auto_rollback(st["auto_rollback"]),
+           # raw, as signed: `Hotcode.Spread.Policy.describe/1` turns it into lines
+           rollout: st["rollout"],
+           release_seq: st["release_seq"],
            bundle_sha256: st["bundle_sha256"],
            signatures: length(sigs),
            patch_matches_statement:
@@ -215,6 +226,53 @@ defmodule Hotcode.Envelope do
       "type" => "rollback",
       "audience" => Keyword.fetch!(opts, :audience),
       "target_version" => Keyword.fetch!(opts, :target_version),
+      "issued_at" => now,
+      "seq" => now,
+      "expires_at" => now + Keyword.get(opts, :ttl_ms, @default_ttl_ms)
+    }
+
+    pack(nil, Hotcode.JSON.encode!(statement), [])
+  end
+
+  @doc """
+  Builds an unsigned PROMOTE envelope: a statement only, no code, that ends the canary phase of
+  the release `version` deployed by the statement `release_seq`, when its rollout policy asks for
+  a signed promote (`"require_promote": true`, see `Hotcode.Spread`). It needs the same `threshold`
+  of signers as a deploy. Options: `:audience`, `:version`, `:release_seq` (required), `:ttl_ms`,
+  `:now`.
+  """
+  def build_promote(opts) do
+    now = Keyword.get_lazy(opts, :now, fn -> System.os_time(:millisecond) end)
+
+    statement = %{
+      "v" => 1,
+      "type" => "promote",
+      "audience" => Keyword.fetch!(opts, :audience),
+      "version" => Keyword.fetch!(opts, :version),
+      "release_seq" => Keyword.fetch!(opts, :release_seq),
+      "issued_at" => now,
+      "seq" => now,
+      "expires_at" => now + Keyword.get(opts, :ttl_ms, @default_ttl_ms)
+    }
+
+    pack(nil, Hotcode.JSON.encode!(statement), [])
+  end
+
+  @doc """
+  Builds an unsigned RESUME envelope: a statement only, no code, that lets the HALTED spread of
+  the release `version` (deployed by the statement `release_seq`) go on (see `Hotcode.Spread`).
+  Same threshold of signers as a deploy; its `seq` is its replay counter. Options: `:audience`,
+  `:version`, `:release_seq` (required), `:ttl_ms`, `:now`.
+  """
+  def build_resume(opts) do
+    now = Keyword.get_lazy(opts, :now, fn -> System.os_time(:millisecond) end)
+
+    statement = %{
+      "v" => 1,
+      "type" => "resume",
+      "audience" => Keyword.fetch!(opts, :audience),
+      "version" => Keyword.fetch!(opts, :version),
+      "release_seq" => Keyword.fetch!(opts, :release_seq),
       "issued_at" => now,
       "seq" => now,
       "expires_at" => now + Keyword.get(opts, :ttl_ms, @default_ttl_ms)

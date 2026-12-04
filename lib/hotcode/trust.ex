@@ -173,7 +173,8 @@ defmodule Hotcode.Trust do
          restart_apps: st["restart_apps"] || [],
          accept_major: st["accept_major"] || [],
          requires: st["requires"] || [],
-         auto_rollback: auto_rollback(st["auto_rollback"])
+         auto_rollback: auto_rollback(st["auto_rollback"]),
+         rollout: Hotcode.Spread.Policy.normalize(st["rollout"])
        }}
     end
   end
@@ -217,6 +218,47 @@ defmodule Hotcode.Trust do
          :ok <- check_statement(st, :deploy, now, Keyword.get(opts, :last_seq, 0)) do
       {:ok,
        %{statement: st, seq: st["seq"], signers: signers, target_version: st["target_version"]}}
+    end
+  end
+
+  @doc """
+  Verifies a signed promote (see `Hotcode.Envelope.build_promote/1`): the statement that ends the
+  canary phase of a release whose rollout policy says `"require_promote": true`. Same signature
+  threshold, audience and expiry as a deploy. It names the release (`version`, and `release_seq`,
+  the `seq` of the deploy statement), so it cannot promote any other one; it does not touch the
+  replay counter, since promoting a release twice changes nothing. Options: `:now`.
+  """
+  def verify_promote(envelope_binary, opts \\ []) do
+    now = Keyword.get_lazy(opts, :now, fn -> System.os_time(:millisecond) end)
+
+    with :ok <- ready(),
+         :ok <- check_size(envelope_binary),
+         {:ok, env} <- Hotcode.Envelope.unpack(envelope_binary),
+         {:ok, signers} <- check_signatures(env, :deploy),
+         {:ok, st} <- parse_statement(env.statement, "promote"),
+         :ok <- check_statement(st, :promote, now, 0) do
+      {:ok, %{version: st["version"], release_seq: st["release_seq"], signers: signers}}
+    end
+  end
+
+  @doc """
+  Verifies a signed resume (see `Hotcode.Envelope.build_resume/1`): the statement that lets a
+  HALTED spread go on. Same signature threshold, audience and expiry as a deploy, bound to the
+  release (`version`, `release_seq`). Replay: its `seq` must be above `:last_seq` (the node passes
+  the seq of the last resume it applied to that release), so an old resume cannot be sent again.
+  Options: `:now`, `:last_seq`.
+  """
+  def verify_resume(envelope_binary, opts \\ []) do
+    now = Keyword.get_lazy(opts, :now, fn -> System.os_time(:millisecond) end)
+
+    with :ok <- ready(),
+         :ok <- check_size(envelope_binary),
+         {:ok, env} <- Hotcode.Envelope.unpack(envelope_binary),
+         {:ok, signers} <- check_signatures(env, :deploy),
+         {:ok, st} <- parse_statement(env.statement, "resume"),
+         :ok <- check_statement(st, :deploy, now, Keyword.get(opts, :last_seq, 0)) do
+      {:ok,
+       %{version: st["version"], release_seq: st["release_seq"], seq: st["seq"], signers: signers}}
     end
   end
 
@@ -288,8 +330,15 @@ defmodule Hotcode.Trust do
     is_binary(st["version"]) and is_binary(st["bundle_sha256"]) and
       (is_nil(st["force"]) or is_boolean(st["force"])) and base_ok?(st["base"]) and
       restart_ok?(st["restart_apps"]) and restart_ok?(st["accept_major"]) and
-      restart_ok?(st["requires"]) and auto_rollback_ok?(st["auto_rollback"])
+      restart_ok?(st["requires"]) and auto_rollback_ok?(st["auto_rollback"]) and
+      Hotcode.Spread.Policy.valid?(st["rollout"])
   end
+
+  defp type_fields_ok?("resume", st),
+    do: is_binary(st["version"]) and is_integer(st["release_seq"])
+
+  defp type_fields_ok?("promote", st),
+    do: is_binary(st["version"]) and is_integer(st["release_seq"])
 
   # absent: today's statement, byte for byte. Present: exactly these keys, sane integers.
   defp auto_rollback_ok?(nil), do: true

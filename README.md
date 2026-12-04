@@ -31,8 +31,12 @@ loads them atomically.
   enough Ed25519 signatures, for its environment, once, within 15 minutes.
 * **Cluster rollouts undo themselves.** A roll goes node by node with a health check after each.
   When one fails, the nodes already done go back to the previous release.
-* **CI can drive it.** Every command takes `--json` and exits with a code from 0 to 5 that says
-  what changed on the nodes, so a pipeline can tell "refused, nothing ran" from "rolled back".
+* **Large clusters spread a release themselves.** With a rollout policy in the signed statement,
+  you deploy to a few canaries; once they have been healthy long enough the nodes pull the
+  release from each other, region by region, a capped share at a time, and halt (and undo, if
+  the signers allowed it) when too many fail. No node coordinates the others.
+* **CI can drive it.** Every command takes `--json` and exits with a code that says what changed
+  on the nodes, so a pipeline can tell "refused, nothing ran" from "rolled back".
 
 ## What it looks like
 
@@ -134,6 +138,7 @@ Elixir 1.17 or later, OTP 26 to 29. Not on Hex yet, so use a path or git depende
 | [State migration](docs/guides/state-migration.md) | structs, `Hotcode.Versioned`, `code_change/3`, ETS tables |
 | [Restart-free replacement](docs/guides/restart-free.md) | swap, supervision changes, in-place application restart, NIFs |
 | [Clusters and mixed versions](docs/guides/clusters.md) | rolls, message format changes, convergence, deadman rollback |
+| [Rolling out to a large cluster](docs/guides/epidemic-rollout.md) | canaries, then the nodes spread a release among themselves; the policy, the rails, Realtime |
 | [Security](docs/guides/security.md) | threat model, what a signature binds, key management |
 | [Deploying from CI](docs/guides/ci.md) | the toolchain image, exit codes, GitHub Actions, Argo |
 | [Testing your hot deploys](docs/guides/testing.md) | `use Hotcode.Test` and its assertions |

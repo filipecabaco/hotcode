@@ -366,6 +366,20 @@ error; and one test per rail (no policy, a minority, only unreachable laggards, 
 node on the head, the roll lock, the `:converge` and `:report` modes, a release another requires,
 a partition into halves, never twice, a failed undo not retried).
 
+### Spreading a release (`mode: :spread`)
+
+For a large cluster, a roll driven by one node is slow and needs someone watching. With
+`convergence: [mode: :spread]` on every node and a rollout policy in the signed statement
+(`--rollout-soak 10m --rollout-max-unavailable 10% ...`), the operator deploys to a few canaries
+only (`hotcode push r.hcp TARGET --canary 2`); they soak and promote themselves, and every other
+node pulls the release from a node that has it, region by region, at most a capped share of a
+region at a time, verifying it itself. Too many failures halt it, and a release that also carries
+`auto_rollback` is then undone with the deadman's rails. The version table can be kept in a
+`:syn` scope (`members_backend: :syn`) instead of probing every node. Everything above about
+message formats applies with more force: the mixed window lasts the whole spread, across
+regions. [Rolling out to a large cluster](epidemic-rollout.md) has the roles, the policy, the
+rails and the failure modes.
+
 ## Rolling back
 
 Rolling R2 back is always safe: R1 reads both formats. Rolling R1 back is not, once anything

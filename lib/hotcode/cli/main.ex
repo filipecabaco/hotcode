@@ -13,6 +13,9 @@ defmodule Hotcode.CLI.Main do
     "status" => Mix.Tasks.Hotcode.Status,
     "rollback" => Mix.Tasks.Hotcode.Rollback,
     "describe" => Mix.Tasks.Hotcode.Describe,
+    "wait" => Mix.Tasks.Hotcode.Wait,
+    "promote" => Mix.Tasks.Hotcode.Promote,
+    "resume" => Mix.Tasks.Hotcode.Resume,
     "gen-key" => Mix.Tasks.Hotcode.GenKey
   }
 
@@ -71,7 +74,10 @@ defmodule Hotcode.CLI.Main do
       hotcode sign ENVELOPE --key FILE|env:NAME [--yes] [--json]
       hotcode push ENVELOPE TARGET [--key FILE|env:NAME] [--dry-run] [--local] [--cookie C|env:NAME] [--cacert PEM] [--json]
       hotcode rollback TARGET --key FILE|env:NAME [--local] [--cookie C|env:NAME] [--out F | --file F] [--json]
-      hotcode status TARGET [--key FILE|env:NAME] [--cookie C|env:NAME] [--cacert PEM] [--json]
+      hotcode status TARGET [--spread] [--key FILE|env:NAME] [--cookie C|env:NAME] [--cacert PEM] [--json]
+      hotcode wait TARGET [--done | --halted] [--timeout 30m] [--interval 5s] [--key ...] [--cookie ...] [--json]
+      hotcode promote TARGET --key FILE|env:NAME [--version V] [--out F | --file F] [--cookie ...] [--json]
+      hotcode resume TARGET --key FILE|env:NAME [--version V] [--out F | --file F] [--cookie ...] [--json]
       hotcode gen-key NAME [--dir DIR]
 
     TARGET is https://host:4747 or a node name (app@host). Building a patch runs in your
@@ -80,7 +86,8 @@ defmodule Hotcode.CLI.Main do
     --cacert PEM (or HOTCODE_CACERT) trusts a private CA for https; HOTCODE_COOKIE, HOTCODE_CLI_HOST
     configure distribution.
 
-    exit codes: 0 ok, 2 usage, 3 node unreachable, 4 refused, 5 roll failed, 1 other
+    exit codes: 0 ok, 2 usage, 3 node unreachable, 4 refused, 5 roll failed (wait: halted),
+    6 wait timed out with the spread still going, 1 other
     """)
   end
 end

@@ -56,6 +56,7 @@ A deploy is a signed *statement* plus the patch it describes. The statement bind
 | `accept_major` | a semver-major bump, a downgrade or a non-semver version of an application (usually a dependency) without the signers saying so |
 | `requires` | applying a release before the one it depends on |
 | `auto_rollback` (optional) | an automatic cluster-wide undo of this release that its signers did not authorize ([below](#the-deadman-rollback-and-a-stolen-key)) |
+| `rollout` (optional) | nodes spreading this release among themselves without the signers saying so, or faster, wider or with fewer canaries than they said ([below](#the-rollout-policy-and-a-compromised-node)) |
 
 The signed bytes are the statement exactly as written, prefixed with `hotcode-v1-deploy\n`.
 HTTP requests use a different prefix (`hotcode-v1-req\n`), so a signature can never be reused
@@ -246,6 +247,59 @@ answering that it gave up, no unreachable node last seen on the release, and the
 every node involved. Two halves of a partition each see half or less, or see the other half as
 down: neither acts, and both report. This is the same rule as converging forward: a partition
 must never make two halves undo each other.
+
+## The rollout policy and a compromised node
+
+A release built with `--rollout-*` flags carries `"rollout"` in its signed statement, and nodes in
+`convergence: [mode: :spread]` pass it to each other ([Rolling out to a large
+cluster](epidemic-rollout.md)). Each node decides from a table its peers fill (their version,
+their role, their region): that table is NOT trusted for what a node loads.
+
+**What a node that forges its metadata, or serves forged bytes, can do:**
+
+* make other nodes **try** a pull from it. Each of them verifies what it receives with its own
+  loader, as any deploy: threshold signatures from its own trusted keys, its own audience, the
+  expiry, its replay counter, the base of what it runs, `requires`, the module policy, the
+  analyzer. On top of that the bytes must carry a rollout policy, and must be the release the
+  puller expected. A patch signed by an unknown key, for another audience, expired, or built for
+  other code is refused, and the refusal is audited (`test/cluster_spread_test.exs` forges both of
+  the first two);
+* **accelerate** a release the signers approved for this audience: by claiming to be a spreader
+  before the canaries passed, it lets pending nodes pull a release that is genuinely signed, with
+  a policy, and verified by each of them. It cannot change the policy itself (it is signed);
+* **stop** a spread: by claiming a halt or failures. Nodes then do nothing more; with
+  `auto_rollback` in the release, the undo still needs a majority, the roll lock on every node
+  involved, and each node's own check that the release is on top and carries the policy.
+
+* **push** to a node that asked for a push: the node accepts only the release it would pull right
+  now, verifies the bytes like any deploy (the policy and the expected `{version, seq}` included),
+  and a refused push does not even make it `:failed` (tested with a patch signed by an unknown
+  key, an unsigned one, one for another audience, and one that is not the release named).
+
+**What it cannot do:** make any node load code the signers did not sign for that node; add,
+remove or widen a policy; bypass the kill switch or the failure lockout of another node; resume
+a halted release (a node clears its halt only for a resume it verified itself: threshold,
+audience, expiry, bound to the release, and its `seq` above the last resume that node applied).
+
+**A signed resume** carries the same weight as a deploy: the signers decide that a halted release
+goes on. It cannot resurrect a release whose undo started (both take the roll lock on every
+reachable node, and a resume after the undo is refused as `:undone`). It reopens the replay window
+by exactly one statement on exactly the nodes that rolled that statement back themselves after
+their own health gate in a spread: such a node may accept THAT statement once more, because a
+resume it verified itself (threshold, audience, expiry, bound to the release, not replayed) asked
+for it. The replay counter is never lowered; any other statement, an older one, or a release
+undone by a signed rollback, a roll or an automatic undo is refused as before. The arming is in
+memory, so a restart clears it.
+
+**A stolen signing key** with `threshold: 2` cannot add or change a policy, for the same reason as
+`auto_rollback`. **The signers** of a release with a policy authorize, in the same act and on the
+same screen (`ROLLOUT:` in `mix hotcode.sign`), that the nodes take it from each other within
+those limits. A signed promote (`--require-promote`, `mix hotcode.promote`) needs the threshold of
+signatures, names the release by version and statement `seq`, and expires like a deploy.
+
+**Inside the cluster** the Erlang cookie is still the trust boundary: a cookie holder can already
+`:erpc` anything, and nothing above changes that. What the spread adds is a way for honest nodes
+to move a signed release; it does not add a way for a dishonest one to load code.
 
 ## Signing is informed consent
 

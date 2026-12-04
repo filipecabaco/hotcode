@@ -51,7 +51,14 @@ defmodule Hotcode.CLITest do
 
   describe "exit codes" do
     test "each failure kind has its own code, and the contract is stable" do
-      assert CLI.codes() == %{usage: 2, unreachable: 3, refused: 4, failed: 5, error: 1}
+      assert CLI.codes() == %{
+               usage: 2,
+               unreachable: 3,
+               refused: 4,
+               failed: 5,
+               error: 1,
+               pending: 6
+             }
     end
 
     test "a timeout is an unknown outcome, a gateway is unreachable, a plain 500 is an error" do

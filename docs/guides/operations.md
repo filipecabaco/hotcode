@@ -28,7 +28,14 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `releases` | `[]` | releases this node's image already contains (built in, not hot-patched). They count as live for `--requires` and `Hotcode.Cluster.applied?/2`, next to the live hot patches. See [Clusters](clusters.md) |
 | `expected_nodes` | `[]` | nodes the `applied?` gate must hear from; one that does not answer closes it |
 | `cluster_cache_ms` | `1_000` | how long `Hotcode.Cluster.applied?/2` keeps an answer |
-| `convergence` | `[mode: :report, after_ms: 60_000, interval_ms: 10_000, attempts: 3, backoff_ms: 5_000]` | the cluster-wide version table and its report: `mode: :off` disables it, `:report` reports and changes nothing, `:converge` also lets a reachable node that is behind pull the signed envelopes it lacks from a peer's `store_dir` and verify and deploy them itself ([Converging forward](clusters.md#converging-forward)); `after_ms` is how long a cluster may stay on two releases after a roll before it is reported (and before a lagging node pulls), `interval_ms` how often every node probes the others, `attempts` the pulls a node makes before it gives up and alerts, `backoff_ms` the wait between them (doubling). `:auto` does all of `:converge` and also runs the deadman: a release whose SIGNED statement carries `auto_rollback` (`--auto-rollback-after`) is undone on every node that has it when a reachable node has not caught up by the signed deadline, decided by one coordinator under the roll lock with a majority of the cluster visible ([Deadman rollback](clusters.md#deadman-rollback)); every node that should take part must run `:auto`, a node in another mode refuses the undo |
+| `convergence` | `[mode: :report, after_ms: 60_000, interval_ms: 10_000, attempts: 3, backoff_ms: 5_000]` | the cluster-wide version table and its report: `mode: :off` disables it, `:report` reports and changes nothing, `:converge` also lets a reachable node that is behind pull the signed envelopes it lacks from a peer's `store_dir` and verify and deploy them itself ([Converging forward](clusters.md#converging-forward)); `after_ms` is how long a cluster may stay on two releases after a roll before it is reported (and before a lagging node pulls), `interval_ms` how often every node probes the others, `attempts` the pulls a node makes before it gives up and alerts, `backoff_ms` the wait between them (doubling). `:auto` does all of `:converge` and also runs the deadman: a release whose SIGNED statement carries `auto_rollback` (`--auto-rollback-after`) is undone on every node that has it when a reachable node has not caught up by the signed deadline, decided by one coordinator under the roll lock with a majority of the cluster visible ([Deadman rollback](clusters.md#deadman-rollback)); every node that should take part must run `:auto`, a node in another mode refuses the undo. `:spread` spreads a release whose signed statement carries a rollout policy from its canaries to every node ([Rolling out to a large cluster](epidemic-rollout.md)), and converges forward the others as `:converge` does |
+| `members_backend` | `:local` | how the version table is kept: `:local` (announcements and a probe of every node) or `:syn` (a `:syn` scope; needs the `:syn` dependency). Every node of a cluster must use the same. See `Hotcode.Cluster.Members.Backend` |
+| `syn_scope` | `:hotcode` | the `:syn` scope of `members_backend: :syn` |
+| `region` | none | this node's region, a string or `{m, f, a}` (Realtime: `{Realtime.Nodes, :region, []}`); nodes without one share `"default"`. Used by the spread for its order and its cap |
+| `canary` | `false` | `true`: picked first by `hotcode push --canary N` |
+| `canary_check` | `Hotcode.Health.check/0` | `{m, f, a}` sampled on a canary every `sample_ms`: `:ok`/`true` good, `false`/`{:error, _}` bad, or a number from 0 to 1 |
+| `spread` | `[sample_ms: 5_000, jitter_ms: 2_000, backoff_ms: 2_000, settle_ms: 0, tick_ms: 500, pull: true]` | `mode: :spread` timing: canary samples, the random wait before a pull, the wait after a busy source or a full cap (and between two pushes of one pusher), the wait before the health check after a pull, how often a node decides; `pull: false`: this node never fetches and asks to be pushed. See [Rolling out to a large cluster](epidemic-rollout.md) |
+| `undo_concurrency` | `8` | holders the undo of a halted spread rolls back at the same time (the deadman's undo goes one node after the other) |
 | `locked` | `false` | start with the kill switch engaged |
 | `allow_core_overrides` | `[]` | core modules a signed patch may touch (almost never) |
 | `insecure_http` | `false` | allow plain HTTP off loopback. Do not |
@@ -39,12 +46,15 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | task | purpose |
 |---|---|
 | `mix hotcode.gen_key NAME` | create an Ed25519 key pair (private key `0600`, never overwritten) |
-| `mix hotcode.build TARGET --out FILE` | diff your build against the live node and write an unsigned envelope. Options: `--restart-app APP` (repeatable), `--accept-major APP` (repeatable), `--requires VERSION` (repeatable), `--force`, `--ttl-minutes N`, `--version V`, `--cacert PEM`, `--json` |
+| `mix hotcode.build TARGET --out FILE` | diff your build against the live node and write an unsigned envelope. Options: `--restart-app APP` (repeatable), `--accept-major APP` (repeatable), `--requires VERSION` (repeatable), `--force`, `--ttl-minutes N`, `--version V`, `--auto-rollback-after D`, the `--rollout-*` flags and `--require-promote` ([Rolling out to a large cluster](epidemic-rollout.md#the-signed-policy)), `--cacert PEM`, `--json` |
 | `mix hotcode.sign FILE --key K` | show what it authorizes, ask, add a signature. `--yes` skips the question |
-| `mix hotcode.push FILE TARGET` | upload. `--dry-run` plans only; `--local` limits to the node that answers |
+| `mix hotcode.push FILE TARGET` | upload. `--dry-run` plans only; `--local` limits to the node that answers; `--canary N` / `--canary-region R` to the canaries of a release with a rollout policy |
 | `mix hotcode.deploy TARGET --key K` | build, sign and push in one step, for single-signer setups |
 | `mix hotcode.rollback TARGET --key K` | signed rollback. For a two-person rollback use `--out FILE`, `mix hotcode.sign`, then `--file FILE` |
-| `mix hotcode.status TARGET --key K` | version, history and whether the node is accepting deploys |
+| `mix hotcode.status TARGET --key K` | version, history and whether the node is accepting deploys. `--spread`: the spread of a release as that node sees the cluster |
+| `mix hotcode.wait TARGET` | wait for a spread to finish (`--done`, default) or halt (`--halted`), `--timeout 30m`, `--interval 5s`: exit 0, 5 halted, 6 still going |
+| `mix hotcode.resume TARGET --key K` | the signed resume of a HALTED spread (before its undo started); refused as `:undone` after it |
+| `mix hotcode.promote TARGET --key K` | the signed promote of a release built with `--require-promote` (two signers: `--out`, `mix hotcode.sign`, `--file`) |
 | `mix hotcode.describe FILE` | what an envelope authorizes (audience, versions, modules, patch sha256, signatures), without signing or sending |
 | `mix hotcode.check` | the Hotcode Credo rules on your code, no configuration needed ([Credo rules](static-analysis.md)) |
 | `mix hotcode.credo.install` | add the rules to your `.credo.exs` |
@@ -52,7 +62,8 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 
 Every task that talks to a node takes `--json`, `--cacert PEM`, `--key FILE` or `env:NAME`, and
 exits with a code that says what happened: see [Deploying from CI](ci.md). A stand-alone `hotcode`
-command does `describe`, `sign`, `push`, `rollback`, `status` and `gen-key` without your project.
+command does `describe`, `sign`, `push`, `rollback`, `status`, `wait`, `promote`, `resume` and `gen-key`
+without your project.
 
 `TARGET` is `https://host:4747` (needs `--key` to sign the request) or a node name with
 `--cookie`.
@@ -161,6 +172,8 @@ node 1: deploy ─▶ settle ─▶ health check ✓ ─▶ node 2: deploy ─�
   gated by `Hotcode.Cluster.applied?/1` and `--requires`, then cleanup). See
   [Clusters and mixed versions](clusters.md).
 * `--local` deploys only to the node that answers, which works as a canary.
+* For hundreds of nodes, let them spread the release themselves: `mode: :spread` and a signed
+  rollout policy ([Rolling out to a large cluster](epidemic-rollout.md)).
 
 ## Dependency bumps
 

@@ -41,6 +41,10 @@ defmodule Hotcode.MixProject do
       {:telemetry, "~> 1.3"},
       # Elixir 1.17 has no `JSON` module (1.18+ does): there, list this in your own deps too
       {:jason, "~> 1.4", optional: true},
+      # The `Hotcode.Cluster.Members.Syn` backend (`config :hotcode, members_backend: :syn`):
+      # the version table and the spread roles kept in a `:syn` scope instead of probing every
+      # node. Without it the built-in table (ETS, announce, probe) is used.
+      {:syn, "~> 3.3", optional: true},
       # The `Hotcode.Credo.Check.*` rules exist only where Credo does: list it in your own dev deps
       {:credo, "~> 1.7", optional: true, runtime: false},
       # `mix igniter.install hotcode` (the installer task exists only where Igniter does)
@@ -92,6 +96,10 @@ defmodule Hotcode.MixProject do
           filename: "restart-free"
         ],
         "docs/guides/clusters.md": [title: "Clusters and mixed versions", filename: "clusters"],
+        "docs/guides/epidemic-rollout.md": [
+          title: "Rolling out to a large cluster",
+          filename: "epidemic-rollout"
+        ],
         "docs/guides/ci.md": [title: "Deploying from CI", filename: "ci"],
         "docs/guides/static-analysis.md": [title: "Credo rules", filename: "static-analysis"],
         "docs/guides/testing.md": [title: "Testing your hot deploys", filename: "testing"],
@@ -125,6 +133,12 @@ defmodule Hotcode.MixProject do
           Hotcode.Rollout,
           Hotcode.Cluster,
           Hotcode.Cluster.Members,
+          Hotcode.Cluster.Members.Backend,
+          Hotcode.Cluster.Members.Local,
+          Hotcode.Cluster.Members.Syn,
+          Hotcode.Spread,
+          Hotcode.Spread.Policy,
+          Hotcode.Spread.Plan,
           Hotcode.Store,
           Hotcode.Health
         ],

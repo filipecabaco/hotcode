@@ -170,7 +170,8 @@ defmodule Hotcode.Fixtures do
         force: Keyword.get(opts, :force, false),
         restart_apps: Keyword.get(opts, :restart_apps, []),
         requires: Keyword.get(opts, :requires, []),
-        auto_rollback: Keyword.get(opts, :auto_rollback)
+        auto_rollback: Keyword.get(opts, :auto_rollback),
+        rollout: Keyword.get(opts, :rollout)
       )
 
     Enum.reduce(
@@ -270,6 +271,27 @@ defmodule Hotcode.Fixtures do
   def release_roll_lock(pid) do
     send(pid, :release)
     :ok
+  end
+
+  @doc """
+  Runs ON a node: lets the roll lock go (`hold_roll_lock/1`) and at once sends `envelope` (a
+  signed resume) to `via`, retrying while the lock is busy (for about two seconds). What a person
+  racing the undo would do.
+  """
+  def release_then_resume(holder, envelope, via) do
+    send(holder, :release)
+    resume_until(envelope, via, 100)
+  end
+
+  defp resume_until(envelope, via, tries) do
+    case :erpc.call(via, Hotcode.Spread, :resume, [envelope]) do
+      {:error, {:busy, :roll_lock}} when tries > 0 ->
+        Process.sleep(20)
+        resume_until(envelope, via, tries - 1)
+
+      other ->
+        other
+    end
   end
 
   @doc "Runs ON a peer node: the `wire` release: v1 loaded and its inbox process running."

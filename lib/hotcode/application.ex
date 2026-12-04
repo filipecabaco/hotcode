@@ -15,6 +15,8 @@ defmodule Hotcode.Application do
           Hotcode.Table.Keeper,
           Hotcode.Loader,
           Hotcode.Cluster.Refresher,
+          # before Members: what a node says about a spread is read from its table
+          Hotcode.Spread,
           Hotcode.Cluster.Members
         ] ++ server_children(),
         strategy: :one_for_one,

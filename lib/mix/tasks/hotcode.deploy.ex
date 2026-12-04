@@ -7,8 +7,9 @@ defmodule Mix.Tasks.Hotcode.Deploy do
   `hotcode.push`. If the node requires more signers than keys you hold here, use
   the three tasks separately and pass the file between people.
 
-  `--requires`, `--auto-rollback-after` and `--auto-rollback-attempts` are as for
-  `mix hotcode.build`.
+  `--requires`, `--auto-rollback-after`, `--auto-rollback-attempts`, `--ttl-minutes` and the
+  `--rollout-*` flags are as for `mix hotcode.build`; `--canary N` and `--canary-region R` as for
+  `mix hotcode.push`.
 
   `--key` takes a file or `env:NAME`; `--json` and the exit codes are as for
   `mix hotcode.push`. In CI see the CI guide.
@@ -19,24 +20,28 @@ defmodule Mix.Tasks.Hotcode.Deploy do
   use Mix.Task
 
   @switches [
-    key: [:string, :keep],
-    cookie: :string,
-    cacert: :string,
-    dry_run: :boolean,
-    force: :boolean,
-    local: :boolean,
-    version: :string,
-    restart_app: [:string, :keep],
-    accept_major: [:string, :keep],
-    requires: [:string, :keep],
-    auto_rollback_after: :string,
-    auto_rollback_attempts: :integer
-  ]
+              key: [:string, :keep],
+              cookie: :string,
+              cacert: :string,
+              dry_run: :boolean,
+              force: :boolean,
+              local: :boolean,
+              version: :string,
+              restart_app: [:string, :keep],
+              accept_major: [:string, :keep],
+              requires: [:string, :keep],
+              auto_rollback_after: :string,
+              auto_rollback_attempts: :integer,
+              ttl_minutes: :integer,
+              canary: :integer,
+              canary_region: :string
+            ] ++ Hotcode.CLI.rollout_switches()
 
   @impl true
   def run(argv) do
     {opts, [target]} = Hotcode.CLI.parse(argv, @switches, 1)
     Hotcode.CLI.auto_rollback_opt(opts)
+    Hotcode.CLI.rollout_opt(opts, (opts[:ttl_minutes] || 15) * 60_000)
     Mix.Tasks.Hotcode.Build.compile(opts)
     keys = Hotcode.CLI.keys(opts)
 

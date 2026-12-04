@@ -10,13 +10,15 @@ defmodule Hotcode.CLI do
   #   2  usage: bad flags, missing key or file
   #   3  the node cannot be reached (network, cookie, epmd, TLS)
   #   4  the node refused: signatures, audience, expiry, replay, base, requires, policy, plan
-  #   5  a roll started and failed (health check, load error, timeout): see the report
+  #   5  a roll started and failed (health check, load error, timeout): see the report;
+  #      `wait`: the spread of the release halted
+  #   6  `wait` only: the time ran out and the spread is still going (neither done nor halted)
   #
   # With `--json`, the result is one JSON line, the LAST line of stdout (the stand-alone command
   # prints nothing else; under Mix, dependency compile lines may precede it), and the human text
   # goes to stderr.
 
-  @codes %{usage: 2, unreachable: 3, refused: 4, failed: 5, error: 1}
+  @codes %{usage: 2, unreachable: 3, refused: 4, failed: 5, error: 1, pending: 6}
 
   @doc "Exit codes by failure kind."
   def codes, do: @codes
@@ -312,6 +314,21 @@ defmodule Hotcode.CLI do
 
     if policy = Map.get(info, :auto_rollback), do: say("  " <> auto_rollback_line(policy))
 
+    for line <- Hotcode.Spread.Policy.describe(Map.get(info, :rollout)),
+        do: say("  " <> safe(line))
+
+    if info.type == "resume",
+      do:
+        say(
+          "  RESUMES:     the HALTED spread of release #{s.(info.version)} (statement #{s.(info[:release_seq])}): failed nodes are retried once"
+        )
+
+    if info.type == "promote",
+      do:
+        say(
+          "  PROMOTES:    the canaries of release #{s.(info.version)} (statement #{s.(info[:release_seq])}) may start the spread"
+        )
+
     for {app, vsn} <- Map.get(info, :versions, []),
         do: say("  app version: #{s.(app)} #{s.(vsn)}")
 
@@ -376,19 +393,153 @@ defmodule Hotcode.CLI do
   end
 
   @doc "`\"90s\"` / `\"2m\"` -> `{:ok, ms}`, within 10 s .. 24 h; `{:error, why}` otherwise."
-  def parse_duration(text) when is_binary(text) do
+  def parse_duration(text, floor_ms \\ @auto_rollback_floor_ms) when is_binary(text) do
     case Regex.run(~r/\A(\d{1,6})(s|m)\z/, String.trim(text)) do
       [_, n, unit] ->
         ms = String.to_integer(n) * if(unit == "m", do: 60_000, else: 1_000)
 
         cond do
-          ms < @auto_rollback_floor_ms -> {:error, "at least 10s"}
+          ms < floor_ms -> {:error, "at least #{div(floor_ms, 1000)}s"}
           ms > @auto_rollback_ceiling_ms -> {:error, "at most 24h (1440m)"}
           true -> {:ok, ms}
         end
 
       nil ->
         {:error, "a whole number of seconds or minutes, like 120s or 5m (got #{inspect(text)})"}
+    end
+  end
+
+  @rollout_flags [
+    :rollout_canary,
+    :rollout_min_canaries,
+    :rollout_soak,
+    :rollout_deadline,
+    :rollout_success,
+    :rollout_fanout,
+    :rollout_push_after,
+    :rollout_max_unavailable,
+    :rollout_per_region,
+    :rollout_order,
+    :rollout_halt_failures,
+    :require_promote
+  ]
+
+  @doc "The OptionParser switches of the signed rollout policy (`mix hotcode.build`, `deploy`)."
+  def rollout_switches,
+    do: [
+      rollout_canary: :string,
+      rollout_min_canaries: :integer,
+      rollout_soak: :string,
+      rollout_deadline: :string,
+      rollout_success: :string,
+      rollout_fanout: :integer,
+      rollout_push_after: :integer,
+      rollout_max_unavailable: :string,
+      rollout_per_region: :boolean,
+      rollout_order: :string,
+      rollout_halt_failures: :string,
+      require_promote: :boolean
+    ]
+
+  @doc """
+  The rollout policy asked for with the `--rollout-*` flags (see `Hotcode.Spread.Policy`): `nil`
+  when none is given, else options for `Hotcode.Envelope.build/2`. `--rollout-soak` is required
+  with any of them; `--rollout-success` defaults to 1.0 (every sample healthy). Anything invalid
+  fails with the usage code. `ttl_ms` is the envelope's life: a policy whose canary deadline does
+  not fit in it could never spread, so that is a usage error too.
+  """
+  def rollout_opt(opts, ttl_ms \\ nil) do
+    if Enum.any?(@rollout_flags, &Keyword.has_key?(opts, &1)) do
+      soak =
+        case opts[:rollout_soak] do
+          nil -> fail(:usage, "--rollout-soak is required with the other --rollout-* flags")
+          text -> duration!("--rollout-soak", text)
+        end
+
+      policy =
+        [
+          canary: canary!(opts[:rollout_canary]),
+          min_canaries: opts[:rollout_min_canaries],
+          soak_ms: soak,
+          deadline_ms:
+            opts[:rollout_deadline] && duration!("--rollout-deadline", opts[:rollout_deadline]),
+          success: success!(opts[:rollout_success]),
+          require_promote: if(opts[:require_promote], do: true),
+          fanout: opts[:rollout_fanout],
+          push_after_attempts: opts[:rollout_push_after],
+          max_unavailable_pct: pct!(opts[:rollout_max_unavailable]),
+          per_region: opts[:rollout_per_region],
+          order: order!(opts[:rollout_order]),
+          halt_failures: halt!(opts[:rollout_halt_failures])
+        ]
+        |> Enum.reject(fn {_, v} -> is_nil(v) end)
+
+      try do
+        Hotcode.Spread.Policy.field(policy)
+      rescue
+        ArgumentError ->
+          fail(:usage, "the --rollout-* flags do not make a valid policy: #{inspect(policy)}")
+      end
+
+      deadline = policy[:deadline_ms] || 2 * soak
+
+      if ttl_ms && ttl_ms <= deadline,
+        do:
+          fail(
+            :usage,
+            "--ttl-minutes must outlast the canary deadline (#{div(deadline, 1000)} s): an envelope " <>
+              "that expires before it can be promoted can never spread"
+          )
+
+      policy
+    end
+  end
+
+  defp duration!(flag, text) do
+    case parse_duration(text) do
+      {:ok, ms} -> ms
+      {:error, msg} -> fail(:usage, "#{flag}: " <> msg)
+    end
+  end
+
+  defp canary!(nil), do: nil
+
+  defp canary!(text) do
+    case Integer.parse(text) do
+      {n, ""} when n >= 1 -> n
+      _ -> text |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+    end
+  end
+
+  defp success!(nil), do: 1.0
+
+  defp success!(text) do
+    case Float.parse(text) do
+      {x, ""} when x > 0 and x <= 1 -> x
+      _ -> fail(:usage, "--rollout-success: a number above 0 and at most 1, like 0.99")
+    end
+  end
+
+  defp pct!(nil), do: nil
+
+  defp pct!(text) do
+    case Integer.parse(String.trim_trailing(text, "%")) do
+      {n, ""} when n in 1..100 -> n
+      _ -> fail(:usage, "--rollout-max-unavailable: a percentage from 1% to 100%")
+    end
+  end
+
+  defp order!(nil), do: nil
+  defp order!(o) when o in ["region_by_region", "any"], do: o
+  defp order!(_), do: fail(:usage, "--rollout-order: region_by_region or any")
+
+  defp halt!(nil), do: nil
+
+  defp halt!(text) do
+    cond do
+      text =~ ~r/\A\d{1,3}%\z/ -> text
+      match?({n, ""} when n >= 1, Integer.parse(text)) -> elem(Integer.parse(text), 0)
+      true -> fail(:usage, "--rollout-halt-failures: a count (3) or a percentage (5%)")
     end
   end
 

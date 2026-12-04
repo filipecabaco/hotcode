@@ -127,6 +127,23 @@ defmodule Hotcode.Store do
     :ok
   end
 
+  @doc false
+  # a statement rolled back and then applied again (a retry armed by a signed resume): its stored
+  # copy may replay at boot again
+  def unrevoke(seq) do
+    if enabled?() do
+      all =
+        revoked()
+        |> MapSet.delete(seq)
+        |> Enum.sort()
+        |> Enum.map_join("\n", &Integer.to_string/1)
+
+      atomic_write(Path.join(dir(), "revoked"), all <> "\n")
+    end
+
+    :ok
+  end
+
   # a crash mid-write must never leave a truncated number that LOWERS a counter
   defp atomic_write(path, bytes) do
     File.mkdir_p!(Path.dirname(path))
@@ -249,7 +266,8 @@ defmodule Hotcode.Store do
              accept_major: accept_major,
              # the stack entry keeps what the statement signed, as it did before the restart
              requires: signed[:requires] || [],
-             auto_rollback: signed[:auto_rollback]
+             auto_rollback: signed[:auto_rollback],
+             rollout: signed[:rollout]
            ) do
       Logger.info("hotcode: re-applied stored patch #{bundle.version}")
       do_reapply(rest, seq, revoked)
@@ -275,7 +293,7 @@ defmodule Hotcode.Store do
              {:ok, bundle, ctx} <- Hotcode.Trust.verify(envelope, mode: :stored) do
           {:ok, bundle, ctx.force, ctx.seq, ctx.statement["base"] || %{},
            existing_atoms(ctx.restart_apps), ctx.accept_major,
-           %{requires: ctx.requires, auto_rollback: ctx.auto_rollback}}
+           %{requires: ctx.requires, auto_rollback: ctx.auto_rollback, rollout: ctx.rollout}}
         else
           {:error, reason} -> {:error, {:verification_failed, reason}}
         end

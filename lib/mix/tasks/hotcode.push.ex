@@ -7,6 +7,12 @@ defmodule Mix.Tasks.Hotcode.Push do
   name (`app@10.0.0.5`, cookie). Whatever the transport, the node decides by the
   signatures inside the envelope.
 
+  `--canary N` and/or `--canary-region R` deploy only to the canaries of a release whose signed
+  statement carries a rollout policy (nodes with `config :hotcode, canary: true` first, then by
+  name; N per region when a region is named). The nodes then spread it themselves; follow it with
+  `hotcode status --spread` or wait for it with `hotcode wait`. Without the flags the default
+  comes from the policy's `canary` field only when one of them is given.
+
   `--key` takes a file, or `env:NAME` to read the key from an environment variable.
   `--json` prints the result as one JSON line, the last line of stdout (human text goes to
   stderr). Exit codes: 0 ok,
@@ -20,7 +26,9 @@ defmodule Mix.Tasks.Hotcode.Push do
     cookie: :string,
     cacert: :string,
     dry_run: :boolean,
-    local: :boolean
+    local: :boolean,
+    canary: :integer,
+    canary_region: :string
   ]
 
   @impl true
@@ -34,6 +42,25 @@ defmodule Mix.Tasks.Hotcode.Push do
       end
 
     push(envelope, target, opts)
+  end
+
+  # --canary / --canary-region: only the canaries of a release that spreads itself
+  @doc false
+  def scope_opts(opts) do
+    cond do
+      opts[:local] && (opts[:canary] || opts[:canary_region]) ->
+        Hotcode.CLI.fail(:usage, "--local and --canary/--canary-region exclude each other")
+
+      opts[:local] ->
+        [scope: :local]
+
+      opts[:canary] || opts[:canary_region] ->
+        [scope: :canary, canary: opts[:canary], canary_region: opts[:canary_region]]
+        |> Enum.reject(fn {_, v} -> is_nil(v) end)
+
+      true ->
+        []
+    end
   end
 
   @doc false
@@ -53,11 +80,7 @@ defmodule Mix.Tasks.Hotcode.Push do
     if opts[:dry_run] do
       Hotcode.CLI.ok(%{status: :planned, plan: plan})
     else
-      case Hotcode.Client.deploy(
-             client,
-             envelope,
-             if(opts[:local], do: [scope: :local], else: [])
-           ) do
+      case Hotcode.Client.deploy(client, envelope, scope_opts(opts)) do
         {:ok, result} ->
           Hotcode.CLI.say("deployed: #{Hotcode.CLI.show(result)}")
           Hotcode.CLI.ok(%{status: :deployed, plan: plan, result: result})

@@ -6,7 +6,19 @@ defmodule Hotcode.Cluster.Members do
   The table (`Hotcode.Cluster.members/0`) is refreshed in three ways: a node that deploys or
   rolls back announces itself to its peers at once, `:net_kernel.monitor_nodes/1` marks a node
   that went away, and every `interval_ms` (default 10 s) each node probes all of them again (the
-  anti-entropy that catches anything the announcements missed).
+  anti-entropy that catches anything the announcements missed). That is the built-in backend; with
+  `members_backend: :syn` the table is kept in a `:syn` scope instead, see
+  `Hotcode.Cluster.Members.Backend`.
+
+  ## Spread mode
+
+      config :hotcode, convergence: [mode: :spread]
+
+  A release whose signed statement carries a rollout policy is spread by the nodes themselves
+  (`Hotcode.Spread`, and the guide "Rolling out to a large cluster"): this module only keeps the
+  table it is decided from, and does not report the cluster as diverged while it runs. A release
+  without a policy converges forward as in `:converge`. The deadman of `:auto` does not run;
+  the undo of a halted release follows the same rails (`undo_locked/1`).
 
   ## Convergence, in report mode
 
@@ -141,7 +153,9 @@ defmodule Hotcode.Cluster.Members do
         releases: row.releases,
         seen_ms_ago: now - row.seen,
         on_version_ms: now - row.since,
-        diverged_ms: row.diverged_since && now - row.diverged_since
+        diverged_ms: row.diverged_since && now - row.diverged_since,
+        region: Map.get(row, :region),
+        spread: Map.get(row, :spread)
       }
     end)
     |> Enum.sort_by(& &1.node)
@@ -168,8 +182,34 @@ defmodule Hotcode.Cluster.Members do
   def lineage, do: lineage(safe_tab2list(@table))
 
   @doc false
+  # the raw rows of the table, `[{node, row}]` (what `Hotcode.Spread` reads its view from)
+  def rows, do: safe_tab2list(@table)
+
+  @doc false
+  # `lineage/0` of any rows of the same shape (the spread simulation uses it on its own rows)
+  def lineage_of(rows), do: lineage(rows)
+
+  @doc false
   # tells the peers' tables about this node's release now
   def announce, do: send(__MODULE__, :announce)
+
+  @doc false
+  # the same, and returns once the peers have been told (`Hotcode.Spread`: an outcome must be
+  # out before the slot it held is given up)
+  def announce_now do
+    GenServer.call(__MODULE__, :announce_now, 10_000)
+  catch
+    :exit, _ -> send(__MODULE__, :announce)
+  end
+
+  @doc false
+  # probes `nodes` now and returns the whole table (`Hotcode.Spread`, under a slot: the group's
+  # latest word before deploying)
+  def refresh(nodes) do
+    GenServer.call(__MODULE__, {:refresh, nodes}, 10_000)
+  catch
+    :exit, _ -> rows()
+  end
 
   @doc false
   def rolling(nodes, on?) do
@@ -199,6 +239,8 @@ defmodule Hotcode.Cluster.Members do
       nil
     )
 
+    :ok = backend().init()
+    send(self(), :announce)
     send(self(), :probe)
     Process.send_after(self(), :tick, @granularity)
 
@@ -239,6 +281,16 @@ defmodule Hotcode.Cluster.Members do
   @impl true
   def handle_call(:report, _from, st), do: {:reply, report_of(st), st}
 
+  def handle_call(:announce_now, _from, st) do
+    {:noreply, st} = handle_info(:announce, st)
+    {:reply, :ok, st}
+  end
+
+  def handle_call({:refresh, nodes}, _from, st) do
+    for {n, r} <- backend().probe(nodes), do: record(n, r)
+    {:reply, rows(), st}
+  end
+
   @impl true
   def handle_cast({:rolling, true, _origin}, st) do
     # a new roll: whatever this node was trying to catch up to is no longer the question
@@ -277,7 +329,13 @@ defmodule Hotcode.Cluster.Members do
 
   @impl true
   def handle_info(:tick, st) do
-    st = if now() - st.last_probe >= setting(:interval_ms), do: probe(st), else: st
+    # the syn backend's probe reads a local table: every tick, it costs no network
+    st =
+      if now() - st.last_probe >= setting(:interval_ms) or
+           backend() != Hotcode.Cluster.Members.Local,
+         do: probe(st),
+         else: st
+
     Process.send_after(self(), :tick, @granularity)
     {:noreply, evaluate(st)}
   end
@@ -290,12 +348,12 @@ defmodule Hotcode.Cluster.Members do
     case local_status() do
       {:ok, status} ->
         record(node(), {:ok, status})
+        backend().announce(status)
 
-        for n <- Node.list(),
-            do: GenServer.cast({__MODULE__, n}, {:announce, node(), status})
-
+      # the loader is busy (a deploy): say it once it answers, or a change could go unheard
+      # until the next probe (with the syn backend there is no other)
       _ ->
-        :ok
+        Process.send_after(self(), :announce, 500)
     end
 
     {:noreply, evaluate(st)}
@@ -350,19 +408,12 @@ defmodule Hotcode.Cluster.Members do
     expected = Application.get_env(:hotcode, :expected_nodes, [])
     nodes = Enum.uniq([node() | Node.list()] ++ expected)
 
-    results = :erpc.multicall(nodes, Hotcode.Loader, :status, [], 2_000)
-
-    for {n, r} <- Enum.zip(nodes, results), do: record(n, classify(r))
+    # {:ok, status} | :down | :unreachable | :tooling (a node without Hotcode: a shell, the CLI)
+    for {n, r} <- backend().probe(nodes), do: record(n, r)
     %{st | last_probe: now()}
   end
 
-  # {:ok, status} | :down | :unreachable | :tooling (a node without Hotcode: a shell, the CLI)
-  defp classify({:ok, %{version: _} = status}), do: {:ok, status}
-  defp classify({:error, {:erpc, :noconnection}}), do: :down
-  defp classify({:exit, {:noproc, _}}), do: :tooling
-  defp classify({:error, {:erpc, :notsup}}), do: :tooling
-  defp classify({:error, {:erpc, :undef}}), do: :tooling
-  defp classify(_), do: :unreachable
+  defp backend, do: Hotcode.Cluster.Members.Backend.module()
 
   defp local_status do
     {:ok, Hotcode.Loader.status()}
@@ -374,7 +425,13 @@ defmodule Hotcode.Cluster.Members do
     releases = Map.get(status, :releases, []) ++ Map.get(status, :history, [])
     now = now()
     # the patch on top there (with its signed deadman policy), and what its stack depends on
-    signed = %{head: Map.get(status, :head), required: Map.get(status, :required, [])}
+    signed = %{
+      head: Map.get(status, :head),
+      required: Map.get(status, :required, []),
+      # what the node says about the spread of a release (`Hotcode.Spread`; nil on older peers)
+      region: Map.get(status, :region),
+      spread: Map.get(status, :spread)
+    }
 
     row =
       case :ets.lookup(@table, node) do
@@ -415,7 +472,9 @@ defmodule Hotcode.Cluster.Members do
           since: now(),
           diverged_since: nil,
           head: nil,
-          required: []
+          required: [],
+          region: nil,
+          spread: nil
         })
     end
   end
@@ -432,6 +491,10 @@ defmodule Hotcode.Cluster.Members do
       rolling?(st) -> st
       mode == :converge -> st |> judge(rows) |> converge()
       mode == :auto -> st |> judge(rows) |> converge() |> deadman()
+      # a release spreading by its signed policy is diverged on purpose: `Hotcode.Spread` drives
+      # it, and reports it; releases without a policy converge forward as in :converge
+      mode == :spread and Hotcode.Spread.active?() -> converge(st)
+      mode == :spread -> st |> judge(rows) |> converge()
       true -> judge(st, rows)
     end
   end
@@ -522,10 +585,14 @@ defmodule Hotcode.Cluster.Members do
     up = for {n, %{status: :up} = r} <- rows, do: {n, r}
     base = %{head: nil, heads: [], ahead: [], behind: [], up: length(up), known: length(rows)}
 
-    # releases that no reachable node is ahead of
+    # releases that no reachable node is ahead of. "ahead" depends only on a row's version and
+    # history, so it is judged over the distinct pairs (a handful), not node by node: a cluster of
+    # hundreds of nodes asks this on every tick of every node
+    distinct = distinct(up)
+
     heads =
-      for {_n, r} <- up,
-          not Enum.any?(up, fn {_m, o} -> ahead?(o, r) end),
+      for r <- distinct,
+          not Enum.any?(distinct, fn o -> ahead?(o, r) end),
           uniq: true,
           do: r.version
 
@@ -550,7 +617,8 @@ defmodule Hotcode.Cluster.Members do
     {on_head, others} = Enum.split_with(up, fn {_n, r} -> r.version == head end)
 
     # a clean chain: every other node runs a release in the history of the head
-    clean? = Enum.all?(others, fn {_n, r} -> behind_one_of?(r, on_head) end)
+    head_rows = distinct(on_head)
+    clean? = Enum.all?(distinct(others), fn r -> behind_one_of?(r, head_rows) end)
 
     if clean? do
       %{
@@ -569,7 +637,13 @@ defmodule Hotcode.Cluster.Members do
   defp one_line(base, _up, heads),
     do: %{base | heads: Enum.sort_by(heads, &to_string/1)} |> Map.put(:state, :forked)
 
-  defp behind_one_of?(row, on_head), do: Enum.any?(on_head, fn {_m, h} -> ahead?(h, row) end)
+  defp behind_one_of?(row, head_rows), do: Enum.any?(head_rows, fn h -> ahead?(h, row) end)
+
+  defp distinct(rows),
+    do:
+      rows
+      |> Enum.map(fn {_n, r} -> %{version: r.version, releases: r.releases} end)
+      |> Enum.uniq()
 
   # x is ahead of y: y's release is in x's history (a node with no hot patch is behind anything)
   defp ahead?(x, y),
@@ -604,9 +678,18 @@ defmodule Hotcode.Cluster.Members do
         :behind ->
           cv = %{cv | fork_since: nil, fork_alerted?: false}
 
-          if node() in lin.behind,
-            do: maybe_pull(cv, lin, rows, now),
-            else: %{cv | lag_since: nil, next_at: nil}
+          cond do
+            # in :spread mode a release whose signed statement carries a rollout policy is pulled
+            # by `Hotcode.Spread`, at the pace the policy sets, never by the catch-up below
+            setting(:mode) == :spread and spread_policy?(rows, lin.head) ->
+              %{cv | lag_since: nil, next_at: nil}
+
+            node() in lin.behind ->
+              maybe_pull(cv, lin, rows, now)
+
+            true ->
+              %{cv | lag_since: nil, next_at: nil}
+          end
 
         :empty ->
           cv
@@ -614,6 +697,12 @@ defmodule Hotcode.Cluster.Members do
 
     %{st | converge: cv}
   end
+
+  defp spread_policy?(rows, head),
+    do:
+      Enum.any?(rows, fn {_n, r} ->
+        match?(%{version: ^head, rollout: %{}}, Map.get(r, :head))
+      end)
 
   # the cluster is on one release: a pull that got it there stays :done, a failure is over
   defp settle_state(%{ref: ref} = cv) when ref != nil, do: cv
@@ -691,7 +780,8 @@ defmodule Hotcode.Cluster.Members do
     end
   end
 
-  defp applied_here do
+  @doc false
+  def applied_here do
     case GenServer.call(Hotcode.Loader, :status, @loader_busy_ms) do
       %{version: v, history: h} = st -> {:ok, Enum.reject([v | h], &is_nil/1) ++ st.releases}
     end
@@ -707,10 +797,11 @@ defmodule Hotcode.Cluster.Members do
   end
 
   # the first source, in random order, whose store holds every release this node lacks up to head
-  defp plan([], head, _mine, tried),
+  @doc false
+  def plan([], head, _mine, tried),
     do: {:error, :no_stored_envelope, %{head: head, tried: Enum.reverse(tried)}}
 
-  defp plan([{source, live} | rest], head, mine, tried) do
+  def plan([{source, live} | rest], head, mine, tried) do
     case remote(source, Hotcode.Store, :stored, []) do
       {:ok, stored} ->
         versions =
@@ -747,7 +838,8 @@ defmodule Hotcode.Cluster.Members do
     end
   end
 
-  defp remote(node, mod, fun, args) do
+  @doc false
+  def remote(node, mod, fun, args) do
     :erpc.call(node, mod, fun, args, @peer_timeout)
   catch
     :error, {:erpc, reason} -> {:error, {:erpc, reason}}
@@ -913,31 +1005,67 @@ defmodule Hotcode.Cluster.Members do
   @doc false
   # Runs in its own process on the coordinator. -> {:skip, reason} | {:ok, info} | {:error, info}
   def run_deadman(plan) do
+    with :ok <- laggards_gave_up(plan) do
+      undo_locked(plan)
+    end
+  catch
+    :exit, _ -> {:skip, :loader_busy}
+  end
+
+  @doc false
+  # The undo itself, under the roll lock on every node involved, if the head here is still the
+  # plan's. Shared by the deadman and by a halted spread (`Hotcode.Spread`).
+  # -> {:skip, reason} | {:ok, info} | {:error, info}
+  def undo_locked(plan) do
     lock = {Hotcode.Rollout, self()}
     lock_nodes = Enum.uniq([node() | plan.ahead ++ plan.behind])
 
-    with :ok <- laggards_gave_up(plan),
-         # the same lock a roll holds: never during a roll, and no roll starts during this
-         {:lock, true} <- {:lock, :global.set_lock(lock, lock_nodes, 0)} do
+    # the same lock a roll holds: never during a roll, and no roll starts during this
+    with {:lock, true} <- {:lock, :global.set_lock(lock, lock_nodes, 0)} do
       try do
-        # under the lock: still the head here? (another coordinator may just have undone it)
-        case GenServer.call(Hotcode.Loader, :status, @loader_busy_ms) do
-          %{head: %{version: v, seq: s}} when v == plan.version and s == plan.seq ->
-            undo_everywhere(plan)
+        # under the lock: still the head here? (another coordinator may just have undone it) and,
+        # for a halted spread, still halted? (a resume takes this same lock)
+        guard = Map.get(plan, :guard)
 
-          _ ->
-            {:skip, :head_moved}
+        case guard == nil or guard.() == true do
+          false -> {:skip, :resumed}
+          true -> undo_if_head(plan)
         end
       after
         :global.del_lock(lock, lock_nodes)
       end
     else
       {:lock, false} -> {:skip, :roll_in_progress}
-      {:skip, _} = skip -> skip
     end
   catch
     :exit, _ -> {:skip, :loader_busy}
   end
+
+  defp undo_if_head(plan) do
+    case GenServer.call(Hotcode.Loader, :status, @loader_busy_ms) do
+      %{head: %{version: v, seq: s}} when v == plan.version and s == plan.seq ->
+        plan |> refresh_holders() |> undo_everywhere()
+
+      _ ->
+        {:skip, :head_moved}
+    end
+  catch
+    :exit, _ -> {:skip, :loader_busy}
+  end
+
+  # `refresh: true` (a halted spread): under the lock nothing can deploy, so the nodes running the
+  # release are read again, live, and every one of them is undone, not only those the plan saw
+  defp refresh_holders(%{refresh: true} = plan) do
+    nodes = Enum.uniq(plan.ahead ++ plan.behind)
+    results = :erpc.multicall(nodes, Hotcode.Loader, :status, [], @peer_timeout)
+
+    holders =
+      for {n, {:ok, %{version: v}}} <- Enum.zip(nodes, results), v == plan.version, do: n
+
+    %{plan | ahead: Enum.uniq(plan.ahead ++ holders)}
+  end
+
+  defp refresh_holders(plan), do: plan
 
   # the pull forward was tried and has ended on every lagging node: its converge state is :failed,
   # or it made the number of attempts the policy names
@@ -961,11 +1089,24 @@ defmodule Hotcode.Cluster.Members do
   end
 
   # only the head release, only on the nodes that have it, each through its own loader's check
+  # The deadman calls the holders one after the other, as it always did. A halted spread's undo
+  # (`refresh: true`, a large cluster) calls them `undo_concurrency` at a time (default 8): holders
+  # / 8 rounds of one rollback each, not holders rounds.
   defp undo_everywhere(plan) do
+    undo = fn n -> {n, remote(n, Hotcode.Loader, :auto_rollback, [plan.version, plan.seq])} end
+
     results =
-      Map.new(plan.ahead, fn n ->
-        {n, remote(n, Hotcode.Loader, :auto_rollback, [plan.version, plan.seq])}
-      end)
+      if Map.get(plan, :refresh) == true do
+        plan.ahead
+        |> Task.async_stream(undo,
+          max_concurrency: Application.get_env(:hotcode, :undo_concurrency, 8),
+          timeout: :infinity,
+          ordered: false
+        )
+        |> Map.new(fn {:ok, pair} -> pair end)
+      else
+        Map.new(plan.ahead, undo)
+      end
 
     failed = for {n, r} <- results, not match?({:ok, _}, r), do: n
 
@@ -1002,13 +1143,19 @@ defmodule Hotcode.Cluster.Members do
         do: info,
         else: Map.merge(%{version: dm.plan.version, seq: dm.plan.seq, result: :error}, info)
 
-    auto_rolled_back(info)
-
-    # every node learns it: reported, and never repeated (a failure is alerted and NOT retried:
-    # an operator decides). This node marks it at once, before its next tick.
-    for n <- Node.list(), do: GenServer.cast({__MODULE__, n}, {:auto_rolled_back, info})
+    tell_auto_rolled_back(info, Node.list())
+    # this node marks it at once, before its next tick
     {:noreply, st} = handle_cast({:auto_rolled_back, info}, st)
     %{st | deadman: %{st.deadman | ref: nil, plan: nil, next_at: nil}}
+  end
+
+  @doc false
+  # Alerts an automatic undo (audit, telemetry, log) and tells the tables of `nodes`: reported,
+  # and never repeated (a failure is alerted and NOT retried: an operator decides).
+  def tell_auto_rolled_back(info, nodes) do
+    auto_rolled_back(info)
+    for n <- nodes, do: GenServer.cast({__MODULE__, n}, {:auto_rolled_back, info})
+    :ok
   end
 
   defp auto_rolled_back(info) do

@@ -5,6 +5,9 @@ if Code.ensure_loaded?(Plug.Router) do
 
         GET  /manifest                  what this node runs (for diffing)
         GET  /status
+        GET  /spread                    the spread of a release, as this node sees the cluster
+        POST /promote                   body = signed promote (Hotcode.Spread.promote/1)
+        POST /resume                    body = signed resume (Hotcode.Spread.resume/1)
         POST /plan[?scope=local]        body = signed envelope; dry run
         POST /deploy[?scope=local]      body = signed envelope
         POST /rollback[?scope=local]
@@ -36,6 +39,21 @@ if Code.ensure_loaded?(Plug.Router) do
 
     get("/manifest", do: json(conn, 200, Manifest.local()))
     get("/status", do: json(conn, 200, %{nodes: Rollout.status_cluster(opts(conn))}))
+    get("/spread", do: json(conn, 200, Hotcode.Spread.status()))
+
+    post "/resume" do
+      case Hotcode.Spread.resume(conn.assigns.body) do
+        {:ok, info} -> json(conn, 200, info)
+        {:error, reason} -> json(conn, 422, %{error: reason})
+      end
+    end
+
+    post "/promote" do
+      case Hotcode.Spread.promote(conn.assigns.body) do
+        {:ok, info} -> json(conn, 200, info)
+        {:error, reason} -> json(conn, 422, %{error: reason})
+      end
+    end
 
     post "/plan" do
       case Loader.plan_binary(conn.assigns.body) do
@@ -121,7 +139,22 @@ if Code.ensure_loaded?(Plug.Router) do
 
     defp opts(conn) do
       q = Plug.Conn.fetch_query_params(conn).query_params
-      [scope: if(q["scope"] == "local", do: :local, else: :cluster)]
+
+      case q["scope"] do
+        "local" ->
+          [scope: :local]
+
+        "canary" ->
+          [scope: :canary] ++
+            case Integer.parse(q["canary"] || "") do
+              {n, ""} when n > 0 -> [canary: n]
+              _ -> []
+            end ++
+            if(is_binary(q["canary_region"]), do: [canary_region: q["canary_region"]], else: [])
+
+        _ ->
+          [scope: :cluster]
+      end
     end
 
     defp json(conn, status, data) do

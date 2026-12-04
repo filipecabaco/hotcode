@@ -141,7 +141,8 @@ Every command, `mix hotcode.*` or `hotcode`, exits with a code that says what ha
 | `2` | usage: a bad flag, a missing or unreadable key or file | nothing |
 | `3` | the node cannot be reached: network, TLS, cookie, epmd, a gateway (502/503/504) | nothing |
 | `4` | **refused**: signatures, audience, expiry, replay, base, `requires`, a major bump, the preflight (including a node that did not answer it) | **nothing**, no node ran the new code |
-| `5` | a roll **started and failed**: health check, a load error, a node timeout; or the request to a running roll timed out (**outcome unknown**: check `status`) | rolled back where possible; the report lists `rolled_back` and `needs_attention` |
+| `5` | a roll **started and failed**: health check, a load error, a node timeout; or the request to a running roll timed out (**outcome unknown**: check `status`). For `hotcode wait`: the spread of the release **halted** | rolled back where possible; the report lists `rolled_back` and `needs_attention`. After a halt: undone if the release carries `auto_rollback` (`detail.undone`) |
+| `6` | `hotcode wait` only: the time ran out and the spread is **still going** (nothing failed, nothing is final); with `--halted`, also a spread that finished without halting | as reported in `detail` |
 
 `--json` prints the result as one JSON line, **the last line of stdout**; human text goes to
 stderr. The `hotcode` command prints nothing else; under `mix`, Mix itself may print `==> dep`
@@ -188,6 +189,40 @@ unit, below 10 s or above 24 h) exits `2` before anything is built or sent.
 
 A rollback answers once per node: if any node refused it (a stranger's key, an expired
 statement), `rollback` exits `4` and `detail` has the per-node results.
+
+## A large cluster: deploy to the canaries, then wait
+
+With a rollout policy in the release (see [Rolling out to a large cluster](epidemic-rollout.md)),
+the job deploys to the canaries only and then waits for the nodes to spread it. It asks one node,
+every few seconds, how the whole cluster looks from there; it drives nothing.
+
+```bash
+mix hotcode.build "$TARGET" --out r.hcp --version "$GITHUB_SHA" --ttl-minutes 240 \
+  --rollout-canary 2 --rollout-soak 10m --rollout-success 0.99 \
+  --rollout-max-unavailable 10% --rollout-halt-failures 3 --auto-rollback-after 15m --json
+hotcode sign r.hcp --key env:HOTCODE_KEY --yes --json
+hotcode push r.hcp "$TARGET" --canary 2 --json          # 0: the canaries run it
+
+set +e
+hotcode wait "$TARGET" --timeout 180m --interval 15s --json > spread.json
+code=$?
+set -e
+case $code in
+  0) jq -r '.spread.counts' spread.json ;;                       # every reachable node has it
+  5) echo "HALTED:"; jq '.error.detail | {halted, failed, undone}' spread.json; exit 1 ;;
+  6) echo "still going; check later: hotcode status $TARGET --spread"; exit 1 ;;
+  *) exit "$code" ;;
+esac
+```
+
+`hotcode status TARGET --spread --json` prints the same view once: `phase` (`canary`,
+`spreading`, `done`, `halted`, `idle`), the count of nodes per role and per region, the
+canaries' health, the failed nodes, and `eta_ms`, a rough time left at the rate so far. A
+release built with `--require-promote` waits after its canaries passed until someone runs
+`hotcode promote TARGET --key ...` (or, for two signers, `--out`, `hotcode sign`, `--file`).
+After exit 5 without an undo (`detail.undone` false), a person who has fixed the cause can let the
+release go on with `hotcode resume TARGET --key ...` (same signing options) and run `hotcode wait`
+again; once the undo started, resume is refused (exit 4, `:undone`).
 
 ## GitHub Actions
 

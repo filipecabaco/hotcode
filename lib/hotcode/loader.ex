@@ -144,6 +144,19 @@ defmodule Hotcode.Loader do
     do: GenServer.call(__MODULE__, {:auto_rollback, version, seq}, :infinity)
 
   @doc """
+  Arms one retry of the statement `seq` that deployed `version` on this node, for
+  `Hotcode.Spread` after a signed resume (verified by the caller): only if THIS node rolled that
+  exact statement back itself after it failed its health gate in a spread
+  (`rollback(target_version:, target_seq:, retryable: true)`), not by any other undo (a signed
+  rollback, the deadman's or a halted spread's undo, a roll's). The next
+  `deploy_binary(envelope, retry: {version, seq})` of that very statement then passes the replay
+  check once; the replay counter is not lowered. `{:error, :not_rolled_back_here}` otherwise.
+  Kept in memory: a restart forgets it.
+  """
+  def allow_retry(version, seq),
+    do: GenServer.call(__MODULE__, {:allow_retry, version, seq})
+
+  @doc """
   What this node has deployed: `%{node:, version:, history:, releases:, modules:, persisted:,
   last_seq:, accepting:, head:, required:}`. `accepting` is false while the node is unconfigured,
   locked or locked out. `releases` is `config :hotcode, releases: [...]`: the releases this node's
@@ -207,12 +220,12 @@ defmodule Hotcode.Loader do
   def handle_call({:plan, bundle}, _from, st), do: {:reply, {:ok, build_plan(bundle, st)}, st}
 
   def handle_call({:deploy, bundle, opts}, _from, st) do
-    # a deadman policy only ever comes from a verified statement (a signed deploy, or a stored
-    # one re-verified at boot): an unsigned in-VM bundle cannot carry one
+    # a deadman or rollout policy only ever comes from a verified statement (a signed deploy, or
+    # a stored one re-verified at boot): an unsigned in-VM bundle cannot carry one
     opts =
       if match?(%Bundle{trust: :verified}, bundle),
         do: opts,
-        else: Keyword.delete(opts, :auto_rollback)
+        else: Keyword.drop(opts, [:auto_rollback, :rollout])
 
     case trusted?(bundle) do
       true -> run_deploy(bundle, st, opts, %{})
@@ -221,8 +234,23 @@ defmodule Hotcode.Loader do
   end
 
   def handle_call({:deploy_signed, envelope, opts}, _from, st) do
+    # a retry armed by a verified resume (`allow_retry/2`): the replay check lets THAT seq, and
+    # only that one, through once more; everything else is checked as for any deploy
+    {vst, retry} =
+      case opts[:retry] do
+        {_v, s} = r when is_integer(s) ->
+          if MapSet.member?(Map.get(st, :armed, MapSet.new()), r),
+            do: {%{st | last_seq: min(st.last_seq, s - 1)}, r},
+            else: {st, nil}
+
+        _ ->
+          {st, nil}
+      end
+
     with :ok <- Guard.check(),
-         {:ok, bundle, ctx} <- verify(envelope, st, :deploy),
+         {:ok, bundle, ctx} <- verify(envelope, vst, :deploy),
+         :ok <- check_retry(retry, ctx),
+         :ok <- check_spread(ctx, opts),
          :ok <- check_base(ctx.statement, bundle),
          :ok <- check_requires(ctx.requires, st) do
       # whether to override analyzer blocks is the SIGNERS' decision, never the caller's
@@ -236,11 +264,14 @@ defmodule Hotcode.Loader do
           # kept in the stack entry: what this release depends on, and the deadman policy the
           # same signatures authorized
           requires: ctx.requires,
-          auto_rollback: ctx.auto_rollback
+          auto_rollback: ctx.auto_rollback,
+          rollout: ctx.rollout
         )
+        |> Keyword.drop([:expect, :require_rollout, :retry])
 
       {:reply, reply, st} = run_deploy(bundle, st, opts, ctx)
       st = if match?({:ok, _}, reply), do: bump_seq(st, ctx.seq), else: st
+      st = if match?({:ok, _}, reply) and retry, do: retried(st, retry), else: st
       {:reply, reply, st}
     else
       {:error, reason} = error ->
@@ -309,7 +340,7 @@ defmodule Hotcode.Loader do
     required_by = for e <- above, version in Map.get(e, :requires, []), do: e.version
 
     cond do
-      auto_mode() != :auto ->
+      auto_mode() not in [:auto, :spread] ->
         {:reply, {:error, :auto_rollback_disabled}, st}
 
       not Enum.any?(st.stack, &same_entry?(&1, version, seq)) ->
@@ -336,9 +367,41 @@ defmodule Hotcode.Loader do
 
   def handle_call({:rollback, opts}, _from, st) do
     case check_top(opts[:target_version], opts[:target_seq], st) do
-      :ok -> rollback_now(st, Keyword.drop(opts, [:target_version, :target_seq]), %{})
-      error -> {:reply, error, st}
+      :ok ->
+        {:reply, reply, st} =
+          rollback_now(st, Keyword.drop(opts, [:target_version, :target_seq, :retryable]), %{})
+
+        # `Hotcode.Spread` undoing what failed its own health gate: remembered, so a signed resume
+        # may let this exact statement through once more (`allow_retry/2`)
+        st =
+          if match?({:ok, _}, reply) and opts[:retryable] == true and
+               is_integer(opts[:target_seq]),
+             do:
+               Map.update(
+                 st,
+                 :retryable,
+                 MapSet.new([{opts[:target_version], opts[:target_seq]}]),
+                 &MapSet.put(&1, {opts[:target_version], opts[:target_seq]})
+               ),
+             else: st
+
+        {:reply, reply, st}
+
+      error ->
+        {:reply, error, st}
     end
+  end
+
+  def handle_call({:allow_retry, version, seq}, _from, st) do
+    r = {version, seq}
+
+    if MapSet.member?(Map.get(st, :retryable, MapSet.new()), r),
+      do:
+        {:reply, :ok,
+         st
+         |> Map.update!(:retryable, &MapSet.delete(&1, r))
+         |> Map.update(:armed, MapSet.new([r]), &MapSet.put(&1, r))},
+      else: {:reply, {:error, :not_rolled_back_here}, st}
   end
 
   def handle_call(:status, _from, st) do
@@ -353,7 +416,10 @@ defmodule Hotcode.Loader do
        last_seq: st.last_seq,
        accepting: Trust.configured?() and Guard.check() == :ok,
        head: head_of(st.stack),
-       required: st.stack |> Enum.flat_map(&Map.get(&1, :requires, [])) |> Enum.uniq()
+       required: st.stack |> Enum.flat_map(&Map.get(&1, :requires, [])) |> Enum.uniq(),
+       # what this node tells its peers about the spread of a release (`Hotcode.Spread`)
+       region: Hotcode.Spread.region(),
+       spread: Hotcode.Spread.meta()
      }, st}
   end
 
@@ -372,9 +438,42 @@ defmodule Hotcode.Loader do
       seq: top.seq,
       requires: Map.get(top, :requires, []),
       auto_rollback: Map.get(top, :auto_rollback),
+      rollout: Map.get(top, :rollout),
       applied_at: Map.get(top, :applied_at),
       applied_at_wall: Map.get(top, :applied_at_wall)
     }
+  end
+
+  # an armed retry is for exactly that statement
+  defp check_retry(nil, _ctx), do: :ok
+
+  defp check_retry({v, s}, ctx) do
+    if {ctx.statement["version"], ctx.seq} == {v, s},
+      do: :ok,
+      else:
+        {:error, {:not_expected, %{expected: {v, s}, got: {ctx.statement["version"], ctx.seq}}}}
+  end
+
+  # used once: disarmed, and the stored copy may replay at boot again
+  defp retried(st, {_v, s} = r) do
+    Store.unrevoke(s)
+    Map.update(st, :armed, MapSet.new(), &MapSet.delete(&1, r))
+  end
+
+  # A node pulling a release from a peer (`Hotcode.Spread`) names what it expects: the bytes came
+  # from another node, so after verifying them it checks they are THAT release, and that its
+  # signers put a rollout policy in it (nodes only spread what the signers let them spread).
+  defp check_spread(ctx, opts) do
+    cond do
+      opts[:require_rollout] && ctx.rollout == nil ->
+        {:error, :no_rollout_policy}
+
+      (expect = opts[:expect]) && expect != {ctx.statement["version"], ctx.seq} ->
+        {:error, {:not_expected, %{expected: expect, got: {ctx.statement["version"], ctx.seq}}}}
+
+      true ->
+        :ok
+    end
   end
 
   defp same_entry?(entry, version, seq),
@@ -825,6 +924,7 @@ defmodule Hotcode.Loader do
             # signed: what this release depends on, and its deadman policy (nil: none)
             requires: Keyword.get(opts, :requires, []),
             auto_rollback: opts[:auto_rollback],
+            rollout: opts[:rollout],
             # when it was applied on THIS node: monotonic for the deadman's clock, wall for people
             applied_at: System.monotonic_time(:millisecond),
             applied_at_wall: System.os_time(:millisecond),

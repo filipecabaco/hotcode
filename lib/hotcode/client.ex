@@ -50,8 +50,29 @@ defmodule Hotcode.Client do
   def deploy(%{transport: :node} = c, envelope, opts),
     do:
       c
-      |> rpc(Hotcode.Rollout, :deploy_cluster, [envelope, Keyword.take(opts, [:scope])], @roll_ms)
+      |> rpc(
+        Hotcode.Rollout,
+        :deploy_cluster,
+        [envelope, Keyword.take(opts, [:scope, :canary, :canary_region])],
+        @roll_ms
+      )
       |> unwrap()
+
+  @doc "The spread of a release as the node sees the cluster (`Hotcode.Spread.status/0`)."
+  def spread_status(%{transport: :http} = c), do: http(c, :get, "/spread")
+  def spread_status(%{transport: :node} = c), do: rpc(c, Hotcode.Spread, :status, [])
+
+  @doc "Delivers a signed promote (`Hotcode.Envelope.build_promote/1`), see `Hotcode.Spread.promote/1`."
+  def promote(%{transport: :http} = c, envelope), do: http(c, :post, "/promote", envelope)
+
+  def promote(%{transport: :node} = c, envelope),
+    do: c |> rpc(Hotcode.Spread, :promote, [envelope]) |> unwrap()
+
+  @doc "Delivers a signed resume (`Hotcode.Envelope.build_resume/1`), see `Hotcode.Spread.resume/1`."
+  def resume(%{transport: :http} = c, envelope), do: http(c, :post, "/resume", envelope)
+
+  def resume(%{transport: :node} = c, envelope),
+    do: c |> rpc(Hotcode.Spread, :resume, [envelope]) |> unwrap()
 
   @doc "`envelope` is a signed rollback (`Hotcode.Envelope.build_rollback/1` + `sign/2`)."
   def rollback(client, envelope, opts \\ [])
@@ -69,7 +90,22 @@ defmodule Hotcode.Client do
         @roll_ms
       )
 
-  defp query(opts), do: if(opts[:scope] == :local, do: "?scope=local", else: "")
+  defp query(opts) do
+    case opts[:scope] do
+      :local ->
+        "?scope=local"
+
+      :canary ->
+        "?" <>
+          URI.encode_query(
+            [scope: "canary", canary: opts[:canary], canary_region: opts[:canary_region]]
+            |> Enum.reject(fn {_, v} -> is_nil(v) end)
+          )
+
+      _ ->
+        ""
+    end
+  end
 
   # The remote answers `{:ok, _} | {:error, _}` for plan and deploy: those pass through. A
   # transport failure (no connection, the node went down, no Hotcode there) is

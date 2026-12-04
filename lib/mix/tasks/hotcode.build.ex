@@ -32,6 +32,15 @@ defmodule Mix.Tasks.Hotcode.Build do
   `AUTO-ROLLBACK:` line. Without the flag the statement has no such field and nothing is ever
   undone automatically. See "Deadman rollback" in the clusters guide.
 
+  `--rollout-soak 60s` (with `--rollout-canary N|REGION,...`, `--rollout-success 0.99`,
+  `--rollout-min-canaries N`, `--rollout-deadline 5m`, `--rollout-max-unavailable 10%`,
+  `--rollout-fanout N`, `--[no-]rollout-per-region`, `--rollout-order region_by_region|any`,
+  `--rollout-halt-failures 3|5%`, `--require-promote`) puts a rollout policy inside the signed
+  statement: on a cluster running `convergence: [mode: :spread]`, the release is deployed to the
+  canaries only (`mix hotcode.push --canary N`) and the nodes spread it among themselves within
+  these limits. Co-signers see it as `ROLLOUT:` lines. The envelope must outlive the canary phase:
+  raise `--ttl-minutes` for a large cluster (see "Rolling out to a large cluster").
+
   `--json` prints the result as one JSON line, the last line of stdout (human text goes to
   stderr; Mix itself may print `==> dep` lines before the task runs). Exit codes: 0 ok
   (also when there is nothing to deploy), 2 usage, 3 node unreachable, 4 refused (a major
@@ -43,19 +52,19 @@ defmodule Mix.Tasks.Hotcode.Build do
   use Mix.Task
 
   @switches [
-    out: :string,
-    key: [:string, :keep],
-    cookie: :string,
-    cacert: :string,
-    force: :boolean,
-    ttl_minutes: :integer,
-    version: :string,
-    restart_app: [:string, :keep],
-    accept_major: [:string, :keep],
-    requires: [:string, :keep],
-    auto_rollback_after: :string,
-    auto_rollback_attempts: :integer
-  ]
+              out: :string,
+              key: [:string, :keep],
+              cookie: :string,
+              cacert: :string,
+              force: :boolean,
+              ttl_minutes: :integer,
+              version: :string,
+              restart_app: [:string, :keep],
+              accept_major: [:string, :keep],
+              requires: [:string, :keep],
+              auto_rollback_after: :string,
+              auto_rollback_attempts: :integer
+            ] ++ Hotcode.CLI.rollout_switches()
 
   @impl true
   def run(argv) do
@@ -63,6 +72,7 @@ defmodule Mix.Tasks.Hotcode.Build do
     out = opts[:out] || Hotcode.CLI.fail(:usage, "--out is required")
     # a bad policy is a usage error before anything is compiled or contacted
     Hotcode.CLI.auto_rollback_opt(opts)
+    Hotcode.CLI.rollout_opt(opts, ttl_ms(opts))
     compile(opts)
 
     case build(target, opts) do
@@ -98,6 +108,8 @@ defmodule Mix.Tasks.Hotcode.Build do
     end
   end
 
+  defp ttl_ms(opts), do: (opts[:ttl_minutes] || 15) * 60_000
+
   @doc false
   def build(target, opts) do
     client = Hotcode.CLI.client(target, opts)
@@ -117,7 +129,8 @@ defmodule Mix.Tasks.Hotcode.Build do
           accept_major: Keyword.get_values(opts, :accept_major),
           requires: Keyword.get_values(opts, :requires),
           auto_rollback: Hotcode.CLI.auto_rollback_opt(opts),
-          ttl_ms: (opts[:ttl_minutes] || 15) * 60_000
+          rollout: Hotcode.CLI.rollout_opt(opts, ttl_ms(opts)),
+          ttl_ms: ttl_ms(opts)
         )
 
       {:ok, envelope, summary}
