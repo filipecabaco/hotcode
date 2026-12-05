@@ -244,11 +244,9 @@ if Code.ensure_loaded?(Plug.Router) do
       end
     end
 
-    # `canary_match[key][]=value`, decoded by Plug into `%{key => [value]}`
-    defp canary_match(%{"canary_match" => %{} = match}) do
-      if Hotcode.Spread.Policy.selector?(match), do: [canary_match: match], else: []
-    end
-
+    # `canary_match[key][]=value`, decoded by Plug into `%{key => [value]}`. Passed on as it came:
+    # `Hotcode.Rollout` refuses a malformed one rather than fall back to the policy's canaries
+    defp canary_match(%{"canary_match" => match}), do: [canary_match: match]
     defp canary_match(_q), do: []
 
     defp json(conn, status, data) do

@@ -55,7 +55,9 @@ defmodule Hotcode.Rollout do
   `scope: :canary` rolls over the canaries of a release that spreads itself (`Hotcode.Spread`)
   and nothing else: `canary: n` and `canary_match: %{key => value}` pick them (`Hotcode.Spread.pick_canaries/2`;
   default: the signed policy's `canary`). The envelope must carry a rollout policy, else
-  `{:error, %{stage: :plan, reason: :no_rollout_policy}}` before anything is touched.
+  `{:error, %{stage: :plan, reason: :no_rollout_policy}}` before anything is touched; a
+  `canary_match` that is not a valid selector is `:bad_canary_match`, and one no reachable node
+  matches is `:no_canary_found`, both before anything is touched.
   """
   def deploy_cluster(binary, opts \\ []) do
     if Keyword.get(opts, :scope) == :canary,
@@ -67,6 +69,7 @@ defmodule Hotcode.Rollout do
   # is read from the statement here only to pick them; every node verifies it itself.
   defp deploy_canaries(binary, opts) do
     with {:policy, policy} when policy != nil <- {:policy, rollout_policy(binary)},
+         {:match, true} <- {:match, canary_match?(opts[:canary_match])},
          {:targets, [_ | _] = targets} <-
            {:targets, Hotcode.Spread.pick_canaries(policy, opts)} do
       roll(binary, targets, opts)
@@ -74,10 +77,18 @@ defmodule Hotcode.Rollout do
       {:policy, _} ->
         {:error, %{node: node(), stage: :plan, reason: :no_rollout_policy, rolled_back: []}}
 
+      {:match, _} ->
+        {:error, %{node: node(), stage: :plan, reason: :bad_canary_match, rolled_back: []}}
+
       {:targets, _} ->
         {:error, %{node: node(), stage: :plan, reason: :no_canary_found, rolled_back: []}}
     end
   end
+
+  # absent, or a selector (`Hotcode.Spread.Policy.selector?/1`): never silently ignored, since
+  # the policy's own canaries would then be deployed to instead
+  defp canary_match?(nil), do: true
+  defp canary_match?(match), do: Hotcode.Spread.Policy.selector?(match)
 
   defp rollout_policy(binary) do
     with {:ok, %{statement: st}} <- Hotcode.Envelope.unpack(binary),

@@ -538,6 +538,50 @@ defmodule Hotcode.ClusterSpreadTest do
     assert events(dir, v, "spread_failed") == []
   end
 
+  test "canaries picked by metadata: a bad or empty match refuses, the signed match picks", %{
+    tmp_dir: dir
+  } do
+    # a has `canary: true` but is not in r2: the signed match picks b (first r2 node by name)
+    spec = [{:a, "r1", [canary: true]}, {:b, "r2", []}, {:c, "r2", []}, {:d, "r3", []}]
+    nodes = cluster(spec, dir)
+    [a, b, _c, _d] = nodes
+    env = v2(rollout: Keyword.merge(@policy, canary: 1, canary_match: %{"region" => "r2"}))
+
+    # an operator's match no node has, or a malformed one, deploys nothing
+    assert {:error, %{stage: :plan, reason: :no_canary_found}} =
+             deploy(a, env, scope: :canary, canary_match: %{"region" => ["r9"]})
+
+    assert {:error, %{stage: :plan, reason: :bad_canary_match}} =
+             deploy(a, env, scope: :canary, canary_match: %{"region" => ""})
+
+    assert on(nodes, "2") == []
+
+    assert {:ok, [{canary, _}]} = deploy(a, env, scope: :canary)
+    assert canary == b.node
+
+    # the canary's group goes first, then the others; every node ends on the release
+    wait_until(fn -> length(on(nodes, "2")) == 4 end)
+    wait_until(fn -> spread(a).phase == :done end)
+    assert [_] = events(dir, b, "spread_promoted")
+    assert %{groups: %{"region=r1" => _, "region=r2" => _, "region=r3" => _}} = spread(a)
+  end
+
+  test "an operator's --canary-match overrides the policy's canaries for one deploy", %{
+    tmp_dir: dir
+  } do
+    spec = [{:a, "r1", []}, {:b, "r1", []}, {:c, "r2", []}]
+    nodes = cluster(spec, dir)
+    [a, _b, c] = nodes
+
+    # the policy says one canary (a, first by name); the operator asks for every r2 node
+    assert {:ok, [{canary, _}]} =
+             deploy(a, v2(rollout: @policy), scope: :canary, canary_match: %{"region" => ["r2"]})
+
+    assert canary == c.node
+    wait_until(fn -> length(on(nodes, "2")) == 3 end)
+    assert [_] = events(dir, c, "spread_promoted")
+  end
+
   test "require_promote: the canaries pass and wait for a signed promote, sent to any node", %{
     tmp_dir: dir
   } do

@@ -201,6 +201,8 @@ defmodule Hotcode.Fleet do
     * `:log` - `fn line -> ... end` for progress lines
     * `:sleep` - `fn ms -> ... end`, default `Process.sleep/1`
 
+  A `:canary_match` that no target matches is a usage error: nothing is surveyed or deployed.
+
   Returns `{:ok, report}` when no target failed and `{:error, kind, report}` otherwise, where
   `kind` is `:refused` or `:unreachable` when nothing was changed anywhere, else `:failed`. The
   report is `%{release:, status:, halted:, counts:, targets: [result]}`.
@@ -208,10 +210,25 @@ defmodule Hotcode.Fleet do
   @spec run(binary(), [Target.t()], keyword()) ::
           {:ok, map()} | {:error, :refused | :unreachable | :failed | :usage, map()}
   def run(envelope, targets, opts \\ []) do
-    case release(envelope) do
-      {:ok, rel} -> do_run(envelope, rel, targets, options(opts))
+    o = options(opts)
+
+    with {:ok, rel} <- release(envelope),
+         :ok <- canaries_exist(targets, o) do
+      do_run(envelope, rel, targets, o)
+    else
       {:error, why} -> {:error, :usage, %{message: why, targets: []}}
     end
+  end
+
+  # a canary_match no target has would leave the push without canaries: refused before the
+  # survey. (Matching targets that are all already on the release are fine: a rerun resumes.)
+  defp canaries_exist(_targets, %{canary_match: nil}), do: :ok
+  defp canaries_exist(_targets, %{canary: 0}), do: :ok
+
+  defp canaries_exist(targets, %{canary_match: match}) do
+    if Enum.any?(targets, &Hotcode.Spread.Policy.matches?(match, &1.metadata)),
+      do: :ok,
+      else: {:error, "no target matches canary_match #{inspect(match)}"}
   end
 
   defp release(envelope) do

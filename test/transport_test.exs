@@ -68,6 +68,38 @@ defmodule Hotcode.TransportTest do
       assert :code.is_loaded(Demo.Session) == false
     end
 
+    test "a canary deploy picks nodes by their metadata; canary_match travels in the signed query",
+         %{client: c} do
+      Application.put_env(:hotcode, :metadata, %{"tier" => "edge", "region" => "eu"})
+      on_exit(fn -> Application.delete_env(:hotcode, :metadata) end)
+      :ok = Hotcode.Cluster.Members.announce_now()
+
+      env = signed(:v2, %{@session => nil}, rollout: [canary: 1, soak_ms: 60_000, success: 0.99])
+
+      # no node is a canary: refused before anything is touched
+      assert {:error, {409, body}} =
+               Client.deploy(c, env, scope: :canary, canary_match: %{"tier" => ["canary"]})
+
+      assert inspect(body) =~ "no_canary_found"
+
+      # malformed (an empty value): refused, never the policy's own canaries instead
+      assert {:error, {409, body}} =
+               Client.deploy(c, env, scope: :canary, canary_match: %{"tier" => [""]})
+
+      assert inspect(body) =~ "bad_canary_match"
+      assert :code.is_loaded(Demo.Session) == false
+
+      # every key matches one of its values: this node is the canary
+      assert {:ok, %{"ok" => true}} =
+               Client.deploy(c, env,
+                 scope: :canary,
+                 canary_match: %{"tier" => ["canary", "edge"], "region" => "eu"}
+               )
+
+      assert Loader.status().version == "2"
+      assert Loader.status().metadata == %{"region" => "eu", "tier" => "edge"}
+    end
+
     test "a refused deploy comes back as an error with the stage and the reason", %{client: c} do
       forged = signed(:v2, %{@session => nil}, signers: [:mallory])
       assert {:error, {409, body}} = Client.deploy(c, forged, scope: :local)

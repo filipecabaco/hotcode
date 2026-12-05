@@ -239,6 +239,44 @@ defmodule Hotcode.SpreadPlanTest do
       assert {:pull, [:s1], %{key: {:group, "tier", "edge"}}} = Plan.decide(:c, rows, local(), 0)
     end
 
+    test "nodes without the group_by key form one group of their own, which goes last" do
+      rows = [
+        {:s, row("2", "r1", meta(:spreader, :live))},
+        {:bare, row("1", nil)},
+        {:p2, row("1", "r2")}
+      ]
+
+      # r1 (the spreader's) is done; r2 goes before the nodes with no "region" at all
+      assert {:pull, [:s], %{key: {:group, "region", "r2"}}} = Plan.decide(:p2, rows, local(), 0)
+      assert Plan.decide(:bare, rows, local(), 0) == {:wait, :group_order}
+
+      rows = List.keyreplace(rows, :p2, 0, {:p2, row("2", "r2", meta(:upgraded, :live))})
+
+      assert {:pull, sources, %{key: {:group, "region", nil}, nodes: [:bare]}} =
+               Plan.decide(:bare, rows, local(), 0)
+
+      assert Enum.sort(sources) == [:p2, :s]
+    end
+
+    test "a group's majority counts only its own nodes, the keyless group included" do
+      rows = [
+        {:s, row("2", "r1", meta(:spreader, :live))},
+        {:bare, row("1", nil)},
+        {:gone, row("1", nil, nil, status: :down)},
+        {:gone2, row("1", nil, nil, status: :down)}
+      ]
+
+      p = %{@policy | order: :any}
+
+      rows =
+        Enum.map(rows, fn {n, r} ->
+          {n, put_in(r, [:head], %{r.head | rollout: if(r.version == "2", do: p)})}
+        end)
+
+      # 1 of the 3 nodes without a region is reachable: no majority there, whatever r1 says
+      assert Plan.decide(:bare, rows, local(), 0) == {:wait, :minority}
+    end
+
     test "waits while its group is at the cap" do
       # 50% of a region of 4: 2 at once
       rows = [

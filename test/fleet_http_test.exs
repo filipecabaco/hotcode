@@ -152,7 +152,7 @@ defmodule Hotcode.FleetHTTPTest do
       patch = Path.join(dir, "p.hcp")
       File.write!(patch, v2())
       list = Path.join(dir, "targets.txt")
-      File.write!(list, "# fleet\n" <> Enum.map_join(nodes, "\n", &"#{&1.url}=r1") <> "\n")
+      File.write!(list, "# fleet\n" <> Enum.map_join(nodes, "\n", &"#{&1.url} region=r1") <> "\n")
 
       {code, out, err} =
         cli(fn ->

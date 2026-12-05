@@ -398,11 +398,15 @@ list_tasks() {
     --query 'taskArns[]' --output text)
   aws ecs describe-tasks --cluster prod --tasks $arns \
     --query 'tasks[].[containers[0].networkInterfaces[0].privateIpv4Address, availabilityZone]' \
-    --output text | awk '{print "https://" $1 ":4747=" $2}'
+    --output text | awk '{print "https://" $1 ":4747 zone=" $2}'
 }
 list_tasks > targets.txt
-hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY --cacert ca.pem --json
+hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY --cacert ca.pem \
+  --group-by zone --json
 ```
+
+Each task carries its availability zone as metadata, so `--group-by zone` finishes one zone
+before the next starts.
 
 The certificate the node serves must be valid for the address you use (an IP SAN, or a private
 DNS name per task). A task replaced later boots the image: use `store_fetch` or bake the patch

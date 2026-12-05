@@ -334,6 +334,32 @@ defmodule Hotcode.FleetSimTest do
       assert for({:deploy_start, u} <- Sim.events(c), do: u) == Enum.map(targets, & &1.url)
     end
 
+    test "a canary_match no target has is a usage error: nothing surveyed, nothing deployed",
+         %{envelope: env} do
+      c = ctx()
+      targets = fleet(4, ["eu", "us"])
+
+      assert {:error, :usage, %{message: msg}} =
+               run(env, targets, c, canary_match: %{"region" => "ap"})
+
+      assert msg =~ "no target matches"
+      assert Sim.events(c) == []
+
+      # --canary 0 asks for no canaries: the match does not matter then
+      assert {:ok, %{counts: %{deployed: 4}}} =
+               run(env, targets, ctx(), canary: 0, canary_match: %{"region" => "ap"})
+    end
+
+    test "matching canaries already on the release: a rerun goes on without them",
+         %{envelope: env} do
+      targets = fleet(4, ["eu", "us"])
+      eu = for t <- targets, t.metadata["region"] == "eu", into: %{}, do: {t.url, :already}
+
+      assert {:ok, report} = run(env, targets, ctx(eu), canary_match: %{"region" => "eu"})
+      assert report.counts == %{skipped: 2, deployed: 2}
+      assert for(r <- report.targets, r.phase == :canary, do: r) == []
+    end
+
     test "canary_match picks the canaries by metadata: all of them, or the first N",
          %{envelope: env} do
       targets =
