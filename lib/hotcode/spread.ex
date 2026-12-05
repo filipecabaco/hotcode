@@ -92,26 +92,62 @@ defmodule Hotcode.Spread do
   @spec metadata() :: %{String.t() => String.t()}
   def metadata do
     case Application.get_env(:hotcode, :metadata) do
-      {m, f, a} -> m |> apply(f, a) |> labels()
+      {m, f, a} -> m |> call_hook(f, a) |> labels()
       nil -> %{}
       meta -> labels(meta)
     end
-  rescue
-    _ -> %{}
+  end
+
+  # `Hotcode.Loader.status/0` reads this inside the loader process: user code must not be able to
+  # block it. The function runs in its own process and has `@hook_ms` to answer; a crash or a
+  # timeout is no metadata.
+  @hook_ms 1_000
+
+  defp call_hook(m, f, a) do
+    reply = Process.alias()
+    {pid, mon} = spawn_monitor(fn -> send(reply, {reply, apply(m, f, a)}) end)
+
+    receive do
+      {^reply, value} -> value
+      {:DOWN, ^mon, :process, ^pid, _} -> %{}
+    after
+      @hook_ms -> Process.exit(pid, :kill)
+    end
+    |> tap(fn _ ->
+      Process.unalias(reply)
+      Process.demonitor(mon, [:flush])
+    end)
   end
 
   defp labels(meta) when is_map(meta) or is_list(meta) do
-    meta
-    |> Enum.flat_map(fn {k, v} -> label_pair(label(k), label(v)) end)
-    |> Enum.sort()
-    |> Enum.take(@max_metadata)
-    |> Map.new()
+    pairs = Enum.flat_map(meta, &label_pair/1)
+    kept = pairs |> Enum.sort() |> Enum.take(@max_metadata)
+    if length(kept) < Enum.count(meta), do: warn_dropped(Enum.count(meta) - length(kept))
+    Map.new(kept)
   end
 
   defp labels(_other), do: %{}
 
-  defp label_pair(k, v) when is_binary(k) and is_binary(v), do: [{k, v}]
-  defp label_pair(_k, _v), do: []
+  defp label_pair({k, v}) do
+    key = label(k)
+    value = label(v)
+
+    if Hotcode.Spread.Policy.key?(key) and is_binary(value), do: [{key, value}], else: []
+  end
+
+  defp label_pair(_other), do: []
+
+  # said once per boot: the table is read every few seconds
+  defp warn_dropped(n) do
+    unless :persistent_term.get({__MODULE__, :dropped_metadata}, false) do
+      :persistent_term.put({__MODULE__, :dropped_metadata}, true)
+
+      Logger.warning(
+        "Hotcode: #{n} metadata pair(s) of `config :hotcode, metadata:` are not published " <>
+          "(keys and values are 1 to 64 bytes, keys without [ or ], at most #{@max_metadata} pairs)"
+      )
+    end
+  end
 
   defp label(x) when is_atom(x) and not is_nil(x) and not is_boolean(x),
     do: x |> Atom.to_string() |> label()
@@ -622,18 +658,23 @@ defmodule Hotcode.Spread do
   end
 
   defp canary_spec(opts, canary) do
-    match = opts[:canary_match] && Hotcode.Spread.Policy.normalize_match(opts[:canary_match])
     count = if is_integer(opts[:canary]) and opts[:canary] > 0, do: opts[:canary]
 
-    case {match, count, canary} do
-      {nil, nil, {:match, m, c}} -> {m, c}
-      {nil, nil, {:count, c}} -> {nil, c}
-      {nil, nil, nil} -> {nil, 1}
-      {nil, c, {:match, m, _}} -> {m, c}
-      {nil, c, _} -> {nil, c}
-      {m, c, _} -> {m, c || :all}
+    # a match given for this deploy replaces the policy's: every node matching it unless a count
+    # is given too; otherwise the policy's canaries, their count overridden by `opts[:canary]`
+    case opts[:canary_match] do
+      nil ->
+        {match, policy_count} = policy_canary(canary)
+        {match, count || policy_count}
+
+      selector ->
+        {Hotcode.Spread.Policy.normalize_match(selector), count || :all}
     end
   end
+
+  defp policy_canary({:match, match, count}), do: {match, count}
+  defp policy_canary({:count, count}), do: {nil, count}
+  defp policy_canary(nil), do: {nil, 1}
 
   defp matching?(nil, _row), do: true
   defp matching?(match, row), do: Hotcode.Spread.Policy.matches?(match, Plan.metadata_of(row))

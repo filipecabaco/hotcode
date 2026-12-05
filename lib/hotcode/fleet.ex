@@ -127,12 +127,18 @@ defmodule Hotcode.Fleet do
     end
   end
 
-  @doc "One `key=value` pair, both 1 to 64 bytes: `{:ok, key, value}` or `:error`."
+  @doc """
+  One `key=value` pair, both 1 to 64 bytes and the key without `[` or `]`
+  (`Hotcode.Spread.Policy.key?/1`): `{:ok, key, value}` or `:error`.
+  """
   @spec parse_pair(String.t()) :: {:ok, String.t(), String.t()} | :error
   def parse_pair(text) do
     case String.split(text, "=", parts: 2) do
-      [k, v] when byte_size(k) in 1..64 and byte_size(v) in 1..64 -> {:ok, k, v}
-      _ -> :error
+      [k, v] when byte_size(v) in 1..64 ->
+        if Hotcode.Spread.Policy.key?(k), do: {:ok, k, v}, else: :error
+
+      _ ->
+        :error
     end
   end
 

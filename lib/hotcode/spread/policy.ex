@@ -108,7 +108,7 @@ defmodule Hotcode.Spread.Policy do
   @doc "Is this a valid metadata selector (`%{key => value | [value]}`, at least one key)?"
   @spec selector?(term()) :: boolean()
   def selector?(%{} = m) when map_size(m) in 1..@max_match_keys,
-    do: Enum.all?(m, fn {k, v} -> label?(k) and match_values?(v) end)
+    do: Enum.all?(m, fn {k, v} -> key?(k) and match_values?(v) end)
 
   def selector?(_), do: false
 
@@ -121,12 +121,20 @@ defmodule Hotcode.Spread.Policy do
 
   defp label?(x), do: is_binary(x) and byte_size(x) in 1..64
 
+  @doc """
+  Is this a valid metadata key? A label of 1 to 64 bytes without `[` or `]`: a selector travels
+  as `canary_match[KEY][]=VALUE` in a query string, and a bracket in KEY would change how the
+  server parses it.
+  """
+  @spec key?(term()) :: boolean()
+  def key?(x), do: label?(x) and not String.contains?(x, ["[", "]"])
+
   defp spread?(nil), do: true
 
   defp spread?(%{} = s) do
     known_keys?(s, @spread_keys) and
       Enum.all?(~w(fanout push_after_attempts max_unavailable_pct), &opt_in?(s[&1], 1..100)) and
-      (is_nil(s["group_by"]) or label?(s["group_by"])) and order?(s["order"])
+      (is_nil(s["group_by"]) or key?(s["group_by"])) and order?(s["order"])
   end
 
   defp spread?(_), do: false

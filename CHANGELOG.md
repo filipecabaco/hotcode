@@ -76,7 +76,9 @@ and not yet run against a production fleet.
   (`hotcode push --canary N`, `--canary-match KEY=VALUE`; `config :hotcode, canary: true`).
   Nodes describe themselves with free-form `config :hotcode, metadata:` labels
   (`Hotcode.Spread.metadata/0`); Hotcode gives no key a meaning: the policy's `canary` may
-  `match` on them, and `group_by` names the key whose value groups the spread. The canaries soak
+  `match` on them, and `group_by` names the key whose value groups the spread (a key has no
+  `[` or `]`; an `{m, f, a}` has one second to answer). There is no region setting: a policy
+  persisted with the pre-release `per_region` or a region list for `canary` is invalid now. The canaries soak
   (`canary_check`, sampled) and promote themselves, or wait for a signed promote
   (`mix hotcode.promote`, `Hotcode.Envelope.build_promote/1`, `Hotcode.Trust.verify_promote/2`).
   Every other node pulls the release from a spreader or upgraded node (its own group first),

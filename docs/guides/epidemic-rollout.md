@@ -143,14 +143,21 @@ pulls, and a node on the other backend does not see the others.
 
 A node describes itself with `metadata`: free-form labels, a map (or keyword list) or an
 `{m, f, a}` that returns one, published with its status (`Hotcode.Spread.metadata/0`). Keys and
-values become strings; a pair that is not 1 to 64 bytes each is dropped, and at most 32 are kept.
-Hotcode gives no key a meaning. The signed policy uses it in two places, and only if it says so:
+values become strings; a pair that is not 1 to 64 bytes each, or whose key contains `[` or `]`
+(a selector travels as `canary_match[KEY][]=VALUE`), is dropped, and at most 32 are kept; the node
+logs one warning when it drops any. An `{m, f, a}` runs in its own process and has one second to
+answer, so a slow function cannot block the node's status. Hotcode gives no key a meaning. A node
+publishes its own labels and nobody signs them: a compromised peer can claim `tier=canary` to be
+picked as a canary or a group of its own, like any other claim about its status. Treat the
+labels as hints from nodes you already trust. The signed policy uses it in two places, and only if it says so:
 
 * **picking the canaries**: `"canary": {"match": {"tier": "canary"}, "count": 2}`
   (`--rollout-canary-match tier=canary --rollout-canary 2`). A node matches when every key of the
   match has one of its values (`{"region": ["eu-west-1", "eu-west-2"]}` matches either). Without
   `count`, every matching node is a canary. `hotcode push --canary-match KEY=VALUE` overrides the
-  match for one deploy, as `--canary N` overrides the count;
+  match for one deploy, as `--canary N` overrides the count. A `--canary-match` without
+  `--canary` makes every matching node a canary, whatever count the policy had: pass `--canary N`
+  with it to keep the set small;
 * **grouping the spread**: `"spread": {"group_by": "region"}` (`--rollout-group-by region`). The
   nodes sharing a value form a group (those without the key form one more group); the cap
   `max_unavailable_pct` applies per group, the groups go one after the other unless

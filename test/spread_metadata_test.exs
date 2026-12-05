@@ -64,6 +64,35 @@ defmodule Hotcode.SpreadMetadataTest do
       assert metadata(42) == %{}
       assert metadata({__MODULE__, :crash, []}) == %{}
     end
+
+    def hang, do: Process.sleep(:infinity)
+
+    test "an MFA that never answers does not block the caller" do
+      {us, meta} = :timer.tc(fn -> metadata({__MODULE__, :hang, []}) end)
+      assert meta == %{}
+      assert us < 3_000_000
+    end
+
+    test "keys with a bracket are dropped: they would break the canary_match query" do
+      assert metadata(%{"a]b" => "x", "[c" => "x", "ok" => "x[y]"}) == %{"ok" => "x[y]"}
+    end
+  end
+
+  describe "metadata keys in policies and target lists" do
+    test "a selector or group_by key with a bracket is not a valid policy" do
+      refute Policy.selector?(%{"a]b" => "x"})
+      assert Policy.selector?(%{"ab" => "x[y]"})
+
+      base = %{"soak_ms" => 10_000, "success" => 1}
+      refute Policy.valid?(Map.put(base, "spread", %{"group_by" => "re[gion"}))
+      assert Policy.valid?(Map.put(base, "spread", %{"group_by" => "region"}))
+    end
+
+    test "a target's metadata key with a bracket is refused" do
+      assert {:ok, "tier", "edge"} = Hotcode.Fleet.parse_pair("tier=edge")
+      assert :error = Hotcode.Fleet.parse_pair("ti]er=edge")
+      assert {:error, _} = Hotcode.Fleet.parse_target("https://h:4747 ti[er=edge")
+    end
   end
 
   describe "the status view, per group" do
