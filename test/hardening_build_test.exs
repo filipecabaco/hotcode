@@ -177,10 +177,12 @@ defmodule Hotcode.HardeningBuildTest do
       assert t.url == "https://clean.example:4747"
     end
 
-    test "one --target value is one target: a newline or a space is refused" do
+    test "one --target value is one target: a newline, a space or health= is refused" do
       for value <- [
             "https://a.example:4747\nhttps://b.example:4747",
             "https://a.example:4747 health=http://169.254.169.254/x",
+            "https://a.example:4747,health=http://169.254.169.254/x",
+            "https://a.example:4747,region",
             "https://a.example:4747\t",
             "https://a.example:4747\r"
           ] do
@@ -188,8 +190,8 @@ defmodule Hotcode.HardeningBuildTest do
         assert err =~ "--target"
       end
 
-      assert [%{url: "https://a.example:4747", region: "eu"}] =
-               Push.targets!(target: "https://a.example:4747=eu")
+      assert [%{url: "https://a.example:4747", metadata: %{"region" => "eu", "tier" => "canary"}}] =
+               Push.targets!(target: "https://a.example:4747,region=eu,tier=canary")
     end
 
     test "--rollback-file is checked before anything is deployed" do

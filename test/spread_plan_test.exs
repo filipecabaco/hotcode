@@ -12,10 +12,11 @@ defmodule Hotcode.SpreadPlanTest do
             "soak_ms" => 10_000,
             "success" => 0.9,
             "halt_failures" => 2,
-            "spread" => %{"max_unavailable_pct" => 50}
+            "spread" => %{"max_unavailable_pct" => 50, "group_by" => "region"}
           })
 
   # a row: on "2" (the release, seq 2) or on "1"
+  # `region` goes into the node's metadata, the key the policy groups by
   defp row(version, region, meta \\ nil, opts \\ []) do
     head =
       if version == "2",
@@ -34,7 +35,7 @@ defmodule Hotcode.SpreadPlanTest do
       releases: if(version == "2", do: ["2", "1"], else: ["1"]),
       head: head,
       required: [],
-      region: region,
+      metadata: if(region, do: %{"region" => region}, else: %{}),
       spread: meta
     }
   end
@@ -151,7 +152,7 @@ defmodule Hotcode.SpreadPlanTest do
       assert Plan.decide(:b, rows, local(), 0) == {:wait, :not_promoted}
     end
 
-    test "pulls from a spreader, its own region first" do
+    test "pulls from a spreader, its own group first" do
       rows = [
         {:s1, row("2", "r1", meta(:spreader, :live))},
         {:u2, row("2", "r2", meta(:upgraded, :live))},
@@ -166,9 +167,10 @@ defmodule Hotcode.SpreadPlanTest do
           {n, put_in(r, [:head], %{r.head | rollout: if(r.version == "2", do: p)})}
         end)
 
-      assert {:pull, [:u2], %{key: {:region, "r2"}, cap: 1}} = Plan.decide(:b, rows, local(), 0)
+      assert {:pull, [:u2], %{key: {:group, "region", "r2"}, cap: 1}} =
+               Plan.decide(:b, rows, local(), 0)
 
-      # no spreader in its region yet: any region's
+      # no spreader in its group yet: any group's
       rows = List.delete(rows, List.keyfind(rows, :u2, 0))
       assert {:pull, [:s1], _} = Plan.decide(:b, rows, local(), 0)
     end
@@ -180,7 +182,7 @@ defmodule Hotcode.SpreadPlanTest do
       assert Plan.decide(:b, rows, local(%{role: :failed}), 0) == :idle
     end
 
-    test "waits for its region's turn: the canaries' region first, then by name" do
+    test "waits for its group's turn: the canaries' group first, then by value" do
       rows = [
         {:s, row("2", "r2", meta(:spreader, :live))},
         {:p2, row("1", "r2")},
@@ -189,10 +191,52 @@ defmodule Hotcode.SpreadPlanTest do
 
       # r2 has the spreader: it goes first; r1 waits until every reachable node of r2 has it
       assert {:pull, _, _} = Plan.decide(:p2, rows, local(), 0)
-      assert Plan.decide(:p1, rows, local(), 0) == {:wait, :region_order}
+      assert Plan.decide(:p1, rows, local(), 0) == {:wait, :group_order}
 
       rows = List.keyreplace(rows, :p2, 0, {:p2, row("1", "r2", meta(:failed, :idle))})
       assert {:pull, _, _} = Plan.decide(:p1, rows, local(), 0)
+    end
+
+    test "without group_by there is one group: no turns, one cluster-wide cap, any source" do
+      p = %{@policy | group_by: nil}
+
+      with_p = fn {n, r} ->
+        {n, put_in(r, [:head], %{r.head | rollout: if(r.version == "2", do: p)})}
+      end
+
+      rows =
+        Enum.map(
+          [
+            {:s, row("2", "r2", meta(:spreader, :live))},
+            {:u, row("1", "r2", meta(:pending, :upgrading))},
+            {:p1, row("1", "r1")},
+            {:p3, row("1", nil)}
+          ],
+          with_p
+        )
+
+      # r1 does not wait for r2: 50% of 4 is 2, one taken
+      assert {:pull, [:s], %{key: :cluster, cap: 2, busy: 1}} = Plan.decide(:p1, rows, local(), 0)
+      assert {:pull, [:s], %{key: :cluster}} = Plan.decide(:p3, rows, local(), 0)
+    end
+
+    test "groups by whatever metadata key the policy names" do
+      p = %{@policy | group_by: "tier", order: :any}
+
+      zoned = fn {n, r}, tier ->
+        r = %{r | metadata: Map.put(r.metadata, "tier", tier)}
+        {n, put_in(r, [:head], %{r.head | rollout: if(r.version == "2", do: p)})}
+      end
+
+      rows = [
+        zoned.({:s1, row("2", "r1", meta(:spreader, :live))}, "edge"),
+        zoned.({:s2, row("2", "r1", meta(:upgraded, :live))}, "core"),
+        zoned.({:b, row("1", "r1")}, "core"),
+        zoned.({:c, row("1", "r1")}, "edge")
+      ]
+
+      assert {:pull, [:s2], %{key: {:group, "tier", "core"}}} = Plan.decide(:b, rows, local(), 0)
+      assert {:pull, [:s1], %{key: {:group, "tier", "edge"}}} = Plan.decide(:c, rows, local(), 0)
     end
 
     test "waits while its group is at the cap" do
@@ -362,7 +406,7 @@ defmodule Hotcode.SpreadPlanTest do
     rows = List.keyreplace(rows, :y, 0, {:y, row("1", "r")})
     assert {:pull, _, _} = Plan.decide(:b, rows, local(), 0)
 
-    # another region's nodes do not count for this region's cap
+    # another group's nodes do not count for this group's majority
     other = for n <- [:o1, :o2, :o3], do: {n, row("1", "q", nil, status: :down)}
     assert {:pull, _, _} = Plan.decide(:b, rows ++ other, local(), 0)
   end

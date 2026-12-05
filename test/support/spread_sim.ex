@@ -194,7 +194,8 @@ defmodule Hotcode.SpreadSim do
            releases: if(x.version == "2", do: ["2", "1"], else: ["1"]),
            head: x.head,
            required: [],
-           region: x.region,
+           # the simulated node's label, published as metadata: the policy groups by it
+           metadata: %{"region" => x.region},
            spread: x.meta
          }}
       end

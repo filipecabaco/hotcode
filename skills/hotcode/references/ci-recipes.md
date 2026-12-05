@@ -179,8 +179,8 @@ case $code in
 esac
 ```
 
-`targets.txt`: one `https://host:4747[=REGION]` per line (`#` comments, optional `region=` and
-`health=URL` fields). `--targets-cmd CMD` reads the list from a command, `--target URL` adds one.
+`targets.txt`: one `https://host:4747` per line, then optional `key=value` metadata and
+`health=URL` (`#` comments). `--targets-cmd CMD` reads the list from a command, `--target URL` adds one.
 A rerun skips nodes already on the release. On a halt the nodes it changed are rolled back with a
 rollback signed by the same keys; with `threshold: 2` prepare one in advance
 (`mix hotcode.rollback https://node-1:4747 --key a.key --out rb.hcp`, `hotcode sign rb.hcp`) and

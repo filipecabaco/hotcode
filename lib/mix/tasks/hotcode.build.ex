@@ -39,9 +39,11 @@ defmodule Mix.Tasks.Hotcode.Build do
   `AUTO-ROLLBACK:` line. Without the flag the statement has no such field and nothing is ever
   undone automatically. See "Deadman rollback" in the clusters guide.
 
-  `--rollout-soak 60s` (with `--rollout-canary N|REGION,...`, `--rollout-success 0.99`,
+  `--rollout-soak 60s` (with `--rollout-canary N`, `--rollout-canary-match KEY=VALUE` (repeatable:
+  the canaries are the nodes whose metadata matches), `--rollout-success 0.99`,
   `--rollout-min-canaries N`, `--rollout-deadline 5m`, `--rollout-max-unavailable 10%`,
-  `--rollout-fanout N`, `--[no-]rollout-per-region`, `--rollout-order region_by_region|any`,
+  `--rollout-fanout N`, `--rollout-group-by KEY` (the cap is per group of nodes sharing that
+  metadata value), `--rollout-order group_by_group|any`,
   `--rollout-halt-failures 3|5%`, `--require-promote`) puts a rollout policy inside the signed
   statement: on a cluster running `convergence: [mode: :spread]`, the release is deployed to the
   canaries only (`mix hotcode.push --canary N`) and the nodes spread it among themselves within

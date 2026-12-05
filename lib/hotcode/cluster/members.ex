@@ -154,7 +154,7 @@ defmodule Hotcode.Cluster.Members do
         seen_ms_ago: now - row.seen,
         on_version_ms: now - row.since,
         diverged_ms: row.diverged_since && now - row.diverged_since,
-        region: Map.get(row, :region),
+        metadata: Map.get(row, :metadata) || %{},
         spread: Map.get(row, :spread)
       }
     end)
@@ -429,7 +429,7 @@ defmodule Hotcode.Cluster.Members do
       head: Map.get(status, :head),
       required: Map.get(status, :required, []),
       # what the node says about the spread of a release (`Hotcode.Spread`; nil on older peers)
-      region: Map.get(status, :region),
+      metadata: Map.get(status, :metadata) || %{},
       spread: Map.get(status, :spread)
     }
 
@@ -473,7 +473,7 @@ defmodule Hotcode.Cluster.Members do
           diverged_since: nil,
           head: nil,
           required: [],
-          region: nil,
+          metadata: %{},
           spread: nil
         })
     end

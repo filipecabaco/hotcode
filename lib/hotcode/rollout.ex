@@ -53,7 +53,7 @@ defmodule Hotcode.Rollout do
   Entry point used by the HTTP endpoint and the CLI: rolls across this node and its peers.
 
   `scope: :canary` rolls over the canaries of a release that spreads itself (`Hotcode.Spread`)
-  and nothing else: `canary: n` and `canary_region: r` pick them (`Hotcode.Spread.pick_canaries/2`;
+  and nothing else: `canary: n` and `canary_match: %{key => value}` pick them (`Hotcode.Spread.pick_canaries/2`;
   default: the signed policy's `canary`). The envelope must carry a rollout policy, else
   `{:error, %{stage: :plan, reason: :no_rollout_policy}}` before anything is touched.
   """
@@ -94,13 +94,13 @@ defmodule Hotcode.Rollout do
     do:
       Map.new(nodes(opts), fn n -> {n, call(n, Hotcode.Loader, :rollback_signed, [envelope])} end)
 
-  # what a node tells its peers about a spread (`region`, `spread`) is not part of the history an
+  # what a node tells its peers about a spread (`metadata`, `spread`) is not part of the history an
   # operator reads here: `hotcode status --spread` shows it
   def status_cluster(opts \\ []),
     do:
       Map.new(nodes(opts), fn n ->
         case call(n, Hotcode.Loader, :status, []) do
-          %{} = st -> {n, Map.drop(st, [:region, :spread])}
+          %{} = st -> {n, Map.drop(st, [:metadata, :spread])}
           other -> {n, other}
         end
       end)

@@ -1,9 +1,9 @@
 defmodule Hotcode.ClusterSpreadTest do
   @moduledoc """
   `convergence: [mode: :spread]` on real nodes (`:peer`, one BEAM each), with the table kept in a
-  `:syn` scope (`members_backend: :syn`) and regions: the operator deploys to the canaries only,
-  they soak and promote themselves, and the other nodes pull the release from them, region by
-  region, within the cap; a failing node halts it and the signed undo applies; a late node
+  `:syn` scope (`members_backend: :syn`) and a `"region"` in each node's metadata, which the
+  policy groups by: the operator deploys to the canaries only, they soak and promote themselves,
+  and the other nodes pull the release from them, group by group, within the cap; a failing node halts it and the signed undo applies; a late node
   catches up; a partition heals and the spread continues; a node that forges its metadata cannot
   make anyone load what the signers did not sign for them. The 200-node behaviour is simulated in
   `spread_sim_test.exs`.
@@ -19,7 +19,14 @@ defmodule Hotcode.ClusterSpreadTest do
 
   @key "Elixir.Demo.Session"
   # soak 1 s (deadline 2 s), every sample healthy, a region of 3 upgrades one node at a time
-  @policy [canary: 1, soak_ms: 1_000, success: 1.0, halt_failures: 2, max_unavailable_pct: 34]
+  @policy [
+    canary: 1,
+    soak_ms: 1_000,
+    success: 1.0,
+    halt_failures: 2,
+    max_unavailable_pct: 34,
+    group_by: "region"
+  ]
 
   setup_all do
     bundles()
@@ -32,7 +39,7 @@ defmodule Hotcode.ClusterSpreadTest do
     [
       convergence: [mode: :spread, after_ms: 600, interval_ms: 150, attempts: 2, backoff_ms: 200],
       members_backend: :syn,
-      region: region,
+      metadata: %{"region" => region},
       spread: [tick_ms: 100, sample_ms: 100, jitter_ms: 150, backoff_ms: 200, settle_ms: settle]
     ]
   end
@@ -51,7 +58,7 @@ defmodule Hotcode.ClusterSpreadTest do
     wait_until(fn ->
       Enum.all?(nodes, fn n ->
         rows = call(n, Hotcode.Cluster.Members, :members, [])
-        Enum.count(rows, &(&1.status == :up and &1.region != nil)) >= length(nodes)
+        Enum.count(rows, &(&1.status == :up and &1.metadata != %{})) >= length(nodes)
       end)
     end)
   end
@@ -155,7 +162,7 @@ defmodule Hotcode.ClusterSpreadTest do
         applied_at: 0
       },
       required: [],
-      region: "r",
+      metadata: %{"region" => "r"},
       spread: %{version: "2", seq: seq, role: :spreader, stage: :live, canary: false}
     }
 
@@ -773,7 +780,7 @@ defmodule Hotcode.ClusterSpreadTest do
           applied_at: 0
         },
         required: [],
-        region: "r",
+        metadata: %{"region" => "r"},
         spread: %{version: "2", seq: seq, role: :spreader, stage: :live, canary: false}
       }
 

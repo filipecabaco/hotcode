@@ -405,14 +405,13 @@ For a large cluster, a roll driven by one node is slow and needs someone watchin
 `convergence: [mode: :spread]` on every node and a rollout policy in the signed statement
 (`--rollout-soak 10m --rollout-max-unavailable 10% ...`), the operator deploys to a few canaries
 only (`hotcode push r.hcp TARGET --canary 2`); they soak and promote themselves, and every other
-node pulls the release from a node that has it, region by region, at most a capped share of a
-region at a time, verifying it itself. Too many failures halt it, and a release that also carries
+node pulls the release from a node that has it, at most a capped share of the cluster (or of a
+group of nodes sharing a metadata value, with `group_by`) at a time, verifying it itself. Too many failures halt it, and a release that also carries
 `auto_rollback` is then undone with the deadman's rails. A node that runs the release decides with
 the policy of its own stack entry, which its loader verified; nodes that report different
 policies for the same release halt it (`{:policy_conflict, nodes}`). The version table can be kept in a
 `:syn` scope (`members_backend: :syn`) instead of probing every node. Everything above about
-message formats applies with more force: the mixed window lasts the whole spread, across
-regions. [Rolling out to a large cluster](epidemic-rollout.md) has the roles, the policy, the
+message formats applies with more force: the mixed window lasts the whole spread. [Rolling out to a large cluster](epidemic-rollout.md) has the roles, the policy, the
 rails and the failure modes.
 
 ## Rolling back

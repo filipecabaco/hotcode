@@ -271,9 +271,9 @@ must never make two halves undo each other.
 A release built with `--rollout-*` flags carries `"rollout"` in its signed statement, and nodes in
 `convergence: [mode: :spread]` pass it to each other ([Rolling out to a large
 cluster](epidemic-rollout.md)). Each node decides from a table its peers fill (their version,
-their role, their region): that table is NOT trusted for what a node loads.
+their role, their metadata): that table is NOT trusted for what a node loads.
 
-**What a node that forges its metadata, or serves forged bytes, can do:**
+**What a node that forges its entry in the table, or serves forged bytes, can do:**
 
 * make other nodes **try** a pull from it. Each of them verifies what it receives with its own
   loader, as any deploy: threshold signatures from its own trusted keys, its own audience, the
@@ -308,7 +308,7 @@ stack entry, which its loader verified; a promote it needs (`require_promote`), 
 soak and its halt threshold come from there. A pending node, which has not verified the release
 yet, reads the policy from the rows of the nodes that report it, and halts the release when they
 disagree. So a forged row can widen what a pending node reads (its cap, `max_unavailable_pct`,
-the region order) only while no honest node reports the release, that is before the first
+the group order) only while no honest node reports the release, that is before the first
 honest canary runs it; and even then every pull is verified as above, and the first honest node
 that runs it makes the disagreement visible and halts the spread.
 

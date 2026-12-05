@@ -5,16 +5,19 @@ defmodule Mix.Tasks.Hotcode.Push do
         [--wait-for-old-code 60s]
       mix hotcode.push patch.hcp --targets FILE|- | --target URL ... | --targets-cmd CMD
         --key FILE [--max-parallel N] [--canary N] [--soak 5m] [--max-failures N]
-        [--health-url URL] [--health-timeout 30s] [--region-order R1,R2]
+        [--canary-match KEY=VALUE ...] [--group-by KEY] [--group-order V1,V2]
+        [--health-url URL] [--health-timeout 30s]
         [--rollback-file F | --no-rollback] [--wait-for-old-code 60s] [--dry-run] [--json]
 
   `TARGET` is `https://host:4747` (needs `--key` to sign the request) or a node
   name (`app@10.0.0.5`, cookie). Whatever the transport, the node decides by the
   signatures inside the envelope.
 
-  `--canary N` and/or `--canary-region R` deploy only to the canaries of a release whose signed
-  statement carries a rollout policy (nodes with `config :hotcode, canary: true` first, then by
-  name; N per region when a region is named). The nodes then spread it themselves; follow it with
+  `--canary N` and/or `--canary-match KEY=VALUE` (repeatable; a key given twice matches either
+  value) deploy only to the canaries of a release whose signed statement carries a rollout policy:
+  the nodes whose metadata (`config :hotcode, metadata:`) matches, those with `config :hotcode,
+  canary: true` first, then by name; N of them, or every matching node without `--canary`. The
+  nodes then spread it themselves; follow it with
   `hotcode status --spread` or wait for it with `hotcode wait`. Without the flags the default
   comes from the policy's `canary` field only when one of them is given.
 
@@ -24,13 +27,16 @@ defmodule Mix.Tasks.Hotcode.Push do
 
   ## A fleet that is not an Erlang cluster
 
-  With `--targets FILE` (one `https://host:4747[=REGION]` per line; `-` reads standard input),
-  `--target URL[=REGION]` (repeatable) or `--targets-cmd CMD` (a shell command that prints the
+  With `--targets FILE` (one `https://host:4747 [key=value ...]` per line, the pairs being the
+  node's metadata; `-` reads standard input), `--target URL[,key=value,...]` (repeatable) or
+  `--targets-cmd CMD` (a shell command that prints the
   list, such as one that lists ECS tasks or Fly machines), the envelope goes to each node on its
   own (`scope: local`), see `Hotcode.Fleet`: every target is surveyed (status and dry run) first
   and the ones already on the release are skipped, then `--canary N` targets (default 1, here
-  NOT the spread's canaries) are deployed and checked, `--soak` passes, and the rest follow
-  region by region, `--max-parallel` at a time (default 1). Each target is checked after its
+  NOT the spread's canaries; with `--canary-match KEY=VALUE` the matching targets, all of them
+  unless `--canary` is given) are deployed and checked, `--soak` passes, and the rest follow,
+  `--max-parallel` at a time (default 1): with `--group-by KEY` group by group of the targets'
+  metadata, in the order they first appear or `--group-order V1,V2` first. Each target is checked after its
   deploy: its status must list the release, and `--health-url` (where `{host}` is the target's
   host; a `health=URL` field in the file overrides it) must answer 2xx within
   `--health-timeout`. More than `--max-failures` failed targets (default 0; a canary failure
@@ -38,7 +44,8 @@ defmodule Mix.Tasks.Hotcode.Push do
   `--key`s, or `--rollback-file F` (pre-signed: needed when one key is below the threshold;
   checked before anything is deployed: a rollback of this release's version and audience that
   outlives `--soak`), or nothing with `--no-rollback`. `--dry-run` surveys only. One `--target`
-  value is one target (no whitespace or control characters); `--targets-cmd` runs without the
+  value is one target (no whitespace, control characters or `health=`); `--targets-cmd` runs
+  without the
   signing key and cookie variables in its environment.
 
   The result (`--json`) lists every target with its `status`: `deployed`, `skipped`, `planned`,
@@ -62,7 +69,7 @@ defmodule Mix.Tasks.Hotcode.Push do
     dry_run: :boolean,
     local: :boolean,
     canary: :integer,
-    canary_region: :string,
+    canary_match: [:string, :keep],
     wait_for_old_code: :string,
     targets: :string,
     target: [:string, :keep],
@@ -72,7 +79,8 @@ defmodule Mix.Tasks.Hotcode.Push do
     max_failures: :integer,
     health_url: :string,
     health_timeout: :string,
-    region_order: :string,
+    group_by: :string,
+    group_order: :string,
     rollback_file: :string,
     rollback: :boolean
   ]
@@ -83,7 +91,8 @@ defmodule Mix.Tasks.Hotcode.Push do
     :max_failures,
     :health_url,
     :health_timeout,
-    :region_order,
+    :group_by,
+    :group_order,
     :rollback_file,
     :rollback
   ]
@@ -121,27 +130,31 @@ defmodule Mix.Tasks.Hotcode.Push do
       do:
         Hotcode.CLI.fail(
           :usage,
-          "--max-parallel, --soak, --max-failures, --health-url, --region-order and the rollback flags go with --targets/--target"
+          "--max-parallel, --soak, --max-failures, --health-url, --group-by, --group-order and the rollback flags go with --targets/--target"
         )
   end
 
-  # --canary / --canary-region: only the canaries of a release that spreads itself
+  # --canary / --canary-match: only the canaries of a release that spreads itself
   @doc false
   def scope_opts(opts) do
-    scope = scope(opts[:local], opts[:canary] || opts[:canary_region], opts)
+    scope = scope(opts[:local], opts[:canary] || Keyword.has_key?(opts, :canary_match), opts)
     with_wait(scope, Hotcode.CLI.wait_opt(opts))
   end
 
   defp scope(local, canary, opts) do
     cond do
       local && canary ->
-        Hotcode.CLI.fail(:usage, "--local and --canary/--canary-region exclude each other")
+        Hotcode.CLI.fail(:usage, "--local and --canary/--canary-match exclude each other")
 
       local ->
         [scope: :local]
 
       canary ->
-        [scope: :canary, canary: opts[:canary], canary_region: opts[:canary_region]]
+        [
+          scope: :canary,
+          canary: opts[:canary],
+          canary_match: Hotcode.CLI.match_opt(opts, :canary_match)
+        ]
         |> Enum.reject(fn {_, v} -> is_nil(v) end)
 
       true ->
@@ -189,12 +202,15 @@ defmodule Mix.Tasks.Hotcode.Push do
 
   @doc false
   def fleet(envelope, opts) do
-    if opts[:local] || opts[:canary_region] || opts[:cookie],
+    if opts[:local] || opts[:cookie],
       do:
         Hotcode.CLI.fail(
           :usage,
-          "--local, --canary-region and --cookie do not apply to a fleet push (each target is deployed alone, over http(s))"
+          "--local and --cookie do not apply to a fleet push (each target is deployed alone, over http(s))"
         )
+
+    if opts[:group_order] && !opts[:group_by],
+      do: Hotcode.CLI.fail(:usage, "--group-order goes with --group-by")
 
     targets = targets!(opts)
     keys = Hotcode.CLI.keys(opts)
@@ -278,11 +294,13 @@ defmodule Mix.Tasks.Hotcode.Push do
     [
       max_parallel: opts[:max_parallel],
       canary: opts[:canary],
+      canary_match: Hotcode.CLI.match_opt(opts, :canary_match),
+      group_by: opts[:group_by],
       soak_ms: Hotcode.CLI.duration_opt(opts, :soak, 0),
       max_failures: opts[:max_failures],
       health_url: opts[:health_url],
       health_timeout_ms: Hotcode.CLI.duration_opt(opts, :health_timeout, 1_000),
-      region_order: String.split(opts[:region_order] || "", ",", trim: true),
+      group_order: String.split(opts[:group_order] || "", ",", trim: true),
       rollback: rollback,
       dry_run: opts[:dry_run] || false,
       wait_for_old_code: Hotcode.CLI.wait_opt(opts),
@@ -352,14 +370,21 @@ defmodule Mix.Tasks.Hotcode.Push do
 
   defp from_file(path), do: read!(path)
 
-  # One `--target` value is ONE target, `URL[=REGION]`: a value with whitespace or a control
-  # character (a CI variable holding a newline) could otherwise add targets or a `health=` URL.
+  # One `--target` value is ONE target, `URL[,key=value,...]`: a value with whitespace or a
+  # control character (a CI variable holding a newline) could otherwise add targets, and a
+  # `health=` pair would set a health URL; both are refused. Returns the target's line.
   defp one_target!(value) do
     if value =~ ~r/[\s[:cntrl:]]/u,
-      do: Hotcode.CLI.fail(:usage, "--target #{inspect(value)}: one URL[=REGION], no spaces")
+      do:
+        Hotcode.CLI.fail(:usage, "--target #{inspect(value)}: one URL[,key=value,...], no spaces")
 
-    case Hotcode.Fleet.parse_target(value) do
-      {:ok, _} -> value
+    line = value |> String.split(",") |> Enum.join(" ")
+
+    if line |> String.split() |> Enum.any?(&String.starts_with?(&1, "health=")),
+      do: Hotcode.CLI.fail(:usage, "--target #{inspect(value)}: health= goes in --targets FILE")
+
+    case Hotcode.Fleet.parse_target(line) do
+      {:ok, _} -> line
       {:error, why} -> Hotcode.CLI.fail(:usage, "--target #{inspect(value)}: #{why}")
     end
   end

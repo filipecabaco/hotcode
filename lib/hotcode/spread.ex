@@ -5,7 +5,7 @@ defmodule Hotcode.Spread do
 
       config :hotcode,
         convergence: [mode: :spread],
-        region: "eu-west-1",               # or {Mod, :fun, args}; nodes without one share "default"
+        metadata: %{"region" => "eu-west-1"},  # free-form, or {Mod, :fun, args}; see metadata/0
         canary: false,                     # true: this node is picked first as a canary
         canary_check: {MyApp.Health, :canary, []},   # default: Hotcode.Health.check/0
         members_backend: :syn,             # optional: the table in a :syn scope (see Members.Backend)
@@ -24,9 +24,9 @@ defmodule Hotcode.Spread do
       every `sample_ms` for `soak_ms`, and passes when the share of good samples reaches
       `success`. When `min_canaries` have passed (and, with `require_promote`, a signed promote
       arrived, `promote/1`), each passed canary becomes `:spreader`;
-    * a node that does not run it (`:pending`) waits for a spreader, for its region's turn and
-      for a free slot (`max_unavailable_pct`), then pulls the signed envelope from a spreader or
-      upgraded node (its own region first), after a random wait of up to `jitter_ms`. A source
+    * a node that does not run it (`:pending`) waits for a spreader, for its group's turn (with
+      `group_by`) and for a free slot (`max_unavailable_pct`), then pulls the signed envelope
+      from a spreader or upgraded node (its own group first), after a random wait of up to `jitter_ms`. A source
       serves at most `fanout` envelopes at once (`serve/1` answers `:busy` beyond). The bytes are
       verified by the pulling node's own loader, which also checks that they are the release it
       expects and that they carry a rollout policy. Then `Hotcode.Health.check/0`: healthy, the
@@ -78,17 +78,47 @@ defmodule Hotcode.Spread do
 
   # -- what other modules read ------------------------------------------------------------
 
-  @doc "This node's region (`config :hotcode, region:`, a string or `{m, f, a}`), or `nil`."
-  @spec region() :: String.t() | nil
-  def region do
-    case Application.get_env(:hotcode, :region) do
-      {m, f, a} -> to_string(apply(m, f, a))
-      nil -> nil
-      r -> to_string(r)
+  @max_metadata 32
+  @max_label 64
+
+  @doc """
+  This node's metadata (`config :hotcode, metadata:`, a map or keyword list, or `{m, f, a}`
+  returning one): free-form labels the node publishes to the others, such as
+  `%{"region" => "eu-west-1", "tier" => "edge"}`. Hotcode gives no key a meaning: a rollout
+  policy picks canaries by a `match` on it and groups nodes by one key (`group_by`), see
+  `Hotcode.Spread.Policy`. Keys and values are turned into strings; pairs that are not 1 to 64
+  bytes each are dropped, and at most 32 are kept. `%{}` when there is none or it cannot be read.
+  """
+  @spec metadata() :: %{String.t() => String.t()}
+  def metadata do
+    case Application.get_env(:hotcode, :metadata) do
+      {m, f, a} -> m |> apply(f, a) |> labels()
+      nil -> %{}
+      meta -> labels(meta)
     end
   rescue
-    _ -> nil
+    _ -> %{}
   end
+
+  defp labels(meta) when is_map(meta) or is_list(meta) do
+    meta
+    |> Enum.flat_map(fn {k, v} -> label_pair(label(k), label(v)) end)
+    |> Enum.sort()
+    |> Enum.take(@max_metadata)
+    |> Map.new()
+  end
+
+  defp labels(_other), do: %{}
+
+  defp label_pair(k, v) when is_binary(k) and is_binary(v), do: [{k, v}]
+  defp label_pair(_k, _v), do: []
+
+  defp label(x) when is_atom(x) and not is_nil(x) and not is_boolean(x),
+    do: x |> Atom.to_string() |> label()
+
+  defp label(x) when is_binary(x) and byte_size(x) in 1..@max_label, do: x
+  defp label(x) when is_integer(x) or is_boolean(x), do: x |> to_string() |> label()
+  defp label(_x), do: nil
 
   @doc """
   What this node publishes about the spread (`Hotcode.Loader.status/0` carries it, so the table
@@ -120,7 +150,7 @@ defmodule Hotcode.Spread do
 
   @doc """
   The spread as this node sees the cluster: `%{node:, mode:, phase:, release:, policy:, counts:,
-  regions:, versions:, canary:, halted:, failed:, up:, known:, eta_ms:, local:}`.
+  groups:, versions:, canary:, halted:, failed:, up:, known:, eta_ms:, local:}`.
 
   `phase` is `:idle` (nothing to spread), `:canary`, `:spreading`, `:done` or `:halted`
   (`undone: true` once the halted release was rolled back everywhere).
@@ -146,7 +176,7 @@ defmodule Hotcode.Spread do
   end
 
   defp release_view(nil, _live, _rows, _local),
-    do: %{phase: :idle, release: nil, counts: %{}, regions: %{}, halted: nil}
+    do: %{phase: :idle, release: nil, counts: %{}, groups: %{}, halted: nil}
 
   defp release_view(rel, live, rows, local) do
     sum = Plan.summary(rows, rel, local[:epoch] || 0)
@@ -159,7 +189,7 @@ defmodule Hotcode.Spread do
       release: %{version: rel.version, seq: rel.seq},
       policy: Map.get(rel, :policy),
       counts: counts.total,
-      regions: counts.regions,
+      groups: counts.groups,
       versions:
         rows
         |> Enum.filter(&(elem(&1, 1).status == :up))
@@ -194,17 +224,28 @@ defmodule Hotcode.Spread do
   defp count_up(rows), do: Enum.count(rows, fn {_n, r} -> r.status == :up end)
 
   defp count_roles(rows, rel) do
+    policy = Map.get(rel, :policy) || @status_policy
+
     entries =
-      for {_n, r} <- rows, r.status == :up, do: {Plan.region_of(r), shown_role(r, rel)}
+      for {_n, r} <- rows, r.status == :up, do: {Plan.group_of(r, policy), shown_role(r, rel)}
 
     %{
       total: Enum.frequencies_by(entries, &elem(&1, 1)),
-      regions:
-        entries
-        |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-        |> Map.new(fn {region, roles} -> {region, Enum.frequencies(roles)} end)
+      groups: groups_view(entries, policy)
     }
   end
+
+  # the roles per group, keyed "key=value" (or "key unset"), when the policy groups the nodes
+  defp groups_view(_entries, %{group_by: nil}), do: %{}
+
+  defp groups_view(entries, %{group_by: key}) do
+    entries
+    |> Enum.group_by(&group_label(key, elem(&1, 0)), &elem(&1, 1))
+    |> Map.new(fn {group, roles} -> {group, Enum.frequencies(roles)} end)
+  end
+
+  defp group_label(key, nil), do: "#{key} unset"
+  defp group_label(key, value), do: "#{key}=#{value}"
 
   # a node upgrading shows as such, whatever its role; a node that runs it without a role is
   # upgraded
@@ -439,7 +480,7 @@ defmodule Hotcode.Spread do
   Called by a spreader on a pending node with `{version, seq}` of the release, the envelopes of
   every release this node lacks up to it, and the pusher's name. The node accepts only when it
   would pull that release itself right now (`Hotcode.Spread.Plan.decide/4` answers a pull: same
-  release, not halted, its region's turn, a free slot); then it runs exactly the pull's steps in
+  release, not halted, its group's turn, a free slot); then it runs exactly the pull's steps in
   the caller's process (slot, roll lock, its own verification, which requires the policy and that
   `{version, seq}`, the health check, a rollback on failure) and returns the outcome. A refused
   envelope does not make this node `:failed`: `{:skip, {:push_refused, version, reason}}`.
@@ -566,40 +607,41 @@ defmodule Hotcode.Spread do
 
   @doc """
   The canaries a canary deploy targets (`Hotcode.Rollout.deploy_cluster/2` with
-  `scope: :canary`): reachable nodes with `config :hotcode, canary: true` first, then the others
-  by name; `count` of them (per region when regions are named), from `opts` (`:canary`,
-  `:canary_region`) or else the policy (`canary`: a count or regions).
+  `scope: :canary`): the reachable nodes whose metadata matches the selector, if there is one,
+  those with `config :hotcode, canary: true` first, then the others by name; `count` of them
+  (every matching node when a selector has no count). From `opts` (`:canary` a count,
+  `:canary_match` a selector, see `Hotcode.Spread.Policy`) or else the policy's `canary`.
   """
   def pick_canaries(policy, opts) do
-    canary = policy && policy.canary
-    regions = canary_regions(opts[:canary_region], canary)
-    count = canary_count(opts[:canary], canary)
+    {match, count} = canary_spec(opts, policy && policy.canary)
 
-    up =
-      for {n, %{status: :up} = r} <- Members.rows(),
-          do: {n, Plan.region_of(r), get_in(r, [:spread, :canary]) == true}
-
-    up
-    |> Enum.sort_by(fn {n, _r, canary?} -> {not canary?, n} end)
-    |> take_canaries(regions, count)
+    for({n, %{status: :up} = r} <- Members.rows(), matching?(match, r), do: {n, flagged?(r)})
+    |> Enum.sort_by(fn {n, canary?} -> {not canary?, n} end)
+    |> take(count)
+    |> Enum.map(&elem(&1, 0))
   end
 
-  defp canary_regions(region, _canary) when is_binary(region), do: [region]
-  defp canary_regions(_region, {:regions, rs}), do: rs
-  defp canary_regions(_region, _canary), do: nil
+  defp canary_spec(opts, canary) do
+    match = opts[:canary_match] && Hotcode.Spread.Policy.normalize_match(opts[:canary_match])
+    count = if is_integer(opts[:canary]) and opts[:canary] > 0, do: opts[:canary]
 
-  defp canary_count(n, _canary) when is_integer(n) and n > 0, do: n
-  defp canary_count(_n, {:count, n}), do: n
-  defp canary_count(_n, _canary), do: 1
-
-  defp take_canaries(ordered, nil, count),
-    do: ordered |> Enum.take(count) |> Enum.map(&elem(&1, 0))
-
-  defp take_canaries(ordered, regions, count) do
-    for r <- regions,
-        {n, ^r, _} <- Enum.take(Enum.filter(ordered, &(elem(&1, 1) == r)), count),
-        do: n
+    case {match, count, canary} do
+      {nil, nil, {:match, m, c}} -> {m, c}
+      {nil, nil, {:count, c}} -> {nil, c}
+      {nil, nil, nil} -> {nil, 1}
+      {nil, c, {:match, m, _}} -> {m, c}
+      {nil, c, _} -> {nil, c}
+      {m, c, _} -> {m, c || :all}
+    end
   end
+
+  defp matching?(nil, _row), do: true
+  defp matching?(match, row), do: Hotcode.Spread.Policy.matches?(match, Plan.metadata_of(row))
+
+  defp flagged?(row), do: get_in(row, [:spread, :canary]) == true
+
+  defp take(list, :all), do: list
+  defp take(list, count), do: Enum.take(list, count)
 
   @doc """
   Serves the stored signed envelope of `version` to a pulling node, at most `fanout` at once
@@ -685,7 +727,7 @@ defmodule Hotcode.Spread do
   end
 
   # a spreader asks this node to take the release it pushes: accepted only when this node would
-  # pull that release right now itself (same release, not halted, its region's turn, a free
+  # pull that release right now itself (same release, not halted, its group's turn, a free
   # slot); the caller then runs the pull, with the pushed bytes, in its own process
   def handle_call({:accept_push, rel, _from}, {pid, _}, st) do
     now = System.monotonic_time(:millisecond)
@@ -960,7 +1002,7 @@ defmodule Hotcode.Spread do
 
   # -- pulling ---------------------------------------------------------------------------------
 
-  # the first eligible moment waits a random part of jitter_ms: the nodes of a region that
+  # the first eligible moment waits a random part of jitter_ms: the nodes of a group that
   # become eligible together do not all ask at once
   defp start_pull(%{next_at: nil} = st, _sources, _slot, now),
     do: %{st | next_at: now + :rand.uniform(max(setting(:jitter_ms), 1)), waiting: :jitter}

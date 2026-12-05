@@ -33,7 +33,7 @@ loads them atomically.
   When one fails, the nodes already done go back to the previous release.
 * **Large clusters spread a release themselves.** With a rollout policy in the signed statement,
   you deploy to a few canaries; once they have been healthy long enough the nodes pull the
-  release from each other, region by region, a capped share at a time, and halt (and undo, if
+  release from each other, a capped share of nodes at a time, and halt (and undo, if
   the signers allowed it) when too many fail. No node coordinates the others.
 * **CI can drive it.** Every command takes `--json` and exits with a code that says what changed
   on the nodes, so a pipeline can tell "refused, nothing ran" from "rolled back".

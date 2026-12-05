@@ -38,7 +38,8 @@ defmodule Hotcode.FleetHTTPTest do
     nodes
     |> Enum.with_index()
     |> Enum.map(fn {n, i} ->
-      %Target{url: n.url, region: Enum.at(regions, rem(i, length(regions)))}
+      region = Enum.at(regions, rem(i, length(regions)))
+      %Target{url: n.url, metadata: if(region, do: %{"region" => region}, else: %{})}
     end)
   end
 
@@ -53,16 +54,16 @@ defmodule Hotcode.FleetHTTPTest do
     )
   end
 
-  test "four nodes in two regions: canary, then the rest; a second run skips them all" do
+  test "four nodes with two regions in their metadata: canary, then the rest; a second run skips them all" do
     nodes = fleet(4)
     env = v2()
 
-    assert {:ok, report} = run(env, targets(nodes, ["eu", "us"]), canary: 1)
+    assert {:ok, report} = run(env, targets(nodes, ["eu", "us"]), canary: 1, group_by: "region")
     assert report.counts == %{deployed: 4}
     assert Enum.map(nodes, &version/1) == ["2", "2", "2", "2"]
 
-    # the canary is the first target of the first region
-    assert [%{phase: :canary, region: "eu"} | _] =
+    # the canary is the first target of the first group
+    assert [%{phase: :canary, metadata: %{"region" => "eu"}} | _] =
              Enum.sort_by(report.targets, &(&1.phase != :canary))
 
     assert {:ok, again} = run(env, targets(nodes, ["eu", "us"]))
@@ -216,7 +217,7 @@ defmodule Hotcode.FleetHTTPTest do
     test "status --targets: one line per node; exit 3 when one does not answer", %{dir: dir} do
       [a, b] = fleet(2)
       list = Path.join(dir, "t.txt")
-      File.write!(list, "#{a.url}=eu\n#{b.url}=us\n")
+      File.write!(list, "#{a.url} region=eu\n#{b.url} region=us\n")
 
       {code, out, _} =
         cli(fn ->
@@ -225,7 +226,12 @@ defmodule Hotcode.FleetHTTPTest do
 
       assert code == :normal
 
-      assert %{"targets" => [%{"region" => "eu", "version" => "1"}, %{"region" => "us"}]} =
+      assert %{
+               "targets" => [
+                 %{"metadata" => %{"region" => "eu"}, "version" => "1"},
+                 %{"metadata" => %{"region" => "us"}}
+               ]
+             } =
                Hotcode.JSON.decode!(out)
 
       dead = "http://127.0.0.1:#{Hotcode.E2E.free_port()}"

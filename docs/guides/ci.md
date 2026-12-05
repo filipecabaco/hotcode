@@ -278,7 +278,7 @@ esac
 ```
 
 `hotcode status TARGET --spread --json` prints the same view once: `phase` (`canary`,
-`spreading`, `done`, `halted`, `idle`), the count of nodes per role and per region, the
+`spreading`, `done`, `halted`, `idle`), the count of nodes per role (and per group, with `group_by`), the
 canaries' health, the failed nodes, and `eta_ms`, a rough time left at the rate so far. A
 release built with `--require-promote` waits after its canaries passed until someone runs
 `hotcode promote TARGET --key ...` (or, for two signers, `--out`, `hotcode sign`, `--file`).
@@ -297,19 +297,20 @@ hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY \
   --health-url "https://{host}/healthz" --wait-for-old-code 60s --json > fleet.json
 ```
 
-`targets.txt` has one node's Hotcode endpoint per line, optionally with a region after `=`, and
-optional `region=` and `health=URL` fields; `#` starts a comment:
+`targets.txt` has one node's Hotcode endpoint per line, then any `key=value` metadata you want
+to select or group the nodes by (the keys are yours: `region`, `zone`, `tier`...), and an
+optional `health=URL`; `#` starts a comment:
 
 ```
-https://10.0.1.5:4747=eu-west
-https://10.0.1.6:4747=eu-west
+https://10.0.1.5:4747 region=eu-west tier=canary
+https://10.0.1.6:4747 region=eu-west
 https://10.0.2.7:4747 region=us-east health=https://10.0.2.7/healthz
 ```
 
 `--targets -` reads the list from standard input, `--targets-cmd CMD` from a command's output
-(see the recipes below), `--target URL[=REGION]` (repeatable) from the command line; they
-combine. One `--target` value is one target: a value with whitespace or a control character
-(a CI variable holding a newline) is refused. `--targets-cmd` runs without `HOTCODE_KEY`,
+(see the recipes below), `--target URL[,key=value,...]` (repeatable) from the command line; they
+combine. One `--target` value is one target: a value with whitespace, a control character (a CI
+variable holding a newline) or a `health=` pair is refused. `--targets-cmd` runs without `HOTCODE_KEY`,
 `HOTCODE_COOKIE`, `RELEASE_COOKIE` and the variables named by `--key env:NAME` and
 `--cookie env:NAME` in its environment. What happens:
 
@@ -318,14 +319,17 @@ combine. One `--target` value is one target: a value with whitespace or a contro
    interruption resumes. A target that refuses the plan or does not answer counts as a failure;
    more than `--max-failures` and nothing is deployed anywhere (exit 4, or 3 when every failure
    is "unreachable").
-2. **Canaries.** The first `--canary N` targets (default 1) are deployed and checked: the node's
+2. **Canaries.** The first `--canary N` targets (default 1), or with `--canary-match KEY=VALUE`
+   (repeatable) the targets whose metadata matches (all of them, or the first N with `--canary`),
+   are deployed and checked: the node's
    status must list the release and accept deploys, and the health URL (`{host}` is replaced by
    the target's host) must answer 2xx within `--health-timeout` (default 30 s). Then `--soak`
    passes and they are checked again. Any canary failure halts the push. (This `--canary` picks
    targets from the list; it is not the spread's canary of a cluster.)
-3. **The rest**, region by region (order of first appearance, or `--region-order eu,us`): a
-   region is finished before the next starts, at most `--max-parallel` targets at a time. When the
-   failures exceed `--max-failures` (default 0), no new target starts.
+3. **The rest**, in the list's order, at most `--max-parallel` targets at a time. With
+   `--group-by KEY`, group by group of that metadata key's value (order of first appearance, or
+   `--group-order eu,us` first), a group finished before the next starts. When the failures
+   exceed `--max-failures` (default 0), no new target starts.
 4. **Undo.** On a halt, every target this push changed is rolled back, newest first, with a
    rollback signed by the same `--key`s. When one key is below the threshold, sign a rollback in
    advance and pass it: `mix hotcode.rollback https://node-1:4747 --key a.key --out rb.hcp`,
@@ -365,20 +369,20 @@ Without clustering, each machine is its own node. From a runner on the app's pri
 an IPv6 address; the `hotcode` client tries IPv6 first, then IPv4. Bind the server on the IPv6
 wildcard with TLS (`server: [ip: {0, 0, 0, 0, 0, 0, 0, 0}, port: 4747, tls: [...]]`) and a
 certificate valid for those names (`*.vm.APP.internal` from a private CA, `--cacert` on the
-client). List the started machines and their regions:
+client). List the started machines, with their region as metadata:
 
 ```bash
 fly machines list -a my-app --json \
-  | jq -r '.[] | select(.state == "started") | "https://\(.id).vm.my-app.internal:4747=\(.region)"' \
+  | jq -r '.[] | select(.state == "started") | "https://\(.id).vm.my-app.internal:4747 region=\(.region)"' \
   > targets.txt
 
 hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY --cacert ca.pem \
-  --region-order ams,iad --json
+  --group-by region --group-order ams,iad --json
 ```
 
 Without a route to the private network, open one `fly proxy` per machine
 (`fly proxy 14747:4747 MACHINE_ID.vm.my-app.internal -a my-app &`) and list
-`https://localhost:14747=REGION` and so on, with a certificate valid for `localhost`.
+`https://localhost:14747 region=REGION` and so on, with a certificate valid for `localhost`.
 
 A stopped machine (`auto_stop_machines`) restarts on the image: see
 [Ephemeral disks and immutable images](operations.md#ephemeral-disks-and-immutable-images).

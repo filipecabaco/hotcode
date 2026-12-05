@@ -8,7 +8,7 @@ defmodule Mix.Tasks.Hotcode.Deploy do
   the three tasks separately and pass the file between people.
 
   `--requires`, `--auto-rollback-after`, `--auto-rollback-attempts`, `--ttl-minutes` and the
-  `--rollout-*` flags are as for `mix hotcode.build`; `--canary N`, `--canary-region R` and
+  `--rollout-*` flags are as for `mix hotcode.build`; `--canary N`, `--canary-match KEY=VALUE` and
   `--wait-for-old-code 60s` as for `mix hotcode.push`.
 
   `--key` takes a file or `env:NAME`; `--json` and the exit codes are as for
@@ -34,7 +34,7 @@ defmodule Mix.Tasks.Hotcode.Deploy do
               auto_rollback_attempts: :integer,
               ttl_minutes: :integer,
               canary: :integer,
-              canary_region: :string,
+              canary_match: [:string, :keep],
               wait_for_old_code: :string
             ] ++ Hotcode.CLI.rollout_switches()
 

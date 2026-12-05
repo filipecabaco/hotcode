@@ -158,9 +158,9 @@ defmodule Hotcode.TransportTest do
       assert Loader.status().version == "2"
     end
 
-    test "a fleet target given as an IPv6 literal, with a region", %{url: url} do
-      {:ok, [t]} = Hotcode.Fleet.parse_targets(url <> "=v6")
-      assert t.region == "v6"
+    test "a fleet target given as an IPv6 literal, with metadata", %{url: url} do
+      {:ok, [t]} = Hotcode.Fleet.parse_targets(url <> " region=v6")
+      assert t.metadata == %{"region" => "v6"}
 
       assert {:ok, %{counts: %{deployed: 1}}} =
                Hotcode.Fleet.run(signed(:v2, %{@session => nil}), [t], ctx: [key: priv(:alice)])
