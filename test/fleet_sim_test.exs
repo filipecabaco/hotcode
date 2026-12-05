@@ -345,9 +345,19 @@ defmodule Hotcode.FleetSimTest do
       assert msg =~ "no target matches"
       assert Sim.events(c) == []
 
-      # --canary 0 asks for no canaries: the match does not matter then
-      assert {:ok, %{counts: %{deployed: 4}}} =
-               run(env, targets, ctx(), canary: 0, canary_match: %{"region" => "ap"})
+      # --canary 0 asks for no canaries and a match asks for some: contradictory, refused
+      c = ctx()
+
+      assert {:error, :usage, %{message: msg}} =
+               run(env, targets, c, canary: 0, canary_match: %{"region" => "eu"})
+
+      assert msg =~ "canary 0"
+      assert Sim.events(c) == []
+
+      assert {:error, :usage, %{message: msg}} =
+               run(env, targets, ctx(), canary_match: %{"region" => ["eu", ""]})
+
+      assert msg =~ "not a valid selector"
     end
 
     test "matching canaries already on the release: a rerun goes on without them",

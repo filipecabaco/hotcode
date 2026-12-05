@@ -10,7 +10,10 @@ defmodule Hotcode.SpreadMetadataTest do
   alias Hotcode.Spread.{Plan, Policy}
 
   setup do
-    on_exit(fn -> Application.delete_env(:hotcode, :metadata) end)
+    on_exit(fn ->
+      Application.delete_env(:hotcode, :metadata)
+      Application.delete_env(:hotcode, :metadata_cache)
+    end)
   end
 
   defp metadata(value) do
@@ -34,9 +37,38 @@ defmodule Hotcode.SpreadMetadataTest do
       assert metadata(region: "eu", zone: "b") == %{"region" => "eu", "zone" => "b"}
     end
 
-    test "an MFA is called each time" do
-      assert metadata({__MODULE__, :labels, [%{"zone" => "a"}]}) ==
-               %{"from" => "mfa", "zone" => "a"}
+    test "an MFA's answer is normalized and kept until it expires" do
+      mfa = {__MODULE__, :ping, [self(), %{"zone" => "a", "bad]" => "x"}]}
+
+      assert metadata(mfa) == %{"from" => "mfa", "zone" => "a"}
+      assert_received :called
+      assert Spread.metadata() == %{"from" => "mfa", "zone" => "a"}
+      refute_received :called
+
+      Hotcode.Spread.Metadata.expire()
+      assert Spread.metadata() == %{"from" => "mfa", "zone" => "a"}
+      assert_received :called
+    end
+
+    def ping(pid, extra) do
+      send(pid, :called)
+      labels(extra)
+    end
+
+    def flaky(agent) do
+      Agent.get(agent, & &1) || raise "boom"
+      %{"zone" => "a"}
+    end
+
+    test "an MFA that fails after answering keeps its last answer: the node does not change group" do
+      {:ok, agent} = Agent.start_link(fn -> true end)
+      mfa = {__MODULE__, :flaky, [agent]}
+
+      assert metadata(mfa) == %{"zone" => "a"}
+
+      Agent.update(agent, fn _ -> nil end)
+      Hotcode.Spread.Metadata.expire()
+      assert Spread.metadata() == %{"zone" => "a"}
     end
 
     test "pairs outside 1 to 64 bytes, or of other types, are dropped" do
@@ -70,7 +102,8 @@ defmodule Hotcode.SpreadMetadataTest do
     test "an MFA that never answers does not block the caller" do
       {us, meta} = :timer.tc(fn -> metadata({__MODULE__, :hang, []}) end)
       assert meta == %{}
-      assert us < 3_000_000
+      assert us < 2_000_000
+      refute_received _late
     end
 
     test "keys with a bracket are dropped: they would break the canary_match query" do
@@ -92,6 +125,16 @@ defmodule Hotcode.SpreadMetadataTest do
       assert {:ok, "tier", "edge"} = Hotcode.Fleet.parse_pair("tier=edge")
       assert :error = Hotcode.Fleet.parse_pair("ti]er=edge")
       assert {:error, _} = Hotcode.Fleet.parse_target("https://h:4747 ti[er=edge")
+    end
+
+    test "a key or a health URL given twice in a target is refused" do
+      assert {:error, msg} = Hotcode.Fleet.parse_target("https://h:4747 region=a region=b")
+      assert msg =~ "twice"
+
+      assert {:error, msg} =
+               Hotcode.Fleet.parse_target("https://h:4747 health=https://h/a health=https://h/b")
+
+      assert msg =~ "twice"
     end
   end
 

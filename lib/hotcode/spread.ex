@@ -78,83 +78,9 @@ defmodule Hotcode.Spread do
 
   # -- what other modules read ------------------------------------------------------------
 
-  @max_metadata 32
-  @max_label 64
-
-  @doc """
-  This node's metadata (`config :hotcode, metadata:`, a map or keyword list, or `{m, f, a}`
-  returning one): free-form labels the node publishes to the others, such as
-  `%{"region" => "eu-west-1", "tier" => "edge"}`. Hotcode gives no key a meaning: a rollout
-  policy picks canaries by a `match` on it and groups nodes by one key (`group_by`), see
-  `Hotcode.Spread.Policy`. Keys and values are turned into strings; pairs that are not 1 to 64
-  bytes each are dropped, and at most 32 are kept. `%{}` when there is none or it cannot be read.
-  """
+  @doc "This node's metadata labels (`config :hotcode, metadata:`), see `Hotcode.Spread.Metadata`."
   @spec metadata() :: %{String.t() => String.t()}
-  def metadata do
-    case Application.get_env(:hotcode, :metadata) do
-      {m, f, a} -> m |> call_hook(f, a) |> labels()
-      nil -> %{}
-      meta -> labels(meta)
-    end
-  end
-
-  # `Hotcode.Loader.status/0` reads this inside the loader process: user code must not be able to
-  # block it. The function runs in its own process and has `@hook_ms` to answer; a crash or a
-  # timeout is no metadata.
-  @hook_ms 1_000
-
-  defp call_hook(m, f, a) do
-    reply = Process.alias()
-    {pid, mon} = spawn_monitor(fn -> send(reply, {reply, apply(m, f, a)}) end)
-
-    receive do
-      {^reply, value} -> value
-      {:DOWN, ^mon, :process, ^pid, _} -> %{}
-    after
-      @hook_ms -> Process.exit(pid, :kill)
-    end
-    |> tap(fn _ ->
-      Process.unalias(reply)
-      Process.demonitor(mon, [:flush])
-    end)
-  end
-
-  defp labels(meta) when is_map(meta) or is_list(meta) do
-    pairs = Enum.flat_map(meta, &label_pair/1)
-    kept = pairs |> Enum.sort() |> Enum.take(@max_metadata)
-    if length(kept) < Enum.count(meta), do: warn_dropped(Enum.count(meta) - length(kept))
-    Map.new(kept)
-  end
-
-  defp labels(_other), do: %{}
-
-  defp label_pair({k, v}) do
-    key = label(k)
-    value = label(v)
-
-    if Hotcode.Spread.Policy.key?(key) and is_binary(value), do: [{key, value}], else: []
-  end
-
-  defp label_pair(_other), do: []
-
-  # said once per boot: the table is read every few seconds
-  defp warn_dropped(n) do
-    unless :persistent_term.get({__MODULE__, :dropped_metadata}, false) do
-      :persistent_term.put({__MODULE__, :dropped_metadata}, true)
-
-      Logger.warning(
-        "Hotcode: #{n} metadata pair(s) of `config :hotcode, metadata:` are not published " <>
-          "(keys and values are 1 to 64 bytes, keys without [ or ], at most #{@max_metadata} pairs)"
-      )
-    end
-  end
-
-  defp label(x) when is_atom(x) and not is_nil(x) and not is_boolean(x),
-    do: x |> Atom.to_string() |> label()
-
-  defp label(x) when is_binary(x) and byte_size(x) in 1..@max_label, do: x
-  defp label(x) when is_integer(x) or is_boolean(x), do: x |> to_string() |> label()
-  defp label(_x), do: nil
+  defdelegate metadata(), to: Hotcode.Spread.Metadata, as: :get
 
   @doc """
   What this node publishes about the spread (`Hotcode.Loader.status/0` carries it, so the table

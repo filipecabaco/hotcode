@@ -77,8 +77,7 @@ and not yet run against a production fleet.
   Nodes describe themselves with free-form `config :hotcode, metadata:` labels
   (`Hotcode.Spread.metadata/0`); Hotcode gives no key a meaning: the policy's `canary` may
   `match` on them, and `group_by` names the key whose value groups the spread (a key has no
-  `[` or `]`; an `{m, f, a}` has one second to answer). There is no region setting: a policy
-  persisted with the pre-release `per_region` or a region list for `canary` is invalid now. The canaries soak
+  `[` or `]`; an `{m, f, a}` has 250 ms to answer, `Hotcode.Spread.Metadata`). The canaries soak
   (`canary_check`, sampled) and promote themselves, or wait for a signed promote
   (`mix hotcode.promote`, `Hotcode.Envelope.build_promote/1`, `Hotcode.Trust.verify_promote/2`).
   Every other node pulls the release from a spreader or upgraded node (its own group first),
@@ -120,7 +119,7 @@ and not yet run against a production fleet.
   (exit 0 done, 5 halted, **6** still going when the time ran out: a new exit code, for `wait`
   only), `hotcode promote`; `GET /spread` and `POST /promote` on the HTTP endpoint;
   `?scope=canary` on `POST /deploy`.
-- Tests: the state machine (`spread_plan_test.exs`), the policy (`spread_policy_test.exs`), six
+- Tests: the state machine (`spread_plan_test.exs`), the policy (`spread_policy_test.exs`),
   `:peer` cluster tests with `:syn` and groups (`cluster_spread_test.exs`), and a simulation of
   200 nodes in five groups with no BEAMs (`spread_sim_test.exs`, `Hotcode.SpreadSim`).
 

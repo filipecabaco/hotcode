@@ -99,13 +99,13 @@ defmodule Mix.Tasks.Hotcode.Status do
     end
   end
 
-  @doc false
   defp metadata_text(meta, _s) when meta in [nil, %{}], do: ""
 
   defp metadata_text(meta, s),
     do: " [" <> Enum.map_join(Enum.sort(meta), " ", fn {k, v} -> s.("#{k}=#{v}") end) <> "]"
 
   # One paragraph for a person. HTTP answers with string keys, distribution with atoms.
+  @doc false
   def summary(st) do
     s = &Hotcode.CLI.safe/1
     head = "spread: " <> s.(get(st, :phase)) <> release_text(get(st, :release), s)

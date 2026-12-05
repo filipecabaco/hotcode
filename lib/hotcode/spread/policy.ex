@@ -119,7 +119,9 @@ defmodule Hotcode.Spread.Policy do
 
   defp match_values?(_), do: false
 
-  defp label?(x), do: is_binary(x) and byte_size(x) in 1..64
+  @doc "Is this a metadata label (a key or a value): a string of 1 to 64 bytes?"
+  @spec label?(term()) :: boolean()
+  def label?(x), do: is_binary(x) and byte_size(x) in 1..64
 
   @doc """
   Is this a valid metadata key? A label of 1 to 64 bytes without `[` or `]`: a selector travels

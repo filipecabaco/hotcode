@@ -536,7 +536,7 @@ defmodule Hotcode.CLI do
       fanout: opts[:rollout_fanout],
       push_after_attempts: opts[:rollout_push_after],
       max_unavailable_pct: pct!(opts[:rollout_max_unavailable]),
-      group_by: label!("--rollout-group-by", opts[:rollout_group_by]),
+      group_by: key_opt("--rollout-group-by", opts[:rollout_group_by]),
       order: order!(opts[:rollout_order]),
       halt_failures: halt!(opts[:rollout_halt_failures])
     ]
@@ -571,9 +571,18 @@ defmodule Hotcode.CLI do
   defp canary!(n) when n >= 1, do: n
   defp canary!(_n), do: fail(:usage, "--rollout-canary: a count, 1 or more")
 
-  defp label!(_flag, nil), do: nil
-  defp label!(_flag, text) when byte_size(text) in 1..64, do: text
-  defp label!(flag, _text), do: fail(:usage, "#{flag}: a metadata key of 1 to 64 bytes")
+  @doc """
+  A metadata key given to a flag (`--rollout-group-by`, `--group-by`): `nil` when the flag is
+  absent. A key of 1 to 64 bytes without `[` or `]` (`Hotcode.Spread.Policy.key?/1`); anything
+  else fails with the usage code.
+  """
+  def key_opt(_flag, nil), do: nil
+
+  def key_opt(flag, text) do
+    if Hotcode.Spread.Policy.key?(text),
+      do: text,
+      else: fail(:usage, "#{flag}: a metadata key of 1 to 64 bytes, without [ or ]")
+  end
 
   @doc """
   The metadata selector given with a repeatable `key=value` flag (`--canary-match`,
@@ -586,12 +595,19 @@ defmodule Hotcode.CLI do
         nil
 
       pairs ->
-        pairs
-        |> Enum.map(&match_pair!(&1, flag))
-        |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-        |> Map.new(fn {k, vs} -> {k, Enum.uniq(vs)} end)
+        match =
+          pairs
+          |> Enum.map(&match_pair!(&1, flag))
+          |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+          |> Map.new(fn {k, vs} -> {k, Enum.uniq(vs)} end)
+
+        if Hotcode.Spread.Policy.selector?(match),
+          do: match,
+          else: fail(:usage, "--#{flag_name(flag)}: at most 16 keys and 50 values per key")
     end
   end
+
+  defp flag_name(flag), do: flag |> to_string() |> String.replace("_", "-")
 
   defp match_pair!(text, flag) do
     case Hotcode.Fleet.parse_pair(text) do
@@ -599,8 +615,11 @@ defmodule Hotcode.CLI do
         {k, v}
 
       :error ->
-        name = flag |> to_string() |> String.replace("_", "-")
-        fail(:usage, "--#{name} #{inspect(text)}: expected key=value (1 to 64 bytes each)")
+        fail(
+          :usage,
+          "--#{flag_name(flag)} #{inspect(text)}: expected key=value (1 to 64 bytes each, " <>
+            "the key without [ or ])"
+        )
     end
   end
 

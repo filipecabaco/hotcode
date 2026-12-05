@@ -120,7 +120,9 @@ defmodule Hotcode.Fleet do
   defp parse_field(field, {:ok, t}) do
     case parse_pair(field) do
       {:ok, k, v} ->
-        {:cont, {:ok, %{t | metadata: Map.put(t.metadata, k, v)}}}
+        if Map.has_key?(t.metadata, k),
+          do: {:halt, {:error, "the key #{inspect(k)} is given twice"}},
+          else: {:cont, {:ok, %{t | metadata: Map.put(t.metadata, k, v)}}}
 
       :error ->
         {:halt, {:error, "bad field #{inspect(field)} (expected key=value or health=URL)"}}
@@ -142,7 +144,8 @@ defmodule Hotcode.Fleet do
     end
   end
 
-  defp put_health(:ok, t, h), do: {:cont, {:ok, %{t | health: h}}}
+  defp put_health(:ok, %{health: nil} = t, h), do: {:cont, {:ok, %{t | health: h}}}
+  defp put_health(:ok, _t, _h), do: {:halt, {:error, "health= is given twice"}}
   defp put_health(error, _t, _h), do: {:halt, error}
 
   defp check_url(url) do
@@ -154,7 +157,10 @@ defmodule Hotcode.Fleet do
 
   defp no_equals(url) do
     if String.contains?(url, "="),
-      do: {:error, "#{inspect(url)}: put metadata after the URL as key=value fields"},
+      do:
+        {:error,
+         "#{inspect(url)}: put metadata after the URL as key=value fields " <>
+           "(a target list: separated by spaces; --target: by commas)"},
       else: :ok
   end
 
@@ -226,15 +232,25 @@ defmodule Hotcode.Fleet do
     end
   end
 
-  # a canary_match no target has would leave the push without canaries: refused before the
-  # survey. (Matching targets that are all already on the release are fine: a rerun resumes.)
+  # a canary_match that is malformed, that no target has, or that comes with `canary: 0` would
+  # leave the push without the canaries it names: refused before the survey. (Matching targets
+  # that are all already on the release are fine: a rerun resumes, and says so.)
   defp canaries_exist(_targets, %{canary_match: nil}), do: :ok
-  defp canaries_exist(_targets, %{canary: 0}), do: :ok
 
-  defp canaries_exist(targets, %{canary_match: match}) do
-    if Enum.any?(targets, &Hotcode.Spread.Policy.matches?(match, &1.metadata)),
-      do: :ok,
-      else: {:error, "no target matches canary_match #{inspect(match)}"}
+  defp canaries_exist(targets, %{canary_match: match, canary: n}) do
+    cond do
+      not Hotcode.Spread.Policy.selector?(match) ->
+        {:error, "canary_match #{inspect(match)} is not a valid selector"}
+
+      n == 0 ->
+        {:error, "canary_match with canary 0 picks no canary"}
+
+      Enum.any?(targets, &Hotcode.Spread.Policy.matches?(match, &1.metadata)) ->
+        :ok
+
+      true ->
+        {:error, "no target matches canary_match #{inspect(match)}"}
+    end
   end
 
   defp release(envelope) do
@@ -302,6 +318,10 @@ defmodule Hotcode.Fleet do
 
       true ->
         {canaries, rest} = split_canaries(pending, o)
+
+        if canaries == [] and o.canary_match,
+          do: o.log.("no matching target is pending: the rest deploys without a canary phase")
+
         surveyed = Enum.reject(surveyed, &(&1.status == :planned))
         deploy_phases(envelope, rel, canaries, rest, surveyed, o)
     end

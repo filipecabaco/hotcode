@@ -428,7 +428,8 @@ defmodule Hotcode.Cluster.Members do
     signed = %{
       head: Map.get(status, :head),
       required: Map.get(status, :required, []),
-      # what the node says about the spread of a release (`Hotcode.Spread`; nil on older peers)
+      # what the node says about itself (`Hotcode.Spread.Metadata`) and about the spread of a
+      # release (`Hotcode.Spread`; nil on older peers)
       metadata: Map.get(status, :metadata) || %{},
       spread: Map.get(status, :spread)
     }

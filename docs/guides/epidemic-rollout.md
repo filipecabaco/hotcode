@@ -145,11 +145,13 @@ A node describes itself with `metadata`: free-form labels, a map (or keyword lis
 `{m, f, a}` that returns one, published with its status (`Hotcode.Spread.metadata/0`). Keys and
 values become strings; a pair that is not 1 to 64 bytes each, or whose key contains `[` or `]`
 (a selector travels as `canary_match[KEY][]=VALUE`), is dropped, and at most 32 are kept; the node
-logs one warning when it drops any. An `{m, f, a}` runs in its own process and has one second to
-answer, so a slow function cannot block the node's status. Hotcode gives no key a meaning. A node
-publishes its own labels and nobody signs them: a compromised peer can claim `tier=canary` to be
-picked as a canary or a group of its own, like any other claim about its status. Treat the
-labels as hints from nodes you already trust. The signed policy uses it in two places, and only if it says so:
+logs one warning when it drops any. An `{m, f, a}` runs in its own process with 250 ms to answer
+and its answer is kept for 30 s, so a slow function cannot block the node's status, and one that
+fails keeps the last answer (a node whose labels flap would change group mid-rollout); see
+`Hotcode.Spread.Metadata`. Hotcode gives no key a meaning. A node publishes its own labels and
+nobody signs them: a compromised peer can claim `tier=canary` to be picked as a canary or to
+sit in a group of its own, like any other claim about its status. Treat the labels as hints from
+nodes you already trust. The signed policy uses them in two places, and only if it says so:
 
 * **picking the canaries**: `"canary": {"match": {"tier": "canary"}, "count": 2}`
   (`--rollout-canary-match tier=canary --rollout-canary 2`). A node matches when every key of the
@@ -392,54 +394,13 @@ short:
 
 ## What is tested, and how
 
-Real nodes (`test/cluster_spread_test.exs`, one BEAM per node via `:peer`, `:syn` started in each,
-`members_backend: :syn`, each node with a `"region"` in its metadata and the policy grouping
-by it, `group_by: "region"`):
-
-* nine nodes in three groups, under continuous client load: a canary-only deploy, no other node
-  moving during the soak, automatic promotion, every node upgraded by a pull, at most one node of
-  a group upgrading at once (measured from each node's audit log), groups in order, no client
-  request lost, and `hotcode status --spread` and `hotcode wait` against one node (exit 0, and 6
-  for `--halted` on a release that finished); then a tenth node joining late and catching up;
-* ten nodes started together in four groups (3, 3, 2, 2), under client load: one canary, every
-  other node infected by a pull, never two nodes of a group upgrading at once, no request lost,
-  `hotcode wait` exits 0 with one spreader and nine upgraded (about 25 s on a laptop);
-* six nodes in two groups where the second group's nodes are unhealthy: two failures halt it,
-  the third node of that group never deploys, the failed ones rolled themselves back, and the
-  signed `auto_rollback` undoes the release on the first group's nodes, from one coordinator;
-  `hotcode wait` exits 5;
-* `require_promote`: the canary passes and waits; a promote for another release or signed by an
-  unknown key is refused; a promote sent to a non-canary node is forwarded and the spread starts;
-* a node killed while it holds its group's only slot: the others finish;
-* a resume and the undo racing for one halted release: the roll lock held so neither can start,
-  then released and a resume sent at once: whichever wins, every node ends on the same version,
-  a resume that won is never followed by an undo, and after an undo a resume is `:undone`;
-* release B, built on A and requiring it, deployed to the canary while A is still spreading:
-  every node ends on B with A under it, nodes on neither pulling A then B;
-* a group of five split three and two, a canary on each side: only the three upgrade, the two
-  wait (`:minority`) and catch up after the heal;
-* two nodes that may not pull (`pull: false`) in a group of four, `max_unavailable_pct` 25: both
-  are infected by a push (from the canary, or from a node upgraded before, a push included), one
-  node of the group upgrading at a time, and a push to a node while another upgrades is refused
-  (by the decision, or by the slot lock itself);
-* a node asking for a push, offered one by a node forging its entry in the table: a patch signed by an
-  unknown key, an unsigned one, one for another audience, and one that is not the release named
-  are refused; the node stays pending, not failed;
-* a halt, then: a push refused (`:halted`), a resume signed by an unknown key or for another
-  release refused, the operator fixes the sick nodes and sends a signed resume through any node:
-  it reaches all six, the untouched node of the halted group goes, the two that rolled back stay
-  failed, the release completes, and the same resume sent again is refused as a replay;
-* the undo of a halted release whose `auto_rollback` says ten minutes starts at once, and a
-  resume afterwards is refused with `:undone`;
-* a partition between two groups after the canary deploy: the far side does nothing; after the
-  heal it catches up;
-* a node forging its entry in the table to claim it spreads a release, serving a patch signed by an
-  unknown key, then one signed for another audience: the others refuse both and stay where they
-  are.
-
-Unit tests (`test/spread_plan_test.exs`, `test/spread_policy_test.exs`): every branch of the
-state machine on hand-made tables, the policy's shape, tampering, the build flags, the loader's
-two extra checks, and the signed promote.
+**Real nodes** (`test/cluster_spread_test.exs`, one BEAM per node via `:peer`, `:syn` in each):
+canary-only deploys, promotion and `require_promote`, load while nodes upgrade, groups taking
+their turn, halts, undo and resume (also racing), partitions, nodes that cannot pull and are
+pushed to, nodes that forge their entries in the table, a killed node holding a slot, and a
+release that requires another. **Unit tests** (`test/spread_plan_test.exs`,
+`test/spread_policy_test.exs`, `test/spread_metadata_test.exs`): every branch of the state
+machine on hand-made tables, the policy's shape, the build flags and the metadata rules.
 
 **Simulated** (`test/spread_sim_test.exs`, `Hotcode.SpreadSim`): 200 nodes in five groups (a
 `"region"` metadata value each, `group_by: "region"`) with no
@@ -460,22 +421,22 @@ up to 1 s. Results (seed 1, simulated time):
 | one unhealthy canary | halted at its deadline (60 s); no other node pulled |
 
 Work per node, 200 nodes, `group_by_group`: the busiest node served 7 envelopes (17 with
-`any`); every pending node fetched once and published 3 metadata updates (pending, upgrading,
+`any`); every pending node fetched once and published 3 entry updates (pending, upgrading,
 upgraded); a canary published 34 (one per health sample). What does grow with the cluster: each
-metadata update is delivered by `:syn` to every node (N small messages per update, a handful of
+entry update is delivered by `:syn` to every node (N small messages per update, a handful of
 updates per node per release), and each node reads the whole table on every tick (O(N) work in
 memory, no network). The undo, when it runs, is one node taking one `:global` lock over every
 reachable node and calling every node that has the release, 8 at a time (`undo_concurrency`).
 
 What grows with N, counted in the simulation (`order: any`; the undo from the halt scenario):
 
-| nodes | metadata messages, whole rollout | per pending node (3 updates x N-1) | reads under slots, whole rollout | undo: lock participants / holder calls / rounds of 8 |
+| nodes | entry messages, whole rollout | per pending node (3 updates x N-1) | reads under slots, whole rollout | undo: lock participants / holder calls / rounds of 8 |
 |---|---|---|---|---|
 | 50 | 10,388 | 147 | 480 | 50 / 13 / 2 |
 | 100 | 35,838 | 297 | 1,960 | 100 / 33 / 5 |
 | 200 | 131,738 | 597 | 7,920 | 200 / 54 / 7 |
 
-The metadata fan-out is O(N) per node and O(N²) for the rollout, in small messages, a handful of
+The entry fan-out is O(N) per node and O(N²) for the rollout, in small messages, a handful of
 updates per node; the reads under a slot are O(group size) per pull; the undo is one lock round
 over N nodes and holders/8 rounds of calls, once.
 

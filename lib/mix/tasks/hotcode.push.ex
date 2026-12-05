@@ -290,12 +290,18 @@ defmodule Mix.Tasks.Hotcode.Push do
     if (opts[:canary] || 0) < 0, do: Hotcode.CLI.fail(:usage, "--canary: 0 or more")
   end
 
+  # `health` is the target-list field of a health URL, never a metadata key of a target
+  defp group_by!("health"),
+    do: Hotcode.CLI.fail(:usage, "--group-by: health= is not a metadata key of a target")
+
+  defp group_by!(key), do: Hotcode.CLI.key_opt("--group-by", key)
+
   defp run_opts(opts, keys, rollback) do
     [
       max_parallel: opts[:max_parallel],
       canary: opts[:canary],
       canary_match: Hotcode.CLI.match_opt(opts, :canary_match),
-      group_by: opts[:group_by],
+      group_by: group_by!(opts[:group_by]),
       soak_ms: Hotcode.CLI.duration_opt(opts, :soak, 0),
       max_failures: opts[:max_failures],
       health_url: opts[:health_url],
@@ -374,9 +380,13 @@ defmodule Mix.Tasks.Hotcode.Push do
   # control character (a CI variable holding a newline) could otherwise add targets, and a
   # `health=` pair would set a health URL; both are refused. Returns the target's line.
   defp one_target!(value) do
-    if value =~ ~r/[\s[:cntrl:]]/u,
+    # `#` starts a comment in a target list: the line below would be cut at it
+    if value =~ ~r/[\s[:cntrl:]#]/u,
       do:
-        Hotcode.CLI.fail(:usage, "--target #{inspect(value)}: one URL[,key=value,...], no spaces")
+        Hotcode.CLI.fail(
+          :usage,
+          "--target #{inspect(value)}: one URL[,key=value,...], no spaces or #"
+        )
 
     line = value |> String.split(",") |> Enum.join(" ")
 
