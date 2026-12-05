@@ -356,15 +356,32 @@ defmodule Hotcode.HardeningLoaderTest do
     end
 
     # the module above, with `n` atoms this VM does not have added to its atom table
-    defp atom_bomb(tag, n) do
+    # opts: `decoy: true` puts a small latin-1 `Atom` chunk BEFORE the real `AtU8` table (what
+    # `:beam_lib` reads is the `AtU8` one); `same: true` repeats ONE new name n times
+    defp atom_bomb(tag, n, opts \\ []) do
       bin = bomb_base()
       {:ok, {_, [atoms: atoms]}} = :beam_lib.chunks(bin, [:atoms])
-      names = Enum.map(atoms, &Atom.to_string(elem(&1, 1))) ++ for(i <- 1..n, do: "#{tag}_#{i}")
+      base = Enum.map(atoms, &Atom.to_string(elem(&1, 1)))
+
+      fresh =
+        if opts[:same],
+          do: List.duplicate("#{tag}_same", n),
+          else: for(i <- 1..n, do: "#{tag}_#{i}")
+
+      names = base ++ fresh
       table = IO.iodata_to_binary([<<length(names)::32>>, for(m <- names, do: [byte_size(m), m])])
       {:ok, _, chunks} = :beam_lib.all_chunks(bin)
+      chunks = List.keyreplace(chunks, ~c"AtU8", 0, {~c"AtU8", table})
 
-      {:ok, evil} =
-        :beam_lib.build_module(List.keyreplace(chunks, ~c"AtU8", 0, {~c"AtU8", table}))
+      chunks =
+        if opts[:decoy] do
+          first = hd(base)
+          [{~c"Atom", <<1::signed-32, byte_size(first), first::binary>>} | chunks]
+        else
+          chunks
+        end
+
+      {:ok, evil} = :beam_lib.build_module(chunks)
 
       name = "Elixir.Demo.HardAtomBomb"
       manifest = %{"version" => tag, "modules" => %{name => Hotcode.Hash.code(evil)}}
@@ -403,6 +420,21 @@ defmodule Hotcode.HardeningLoaderTest do
       before = :erlang.system_info(:atom_count)
       Loader.plan_binary(atom_bomb(small, 2_000))
       assert :erlang.system_info(:atom_count) - before >= 2_000
+    end
+
+    test "a small decoy Atom chunk placed before the real table does not hide it" do
+      tag = "hc_x12d_#{System.unique_integer([:positive])}"
+      before = :erlang.system_info(:atom_count)
+
+      assert {:error, {:too_many_atoms, 30_000, 20_000}} =
+               Loader.plan_binary(atom_bomb(tag, 30_000, decoy: true))
+
+      assert :erlang.system_info(:atom_count) - before < 100
+    end
+
+    test "a name repeated in a table is one atom" do
+      tag = "hc_x12r_#{System.unique_integer([:positive])}"
+      assert {:ok, _} = Loader.plan_binary(atom_bomb(tag, 30_000, same: true))
     end
 
     test "below the per-plan limit, the plans of one boot together are bounded" do

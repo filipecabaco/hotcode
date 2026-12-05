@@ -125,7 +125,8 @@ defmodule Hotcode.Drain do
   end
 
   defp verified_modules(envelope) do
-    last_seq = :persistent_term.get({Hotcode.Loader, :seq}, 0)
+    # the same counter the loader checks a deploy against (the stored one survives a boot)
+    last_seq = max(Hotcode.Store.read_seq(), :persistent_term.get({Hotcode.Loader, :seq}, 0))
 
     case Hotcode.Trust.verify(envelope, mode: :preflight, last_seq: last_seq) do
       {:ok, _bundle, ctx} -> {:ok, base_modules(ctx.statement["base"])}

@@ -4,8 +4,11 @@
 
 * The patch is compiled by the build's OTP and Elixir and loaded by the node's. Pin the release's
   exact pair everywhere: `mise.toml` or `.tool-versions`, the Dockerfile `ARG`s, and the CI setup
-  step (`otp-version: "28.5.0.5"`, not `"28"`). Another OTP is refused (`:otp_mismatch`), another
-  Elixir warns (`:elixir_mismatch`).
+  step (`otp-version: "28.5.0.5"`, not `"28"`). What the plan enforces is the OTP major
+  (`:otp_mismatch`, block) and the Elixir version (`:elixir_mismatch`, warn); the exact pin is
+  for beams that are byte-for-byte what the release has. The `docker/Dockerfile` in Hotcode's
+  repository takes `ELIXIR=1.20 OTP=29` style arguments (major.minor and major): for a minor
+  OTP pin, build the builder image from the release's own Dockerfile instead.
 * Build patches with the release's `MIX_ENV`, the same `mix.lock`, the same `config/*.exs`, and
   ideally in the same path as the release (`/app`). The simplest way: run the build inside the
   builder stage of the release's own Dockerfile (`docker build --target build ...`).
@@ -67,8 +70,12 @@ Pin the image by version tag or digest: it runs in jobs that hold the key.
 
 ```yaml
 - run: mix deps.get && mix compile --warnings-as-errors
-- run: mix hotcode.check --strict
+- run: mix hotcode.check --strict lib/
 ```
+
+`mix hotcode.check` reads the files your `.credo.exs` includes (often `test/` and `dev/` too,
+where deliberate loops in test helpers fail the job). A directory argument (`lib/`) narrows it.
+Plain `mix credo lib/` reads **zero files** and reports "no issues": use `"lib/**/*.ex"` there.
 
 Add a "needs a release" gate: if the diff touches `lib/*/application.ex`, `config/`, `priv/`,
 `assets/`, `rel/`, `mix.lock` (NIF or `.app` changes), the Dockerfile or the toolchain pins, the
@@ -104,6 +111,9 @@ jobs:
           mix hotcode.deploy "$TARGET" --key env:HOTCODE_KEY --dry-run --json > plan.txt
           code=$?
           tail -n 1 plan.txt
+          # a plan with a `block` finding still exits 0 ("planned"): stop on it here, the
+          # deploy below would be refused anyway
+          tail -n 1 plan.txt | jq -e '[.. | objects | select(.severity? == "block")] | length == 0' > /dev/null || exit 4
           exit $code
         env: { MIX_ENV: prod, TARGET: "https://app-1.tailnet.ts.net:4747", HOTCODE_KEY: "${{ secrets.HOTCODE_KEY }}" }
       - run: |

@@ -153,7 +153,30 @@ if Code.ensure_loaded?(Plug.Router) do
     defp own_authority?(authority) do
       case Application.get_env(:hotcode, :public_urls, []) do
         [] -> true
-        urls -> authority in Enum.map(urls, &Hotcode.Client.authority/1)
+        urls -> authority in public_authorities(urls)
+      end
+    end
+
+    # An entry that gives no authority (no scheme: "node-a:4747", or not a string) can never
+    # match a request. It is logged once, loudly, because every request would otherwise get the
+    # same bare 401 with nothing to say why.
+    defp public_authorities(urls) do
+      valid =
+        for url <- urls, is_binary(url), authority = Hotcode.Client.authority(url), do: authority
+
+      if length(valid) != length(urls), do: warn_bad_urls(urls)
+      valid
+    end
+
+    defp warn_bad_urls(urls) do
+      unless :persistent_term.get({__MODULE__, :bad_urls}, false) do
+        :persistent_term.put({__MODULE__, :bad_urls}, true)
+
+        Logger.error(
+          "hotcode: config :hotcode, public_urls has entries that are not full URLs " <>
+            "(#{inspect(urls, limit: 8)}); each needs a scheme, e.g. \"https://node-a:4747\". " <>
+            "Requests signed for such an entry are refused."
+        )
       end
     end
 

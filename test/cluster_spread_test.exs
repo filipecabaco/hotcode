@@ -255,6 +255,55 @@ defmodule Hotcode.ClusterSpreadTest do
     wait_until(fn -> spread(late).phase == :done end)
   end
 
+  test "ten nodes in four regions: one canary, the rest infected region by region under load", %{
+    tmp_dir: dir
+  } do
+    # 10 real BEAMs: r1 has 3 (the canary's), r2 3, r3 2, r4 2
+    layout = [r1: 3, r2: 3, r3: 2, r4: 2]
+
+    spec =
+      for {r, n} <- layout, i <- 1..n do
+        {:"#{r}_#{i}", Atom.to_string(r), if(r == :r1 and i == 1, do: [canary: true], else: [])}
+      end
+
+    nodes = cluster(spec, dir, settle: 250)
+    assert length(nodes) == 10
+    canary = hd(nodes)
+    operator = List.last(nodes)
+    load = start_load(nodes)
+
+    assert {:ok, [{c, _}]} = deploy(operator, v2(rollout: @policy), scope: :canary)
+    assert c == canary.node
+
+    wait_until(fn -> length(on(nodes, "2")) == 10 end, 600)
+    wait_until(fn -> spread(operator).phase == :done end)
+
+    # nobody was pushed a release: every node but the canary pulled it from a holder
+    for n <- tl(nodes), do: assert([%{"source" => _}] = events(dir, n, "spread_infected"))
+
+    windows = for n <- tl(nodes), into: %{}, do: {n.name, window(dir, n)}
+
+    by_region =
+      Enum.group_by(tl(nodes), &(&1.name |> Atom.to_string() |> String.slice(0, 2)), & &1.name)
+
+    # the cap of 34%: a region of 3 never has two nodes upgrading at once
+    for {_r, names} <- by_region do
+      ws = names |> Enum.map(&windows[&1]) |> Enum.sort()
+
+      for [{_s1, e1}, {s2, _e2}] <- Enum.chunk_every(ws, 2, 1, :discard),
+          do: assert(s2 >= e1, "two nodes of one region upgraded at once: #{inspect(ws)}")
+    end
+
+    assert_unbroken(stop_load(load))
+
+    target = to_string(operator.node)
+
+    assert {0, %{"status" => "done", "spread" => %{"counts" => counts}}} =
+             cli(Mix.Tasks.Hotcode.Wait, [target, "--timeout", "10s", "--interval", "1s"])
+
+    assert counts == %{"spreader" => 1, "upgraded" => 9}
+  end
+
   test "failing nodes halt the spread; the signed undo takes the release back everywhere", %{
     tmp_dir: dir
   } do

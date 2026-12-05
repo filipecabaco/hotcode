@@ -47,6 +47,7 @@ fill this table for the project and show it to the human.
 | Mix release in Docker on ECS/Fargate | fair | ephemeral disk (EFS, `store_fetch` from a bucket, or accept losing patches on task restart); hard part is a network path from CI; `hotcode push --targets-cmd` over the tasks |
 | Mix release on Kubernetes | fair | `store_dir` on a PVC (StatefulSet) or accept loss; ClusterIP + port-forward or Tailscale; ask about immutable-image policy |
 | Fly.io, always on, with a volume | good | `store_dir` on the volume; reach 4747 over the private (IPv6) network or through `fly proxy` |
+| Fly.io, always on, no volume (ephemeral disk) | fair | a restart returns to the image and loses patches: `store_fetch` from a bucket, a volume (ask), or the team accepts that a hot patch lasts until the next restart or release |
 | Scale to zero, serverless, ephemeral only | not a fit | a stopped machine restarts on the image |
 | Immutable image by policy | not a fit unless the human accepts patches that last until the next image | |
 | Desktop / CLI / library | not a fit | stop |
@@ -188,8 +189,9 @@ config :hotcode,
 
 Keys:
 
-* Each signer runs `mix hotcode.gen_key NAME` on their own machine. It writes `NAME.key` (0600)
-  and `NAME.pub`, and prints the public key. A CI key is generated once on a trusted machine; its
+* Each signer runs `mix hotcode.gen_key NAME --dir ~/.hotcode` on their own machine (without
+  `--dir` it writes into the current directory, the project root, where a private key can be
+  committed). It writes `NAME.key` (0600) and `NAME.pub`, and prints the public key. A CI key is generated once on a trusted machine; its
   private file content goes into the CI secret store (protected environment), used as
   `--key env:HOTCODE_KEY`.
 * Never commit a private key, never put one on a server or in an image, never paste one into
@@ -255,7 +257,10 @@ end
 * `with_load/3` plus `assert_no_lost_messages/2` for processes that take traffic.
 * `Hotcode.Test.Cluster.start/2` for mixed-version tests on real `:peer` nodes (needs `epmd`; tag
   them and exclude the tag where distribution cannot start).
-* `mix hotcode.check --strict` runs the seventeen Credo rules (exit 16 on a finding). They miss:
+* `mix hotcode.check --strict lib/` runs the seventeen Credo rules (exit 16 on a finding). Without
+  a path it reads what the project's `.credo.exs` includes, often `test/` too, where deliberate
+  loops in test helpers fail it. A directory path works; plain `mix credo lib/` reads zero files
+  and says "no issues" (use `"lib/**/*.ex"`). They miss:
   closures built in another module or passed through `Keyword.get(opts, :x, fn ...)` defaults,
   option names outside HC0012's `keys:` list, `sni_fun`/`verify_fun` set through variables,
   handler `fn`s given to `ws`/`socket`/`on`-style registrations, changes to `use Application`
@@ -270,7 +275,10 @@ end
 Details and full workflow files: `references/ci-recipes.md`.
 
 * Pin the release's exact OTP and Elixir in `mise.toml` or `.tool-versions`, the Dockerfile and
-  CI (`otp-version: "28.5.0.5"`, not `"28"`). The audit prints whether the pins agree.
+  CI (`otp-version: "28.5.0.5"`, not `"28"`). The audit prints whether the pins agree. The plan
+  itself enforces the OTP major (`:otp_mismatch` blocks) and warns on another Elixir; the exact
+  pin keeps the beams identical to the release's. Hotcode's `docker/Dockerfile` takes `ELIXIR=1.20
+  OTP=29`; for a minor OTP pin build from the release's own Dockerfile.
 * Build patches with the release's `MIX_ENV`, `mix.lock` and config, ideally in the same path
   (run inside the release Dockerfile's builder stage).
 * `hotcode` (escript) signs, pushes, rolls back, checks status and waits without the project. Get
@@ -293,7 +301,15 @@ Details and full workflow files: `references/ci-recipes.md`.
    (anything unexpected, such as `MyAppWeb.*` "not shipped", means a prefix is missing), the
    process count to suspend, and every finding (`references/troubleshooting.md`). A block stops
    you.
-3. Deploy for real. Check `mix hotcode.status TARGET --key K` and the app's health.
+   Rehearse against a prod-built release started locally (`MIX_ENV=prod mix release`, its own
+   `store_dir`), building the patch from another directory: a dev node that deploys from its own
+   `_build` is refused (`:no_rollback_binary`). The `health_check` runs on a single-node deploy
+   too, so the rehearsal node needs what it checks (a database): else it is undone at stage
+   "health".
+3. Deploy for real. With `threshold: 1`: `mix hotcode.deploy TARGET --key K`. With `threshold: 2`
+   the same command is refused (`insufficient_signatures`, exit 4): `mix hotcode.build --out
+   p.hcp`, each signer runs `mix hotcode.sign p.hcp --key K`, then `mix hotcode.push p.hcp
+   TARGET --key K`. Check `mix hotcode.status TARGET --key K` and the app's health.
 4. Rehearse the undo: `mix hotcode.rollback TARGET --key K` (same signers as a deploy). With
    `threshold: 2`: `--out rb.hcp`, `hotcode sign`, `--file rb.hcp`. Confirm the old version.
 5. Restart the staging node and confirm the patch is re-applied from `store_dir` (or, on an

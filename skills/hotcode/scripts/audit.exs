@@ -113,7 +113,7 @@ defmodule HotcodeAudit do
        false},
     module_registry:
       {:warn, "module list read from the .app file",
-       "a hot-loaded module is not in Application.spec(app, :modules); rebuild such registries in after_deploy/1 from :code.all_loaded()",
+       "a hot-loaded module is not in Application.spec(app, :modules); build such registries from Hotcode.Loader.modules(app) and rebuild them in after_deploy/1 when report.new or report.removed is set",
        false},
     dynamic_children:
       {:info, "dynamic or :temporary child",
@@ -609,7 +609,9 @@ defmodule HotcodeAudit do
         ~r/:ets\.new\(|:persistent_term\.put\(|:telemetry\.attach|:logger\.(add|set)|Logger\.add_backend|Application\.put_env\(|:syn\.set_event_handler|\.attach\(\)|\.install\(\)|\.warm!?\(\)|\.init\(\)/,
         code
       ) && :app_start_side_effect,
-      Regex.match?(~r/Supervisor\.start_link\(\s*(children|\[)/, code) && :inline_root_supervisor
+      # a bare `Supervisor.start_link(children | [...])`; `MyApp.Supervisor.start_link([])` is the fix
+      Regex.match?(~r/(?<![\w.])Supervisor\.start_link\(\s*(children|\[)/, code) &&
+        :inline_root_supervisor
     ]
     |> Enum.filter(&is_atom/1)
     |> Enum.reject(&(&1 == false))

@@ -176,6 +176,27 @@ defmodule Hotcode.HardeningHttpTest do
       Application.put_env(:hotcode, :public_urls, ["https://node-a.example:4747", victim])
       assert {:ok, _} = Client.manifest(Client.new(victim, key: priv(:alice)))
     end
+
+    test "a malformed public_urls entry is logged and does not break the valid ones", %{
+      victim: victim
+    } do
+      :persistent_term.erase({Hotcode.Server, :bad_urls})
+      # no scheme, and not a string at all
+      Application.put_env(:hotcode, :public_urls, ["node-a:4747", ~c"http://x", victim])
+
+      log =
+        capture_log(fn ->
+          assert {:ok, _} = Client.manifest(Client.new(victim, key: priv(:alice)))
+        end)
+
+      assert log =~ "public_urls has entries that are not full URLs"
+
+      Application.put_env(:hotcode, :public_urls, ["node-a:4747"])
+
+      capture_log(fn ->
+        assert {:error, {401, _}} = Client.manifest(Client.new(victim, key: priv(:alice)))
+      end)
+    end
   end
 
   describe "X6/X11: what the client reads from a target" do

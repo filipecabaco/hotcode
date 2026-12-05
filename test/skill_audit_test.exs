@@ -239,6 +239,18 @@ defmodule Hotcode.SkillAuditTest do
   defp at(report, hazard),
     do: for(f <- report["findings"], f["hazard"] == hazard, do: {f["file"], f["line"]})
 
+  test "the recommended root supervisor module is not an inline child list", %{dir: dir} do
+    app = Path.join(dir, "lib/fix/application.ex")
+    text = File.read!(app)
+
+    File.write!(
+      app,
+      String.replace(text, "Supervisor.start_link(children,", "Fix.Supervisor.start_link([],")
+    )
+
+    assert at(json(dir, ["--exclude", "vendor_skip"]), "inline_root_supervisor") == []
+  end
+
   test "finds every hazard, with file and line", %{dir: dir} do
     report = json(dir, ["--exclude", "vendor_skip"])
 

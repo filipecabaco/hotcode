@@ -432,7 +432,13 @@ Fixed after the fourth review (loader, trust, rolls, spread, HTTP):
   plans together at most 100 000 per boot (`config :hotcode, plan_new_atoms:`): the atoms are
   counted from the beams' atom tables without creating any, and a plan over the limit is refused
   as `{:too_many_atoms, count, limit}`. One key could fill the atom table through the analyzer of
-  `/plan`.
+  `/plan`. The count reads every chunk of the beam, takes the `AtU8` table as `:beam_lib` does
+  (a small `Atom` chunk placed first no longer hides it, and a beam with two tables of one kind is
+  refused), and counts a name shared by several beams once.
+- Every well-formed signature entry naming a trusted key is verified (at most 64 entries), so an
+  entry inserted ahead of the real one in the unsigned `signatures.json` cannot hide it.
+- A `public_urls` entry that is not a full URL (no scheme, or not a string) is logged once at
+  error level; the valid entries still work.
 - `wait_for_old_code`: every node verifies the envelope before it waits, and the wait happens
   before the roll lock is taken. One request key and an envelope no trusted key signed held the
   cluster's roll lock for up to 10 minutes.

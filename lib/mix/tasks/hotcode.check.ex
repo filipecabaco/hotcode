@@ -51,6 +51,7 @@ defmodule Mix.Tasks.Hotcode.Check do
     {:ok, _} = Application.ensure_all_started(:credo)
     {all?, argv} = pop_flag(argv, "--all")
     argv = if "--checks" in argv, do: argv, else: ["--checks", "Hotcode.Credo" | argv]
+    argv = Enum.map(argv, &expand_dir/1)
     path = write_config(all?)
 
     try do
@@ -58,6 +59,14 @@ defmodule Mix.Tasks.Hotcode.Check do
     after
       File.rm(path)
     end
+  end
+
+  # Credo reads a directory given as a path as "no file" (0 files, "found no issues": a CI step
+  # that passes without checking anything), so `lib/` becomes `lib/**/*.{ex,exs}`.
+  defp expand_dir("-" <> _ = flag), do: flag
+
+  defp expand_dir(arg) do
+    if File.dir?(arg), do: Path.join(arg, "**/*.{ex,exs}"), else: arg
   end
 
   defp finish(exec) do

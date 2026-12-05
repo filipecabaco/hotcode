@@ -287,16 +287,25 @@ defmodule Hotcode.Trust do
   # and the atom table never shrinks.
   @spec new_atoms(Hotcode.Bundle.t()) :: {:ok, non_neg_integer()} | {:error, term()}
   def new_atoms(%{modules: modules}) do
-    Enum.reduce_while(modules, {:ok, 0}, fn {mod, %{binary: bin}}, {:ok, acc} ->
-      case beam_atom_names(bin) do
-        {:ok, names, encoding} ->
-          {:cont, {:ok, acc + Enum.count(names, &(not atom?(&1, encoding)))}}
-
-        :error ->
-          {:halt, {:error, {:bad_beam, mod}}}
-      end
-    end)
+    # one set for the whole bundle: a name that many beams share is one atom
+    modules
+    |> Enum.reduce_while({:ok, MapSet.new()}, &add_fresh_names/2)
+    |> count_names()
   end
+
+  defp add_fresh_names({mod, %{binary: bin}}, {:ok, seen}) do
+    case beam_atom_names(bin) do
+      {:ok, names, encoding} ->
+        fresh = for name <- names, not atom?(name, encoding), do: name
+        {:cont, {:ok, MapSet.union(seen, MapSet.new(fresh))}}
+
+      :error ->
+        {:halt, {:error, {:bad_beam, mod}}}
+    end
+  end
+
+  defp count_names({:ok, seen}), do: {:ok, MapSet.size(seen)}
+  defp count_names(error), do: error
 
   defp atom?(name, encoding) do
     _ = :erlang.binary_to_existing_atom(name, encoding)
@@ -305,24 +314,42 @@ defmodule Hotcode.Trust do
     ArgumentError -> false
   end
 
-  defp beam_atom_names(<<"FOR1", _size::32, "BEAM", chunks::binary>>), do: atom_chunk(chunks)
-  defp beam_atom_names(_bin), do: :error
-
-  defp atom_chunk(<<"AtU8", size::32, data::binary-size(size), _::binary>>),
-    do: atom_table(data, :utf8)
-
-  defp atom_chunk(<<"Atom", size::32, data::binary-size(size), _::binary>>),
-    do: atom_table(data, :latin1)
-
-  defp atom_chunk(<<_id::binary-4, size::32, rest::binary>>) do
-    skip = size + rem(4 - rem(size, 4), 4)
-
-    if skip <= byte_size(rest),
-      do: atom_chunk(binary_part(rest, skip, byte_size(rest) - skip)),
-      else: :error
+  # The atom table `:beam_lib` would read: `AtU8` when the beam has one, else `Atom`, wherever
+  # they sit among the chunks. All chunks are walked, and a beam with two chunks of one of those
+  # ids is refused (the compiler never writes one), so a decoy table placed first cannot hide
+  # the one that is read.
+  defp beam_atom_names(<<"FOR1", size::32, "BEAM", rest::binary>>)
+       when size - 4 <= byte_size(rest) do
+    with {:ok, tables} <- atom_tables(binary_part(rest, 0, size - 4), %{}) do
+      case tables do
+        %{"AtU8" => data} -> atom_table(data, :utf8)
+        %{"Atom" => data} -> atom_table(data, :latin1)
+        _ -> :error
+      end
+    end
   end
 
-  defp atom_chunk(_rest), do: :error
+  defp beam_atom_names(_bin), do: :error
+
+  defp atom_tables(<<>>, found), do: {:ok, found}
+
+  defp atom_tables(<<id::binary-4, size::32, rest::binary>>, found)
+       when size <= byte_size(rest) do
+    data = binary_part(rest, 0, size)
+    tail = binary_part(rest, size, byte_size(rest) - size)
+    padding = min(rem(4 - rem(size, 4), 4), byte_size(tail))
+    next = binary_part(tail, padding, byte_size(tail) - padding)
+
+    if id in ["AtU8", "Atom"] do
+      if Map.has_key?(found, id),
+        do: :error,
+        else: atom_tables(next, Map.put(found, id, data))
+    else
+      atom_tables(next, found)
+    end
+  end
+
+  defp atom_tables(_rest, _found), do: :error
 
   # a negative count: the lengths are in the compact encoding (OTP 28 and later)
   defp atom_table(<<count::signed-32, names::binary>>, :utf8) when count < 0,
@@ -387,9 +414,10 @@ defmodule Hotcode.Trust do
   def max_signatures, do: @max_signatures
 
   # A dry run only needs proof that a trusted person asked; a deploy needs the threshold.
-  # The list comes from the sender: it is bounded before any signature is checked, and only the
-  # first entry naming each trusted key is verified, so its cost is at most one Ed25519
-  # verification per trusted key, whatever the list holds.
+  # The list comes from the sender and `signatures.json` itself is not signed: it is bounded to
+  # @max_signatures entries before any signature is checked, so at most that many Ed25519
+  # verifications run. Every well-formed entry of a trusted key is tried (an entry inserted ahead
+  # of the good one must not hide it); a key counts once.
   defp check_signatures(%{signatures: sigs}, _mode) when length(sigs) > @max_signatures,
     do: {:error, {:bad_envelope, :too_many_signatures}}
 
@@ -399,7 +427,7 @@ defmodule Hotcode.Trust do
     message = Hotcode.Envelope.signed_message(env.statement)
 
     signers =
-      for {fp, sig} <- first_per_key(env.signatures, keys),
+      for {fp, sig} <- trusted_entries(env.signatures, keys),
           {:ok, {pub, name}} = Map.fetch(keys, fp),
           {:ok, raw} <- [Base.decode64(sig)],
           :crypto.verify(:eddsa, :none, message, raw, [pub, :ed25519]),
@@ -411,15 +439,14 @@ defmodule Hotcode.Trust do
       else: {:error, {:insufficient_signatures, %{valid: length(signers), required: required}}}
   end
 
-  # [{fp, sig}]: the first well-formed entry of each trusted fingerprint, in list order
-  defp first_per_key(entries, keys) do
+  # [{fp, sig}]: the well-formed entries naming a trusted fingerprint, in list order
+  defp trusted_entries(entries, keys) do
     entries
     |> Enum.flat_map(fn
       %{"fp" => fp, "sig" => sig} when is_binary(fp) and is_binary(sig) -> [{fp, sig}]
       _ -> []
     end)
     |> Enum.filter(fn {fp, _sig} -> Map.has_key?(keys, fp) end)
-    |> Enum.uniq_by(&elem(&1, 0))
   end
 
   # Types are validated here, once, so nothing downstream can crash on a field that

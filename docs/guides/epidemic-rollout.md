@@ -366,6 +366,9 @@ Real nodes (`test/cluster_spread_test.exs`, one BEAM per node via `:peer`, `:syn
   a region upgrading at once (measured from each node's audit log), regions in order, no client
   request lost, and `hotcode status --spread` and `hotcode wait` against one node (exit 0, and 6
   for `--halted` on a release that finished); then a tenth node joining late and catching up;
+* ten nodes started together in four regions (3, 3, 2, 2), under client load: one canary, every
+  other node infected by a pull, never two nodes of a region upgrading at once, no request lost,
+  `hotcode wait` exits 0 with one spreader and nine upgraded (about 25 s on a laptop);
 * six nodes in two regions where the second region's nodes are unhealthy: two failures halt it,
   the third node of that region never deploys, the failed ones rolled themselves back, and the
   signed `auto_rollback` undoes the release on the first region's nodes, from one coordinator;

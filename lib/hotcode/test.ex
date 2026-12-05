@@ -250,6 +250,12 @@ defmodule Hotcode.Test do
 
   defp property_result!({:ok, _}), do: :ok
 
+  defp property_result!(:stream_data_missing) do
+    raise ArgumentError,
+          "the property form of assert_roundtrip/3 needs StreamData: add " <>
+            "{:stream_data, \"~> 1.1\", only: :test} to your deps"
+  end
+
   defp property_result!({:error, %{shrunk_failure: {state, message}, successful_runs: runs}}) do
     flunk!(
       message <>
@@ -307,11 +313,9 @@ defmodule Hotcode.Test do
         else: 0
     end
   else
-    defp check_all(_generator, _opts, _fun) do
-      raise ArgumentError,
-            "the property form of assert_roundtrip/3 needs StreamData: add " <>
-              "{:stream_data, \"~> 1.1\", only: :test} to your deps"
-    end
+    # returns (not raises) so the compiler's type checker sees a value flowing into
+    # `property_result!/1`: a function that never returns made Elixir 1.20 warn at every build
+    defp check_all(_generator, _opts, _fun), do: :stream_data_missing
   end
 
   defp vsns!(module, opts) do
