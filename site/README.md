@@ -26,6 +26,7 @@ Nothing is copied into `site/`. The build reads the repository:
 | Checks we run | docs of `Hotcode.Analyzer`, `Trust`, `Guard`, `Loader`, `Rollout`, `Health`, `Cluster.Members`, the notes in `Hotcode.Shadow`, and the header and hazard table of `skills/hotcode/scripts/audit.exs` |
 | Command reference | the usage text in `lib/hotcode/cli/main.ex` and every `lib/mix/tasks/hotcode.*.ex` |
 | landing page code samples | the "What it looks like" section of `README.md` |
+| landing page "Helpers for development" samples | the first test in `docs/guides/testing.md` and the `mix hotcode.check` block under "Set up" in `docs/guides/static-analysis.md` |
 | one-line descriptions on the docs index | the documentation table in `README.md` |
 
 The page list, sidebar groups and order are in `site/lib/site.exs`. The landing page copy is in

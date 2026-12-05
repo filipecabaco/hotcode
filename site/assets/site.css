@@ -217,7 +217,11 @@ a:hover { text-decoration-thickness: 2px; }
 .facts > div { padding-block: 1.1rem; border-top: 1px solid var(--line); }
 .facts > div:first-child { border-top: 0; padding-top: 0; }
 .facts dt { font-weight: 600; margin-bottom: 0.25rem; }
-.facts dd { margin: 0; color: var(--ink-soft); max-width: 40rem; }
+.facts dd { margin: 0; color: var(--ink-soft); max-width: 40rem; min-width: 0; }
+.facts dd p { margin: 0 0 0.75rem; }
+.facts dd > :last-child { margin-bottom: 0; }
+.facts pre { margin-block: 0.75rem; }
+.facts pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (min-width: 44rem) {
   .facts > div { display: grid; grid-template-columns: 12.5rem minmax(0, 1fr); gap: 0 2rem; }
   .facts dt { margin: 0; }

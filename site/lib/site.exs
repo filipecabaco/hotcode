@@ -340,6 +340,7 @@ defmodule Site.Build do
         repo: @repo_url,
         rule_count: Generated.credo_rule_count(),
         snippets: snippets,
+        dev: dev_snippets(),
         pages: Map.new(pages, &{&1.slug, &1})
       )
 
@@ -397,6 +398,36 @@ defmodule Site.Build do
       deploy: code.("bash", pick.(~r/^mix hotcode\.deploy/, true)),
       rollback: code.("bash", pick.(~r/^mix hotcode\.rollback/, false))
     }
+  end
+
+  # The development helpers section shows the first test in the testing guide and the
+  # `mix hotcode.check` commands from the static analysis guide, read at build time.
+  defp dev_snippets do
+    test =
+      first_block(
+        Source.read!("docs/guides/testing.md"),
+        "elixir",
+        "docs/guides/testing.md: no Elixir example at the top"
+      )
+
+    check =
+      Source.read!("docs/guides/static-analysis.md")
+      |> Markdown.section("Set up")
+      |> first_block("", "docs/guides/static-analysis.md: no `mix hotcode.check` commands in \"Set up\"")
+
+    unless String.contains?(check, "mix hotcode.check"),
+      do: Source.fail("docs/guides/static-analysis.md: the first command block is not mix hotcode.check")
+
+    %{
+      test: Markdown.to_html("```elixir\n#{test}\n```"),
+      check: Markdown.to_html("```bash\n#{check}\n```")
+    }
+  end
+
+  defp first_block(text, lang, error) do
+    Regex.scan(~r/```(\w*)\n(.*?)```/s, text)
+    |> Enum.find_value(fn [_, l, code] -> l == lang && String.trim_trailing(code) end) ||
+      Source.fail(error)
   end
 
   defp ensure_dry_run(line) do

@@ -158,6 +158,40 @@
     </div>
   </section>
 
+  <section class="band" id="dev-helpers">
+    <div class="wrap split">
+      <h2>Helpers for development</h2>
+      <div class="copy">
+        <p>A hot deploy can fail in ways a normal test suite never sees. The old code works, the new code works, and the switch between them loses a process, a state field or a message. Hotcode ships tools to catch that while you write the code, long before a patch reaches a server.</p>
+      </div>
+      <dl class="facts">
+        <div>
+          <dt>Test helpers</dt>
+          <dd>
+            <p><code>use Hotcode.Test</code> in place of <code>use ExUnit.Case</code>. A test builds the next version of a module, deploys it into the test VM while your processes run, and checks that the same process survived, that its state was migrated and that a rollback gives the exact state back. There are helpers for ETS tables, for deploying twice, and for traffic during a deploy. Every test puts the original code back afterwards, even when it fails. <code>Hotcode.Test.Cluster</code> starts real nodes, so you can test a cluster that is halfway through a rollout.</p>
+            <%= @dev.test %>
+            <p><a href="<%= @base %>docs/testing/">Testing your deploys</a> &middot; <a href="<%= @base %>docs/test-helpers/">Test helpers reference</a></p>
+          </dd>
+        </div>
+        <div>
+          <dt>Credo rules</dt>
+          <dd>
+            <p><%= @rule_count %> rules find the patterns that break a hot deploy, in your editor and in CI: <code>@on_load</code>, NIFs, anonymous functions kept in state, receive loops that stay on old code, and more. Each rule explains why it breaks a hot deploy and how to fix it. Run them on their own with <code>mix hotcode.check</code>, or add them to every <code>mix credo</code> run with <code>mix hotcode.credo.install</code>. A CI step fails by itself when a rule finds something.</p>
+            <%= @dev.check %>
+            <p><a href="<%= @base %>docs/static-analysis/">Catching mistakes early</a> &middot; <a href="<%= @base %>docs/credo-rules/">All <%= @rule_count %> rules</a></p>
+          </dd>
+        </div>
+        <div>
+          <dt>Checks</dt>
+          <dd>
+            <p>A dry run lists which modules would change and which are risky, without touching anything. When a patch reaches a node, the analyzer refuses what hot loading cannot handle, and new code is tried on copies of live state before it is loaded. After the load, health checks decide whether a rollout continues or is undone. To see where an existing project stands, the audit script reads it and lists what a hot deploy would trip on, with a fix for each, without changing a file.</p>
+            <p><a href="<%= @base %>docs/checks/">Checks we run</a></p>
+          </dd>
+        </div>
+      </dl>
+    </div>
+  </section>
+
   <section class="band" id="status">
     <div class="wrap split">
       <h2>Where it stands</h2>
