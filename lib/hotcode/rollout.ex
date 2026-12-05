@@ -69,26 +69,20 @@ defmodule Hotcode.Rollout do
   # is read from the statement here only to pick them; every node verifies it itself.
   defp deploy_canaries(binary, opts) do
     with {:policy, policy} when policy != nil <- {:policy, rollout_policy(binary)},
-         {:match, true} <- {:match, canary_match?(opts[:canary_match])},
-         {:targets, [_ | _] = targets} <-
-           {:targets, Hotcode.Spread.pick_canaries(policy, opts)} do
+         {:picked, {:ok, [_ | _] = targets}} <-
+           {:picked, Hotcode.Spread.pick_canaries(policy, opts)} do
       roll(binary, targets, opts)
     else
       {:policy, _} ->
         {:error, %{node: node(), stage: :plan, reason: :no_rollout_policy, rolled_back: []}}
 
-      {:match, _} ->
-        {:error, %{node: node(), stage: :plan, reason: :bad_canary_match, rolled_back: []}}
+      {:picked, {:error, reason}} ->
+        {:error, %{node: node(), stage: :plan, reason: reason, rolled_back: []}}
 
-      {:targets, _} ->
+      {:picked, {:ok, []}} ->
         {:error, %{node: node(), stage: :plan, reason: :no_canary_found, rolled_back: []}}
     end
   end
-
-  # absent, or a selector (`Hotcode.Spread.Policy.selector?/1`): never silently ignored, since
-  # the policy's own canaries would then be deployed to instead
-  defp canary_match?(nil), do: true
-  defp canary_match?(match), do: Hotcode.Spread.Policy.selector?(match)
 
   defp rollout_policy(binary) do
     with {:ok, %{statement: st}} <- Hotcode.Envelope.unpack(binary),

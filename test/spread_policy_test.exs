@@ -85,10 +85,18 @@ defmodule Hotcode.SpreadPolicyTest do
                fanout: 4,
                max_unavailable_pct: 10,
                group_by: nil,
-               order: :group_by_group,
+               order: :any,
                halt_failures: {:count, 1},
                require_promote: false
              } = Policy.normalize(%{"soak_ms" => 60_000, "success" => 0.99})
+
+      # with group_by the groups go one after the other unless the policy says otherwise
+      assert %{order: :group_by_group} =
+               Policy.normalize(%{
+                 "soak_ms" => 60_000,
+                 "success" => 0.99,
+                 "spread" => %{"group_by" => "region"}
+               })
 
       p =
         Policy.normalize(%{
@@ -153,7 +161,10 @@ defmodule Hotcode.SpreadPolicyTest do
             Map.put(base, "require_promote", "yes"),
             Map.put(base, "spread", %{"fanout" => 0}),
             Map.put(base, "spread", %{"max_unavailable_pct" => 101}),
-            Map.put(base, "spread", %{"order" => "random"}),
+            Map.put(base, "spread", %{"order" => "random", "group_by" => "region"}),
+            # an order with no group_by orders nothing: refused rather than ignored
+            Map.put(base, "spread", %{"order" => "any"}),
+            Map.put(base, "spread", %{"order" => "group_by_group"}),
             Map.put(base, "spread", %{"order" => "region_by_region"}),
             Map.put(base, "spread", %{"per_region" => true}),
             Map.put(base, "spread", %{"group_by" => ""}),
@@ -436,6 +447,7 @@ defmodule Hotcode.SpreadPolicyTest do
             rollout_success: "0.99",
             rollout_max_unavailable: "10%",
             rollout_halt_failures: "5%",
+            rollout_group_by: "region",
             rollout_order: "any",
             require_promote: true
           ],
@@ -447,7 +459,11 @@ defmodule Hotcode.SpreadPolicyTest do
                "soak_ms" => 60_000,
                "success" => 0.99,
                "require_promote" => true,
-               "spread" => %{"max_unavailable_pct" => 10, "order" => "any"},
+               "spread" => %{
+                 "max_unavailable_pct" => 10,
+                 "group_by" => "region",
+                 "order" => "any"
+               },
                "halt_failures" => "5%"
              }
 
@@ -486,6 +502,8 @@ defmodule Hotcode.SpreadPolicyTest do
             [rollout_soak: "60s", rollout_canary_match: "region"],
             [rollout_soak: "60s", rollout_canary_match: "=eu"],
             [rollout_soak: "60s", rollout_group_by: ""],
+            [rollout_soak: "60s", rollout_group_by: "re[gion]"],
+            [rollout_soak: "60s", rollout_order: "any"],
             [rollout_soak: "60s", rollout_order: "region_by_region"],
             [rollout_soak: "5s"],
             [rollout_soak: "60s", rollout_success: "1.5"],

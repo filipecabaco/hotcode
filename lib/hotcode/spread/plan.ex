@@ -87,10 +87,15 @@ defmodule Hotcode.Spread.Plan do
 
   @doc """
   The group of a row under `policy`: the value of its metadata key `group_by` (`nil` for a node
-  without that key: those nodes form one group), or `:cluster` when the policy groups nothing.
+  without that key: those nodes form one group), or `:cluster` when the policy groups nothing
+  (also a policy normalized by a build that had no `group_by`: it does not crash the tick).
   """
-  def group_of(_row, %{group_by: nil}), do: :cluster
-  def group_of(row, %{group_by: key}), do: Map.get(metadata_of(row), key)
+  def group_of(row, policy) do
+    case Map.get(policy, :group_by) do
+      nil -> :cluster
+      key -> Map.get(metadata_of(row), key)
+    end
+  end
 
   defp epoch_of(row), do: (Map.get(row, :spread) || %{}) |> Map.get(:epoch, 0)
 
@@ -212,13 +217,13 @@ defmodule Hotcode.Spread.Plan do
   end
 
   @doc """
-  Whether `group`'s turn has come: always without `group_by` or with `order: :any`; with
-  `:group_by_group` the groups run one after the other, the canaries' groups first, then the
+  Whether `group`'s turn has come: always with `order: :any` (the default without `group_by`);
+  with `:group_by_group` the groups run one after the other, the canaries' groups first, then the
   others by value (the group of nodes without the key last), and a group starts when every
   reachable node of the groups before it runs the release (past its health gate) or failed.
   """
   def group_turn?(group, rows, rel, sum) do
-    if rel.policy.group_by == nil or rel.policy.order == :any do
+    if rel.policy.order == :any do
       true
     else
       failed = MapSet.new(sum.failed)

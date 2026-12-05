@@ -43,7 +43,7 @@ defmodule Mix.Tasks.Hotcode.Build do
   the canaries are the nodes whose metadata matches), `--rollout-success 0.99`,
   `--rollout-min-canaries N`, `--rollout-deadline 5m`, `--rollout-max-unavailable 10%`,
   `--rollout-fanout N`, `--rollout-group-by KEY` (the cap is per group of nodes sharing that
-  metadata value), `--rollout-order group_by_group|any`,
+  metadata value), `--rollout-order group_by_group|any` (needs `--rollout-group-by`),
   `--rollout-halt-failures 3|5%`, `--require-promote`) puts a rollout policy inside the signed
   statement: on a cluster running `convergence: [mode: :spread]`, the release is deployed to the
   canaries only (`mix hotcode.push --canary N`) and the nodes spread it among themselves within

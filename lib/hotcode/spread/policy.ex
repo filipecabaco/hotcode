@@ -136,13 +136,15 @@ defmodule Hotcode.Spread.Policy do
   defp spread?(%{} = s) do
     known_keys?(s, @spread_keys) and
       Enum.all?(~w(fanout push_after_attempts max_unavailable_pct), &opt_in?(s[&1], 1..100)) and
-      (is_nil(s["group_by"]) or key?(s["group_by"])) and order?(s["order"])
+      (is_nil(s["group_by"]) or key?(s["group_by"])) and order?(s["order"], s["group_by"])
   end
 
   defp spread?(_), do: false
 
-  defp order?(nil), do: true
-  defp order?(order), do: Map.has_key?(@orders, order)
+  # an order orders groups: without `group_by` there is nothing to order, and a statement that
+  # says something with no effect is refused
+  defp order?(nil, _group_by), do: true
+  defp order?(order, group_by), do: group_by != nil and Map.has_key?(@orders, order)
 
   defp halt?(nil), do: true
   defp halt?(n) when is_integer(n), do: n >= 1 and n <= 100_000
@@ -178,10 +180,13 @@ defmodule Hotcode.Spread.Policy do
       push_after_attempts: s["push_after_attempts"] || 3,
       max_unavailable_pct: s["max_unavailable_pct"] || 10,
       group_by: s["group_by"],
-      order: Map.get(@orders, s["order"] || "group_by_group"),
+      order: Map.get(@orders, s["order"] || default_order(s["group_by"])),
       halt_failures: normalize_halt(p["halt_failures"])
     }
   end
+
+  defp default_order(nil), do: "any"
+  defp default_order(_group_by), do: "group_by_group"
 
   defp normalize_canary(nil), do: {:count, 1}
   defp normalize_canary(n) when is_integer(n), do: {:count, n}

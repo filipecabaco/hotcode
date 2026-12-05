@@ -99,7 +99,7 @@ it is byte for byte what Hotcode wrote before the field existed.
 | `spread.push_after_attempts` | `--rollout-push-after N` | `3` | pulls that reached no source before a node asks to be pushed |
 | `spread.max_unavailable_pct` | `--rollout-max-unavailable 10%` | `10` | share of a group (or of the cluster) upgrading at once, at least one node |
 | `spread.group_by` | `--rollout-group-by region` | none | a metadata key: the nodes sharing its value form a group, and the cap is per group. Without it there is one group, the cluster |
-| `spread.order` | `--rollout-order any` | `group_by_group` | with `group_by`: groups one after the other (the canaries' first, then by value), or all at once |
+| `spread.order` | `--rollout-order any` | `group_by_group` with `group_by`, else `any` | only with `group_by` (refused without): groups one after the other (the canaries' first, then by value), or all at once |
 | `halt_failures` | `--rollout-halt-failures 3` or `5%` | `1` | the release halts when this many nodes have failed |
 
 A co-signer sees it in `hotcode sign` and `hotcode describe`:

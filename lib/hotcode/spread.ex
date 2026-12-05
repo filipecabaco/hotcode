@@ -198,13 +198,13 @@ defmodule Hotcode.Spread do
   end
 
   # the roles per group, keyed "key=value" (or "key unset"), when the policy groups the nodes
-  defp groups_view(_entries, %{group_by: nil}), do: %{}
-
-  defp groups_view(entries, %{group_by: key}) do
+  defp groups_view(entries, %{group_by: key}) when is_binary(key) do
     entries
     |> Enum.group_by(&group_label(key, elem(&1, 0)), &elem(&1, 1))
     |> Map.new(fn {group, roles} -> {group, Enum.frequencies(roles)} end)
   end
+
+  defp groups_view(_entries, _policy), do: %{}
 
   defp group_label(key, nil), do: "#{key} unset"
   defp group_label(key, value), do: "#{key}=#{value}"
@@ -573,14 +573,20 @@ defmodule Hotcode.Spread do
   those with `config :hotcode, canary: true` first, then the others by name; `count` of them
   (every matching node when a selector has no count). From `opts` (`:canary` a count,
   `:canary_match` a selector, see `Hotcode.Spread.Policy`) or else the policy's `canary`.
+  `{:ok, nodes}` (possibly none), or `{:error, :bad_canary_match}` when `:canary_match` is not a
+  valid selector: it is never ignored, since the policy's own canaries would then be deployed to.
   """
+  @spec pick_canaries(map() | nil, keyword()) :: {:ok, [node()]} | {:error, :bad_canary_match}
   def pick_canaries(policy, opts) do
-    {match, count} = canary_spec(opts, policy && policy.canary)
+    with {:ok, {match, count}} <- canary_spec(opts, policy && policy.canary) do
+      nodes =
+        for({n, %{status: :up} = r} <- Members.rows(), matching?(match, r), do: {n, flagged?(r)})
+        |> Enum.sort_by(fn {n, canary?} -> {not canary?, n} end)
+        |> take(count)
+        |> Enum.map(&elem(&1, 0))
 
-    for({n, %{status: :up} = r} <- Members.rows(), matching?(match, r), do: {n, flagged?(r)})
-    |> Enum.sort_by(fn {n, canary?} -> {not canary?, n} end)
-    |> take(count)
-    |> Enum.map(&elem(&1, 0))
+      {:ok, nodes}
+    end
   end
 
   defp canary_spec(opts, canary) do
@@ -591,10 +597,12 @@ defmodule Hotcode.Spread do
     case opts[:canary_match] do
       nil ->
         {match, policy_count} = policy_canary(canary)
-        {match, count || policy_count}
+        {:ok, {match, count || policy_count}}
 
       selector ->
-        {Hotcode.Spread.Policy.normalize_match(selector), count || :all}
+        if Hotcode.Spread.Policy.selector?(selector),
+          do: {:ok, {Hotcode.Spread.Policy.normalize_match(selector), count || :all}},
+          else: {:error, :bad_canary_match}
     end
   end
 
