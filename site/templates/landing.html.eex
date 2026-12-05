@@ -119,7 +119,7 @@
         </div>
         <div>
           <dt>One node up to 200 or more</dt>
-          <dd>Start with a single node. For a cluster, roll node by node. For a large fleet, deploy to a few canary nodes and the rest pull the release from each other, region by region, with a cap on how many upgrade at once. This is designed for 200 nodes and more. So far it has been tested in simulation with 200 nodes in five regions, not on a real fleet. <a href="<%= @base %>docs/epidemic-rollout/">Large clusters</a></dd>
+          <dd>Start with a single node. For a cluster, roll node by node. For a large fleet, deploy to a few canary nodes and the rest pull the release from each other, with a cap on how many nodes upgrade at once. This is designed for 200 nodes and more. So far it has been tested in a 200-node simulation, not on a real fleet. <a href="<%= @base %>docs/epidemic-rollout/">Large clusters</a></dd>
         </div>
         <div>
           <dt>Runs from CI</dt>
