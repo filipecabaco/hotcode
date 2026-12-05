@@ -32,6 +32,16 @@ Nothing is copied into `site/`. The build reads the repository:
 The page list, sidebar groups and order are in `site/lib/site.exs`. The landing page copy is in
 `site/templates/landing.html.eex`.
 
+## Social preview image
+
+Every page carries Open Graph and Twitter card tags pointing at `assets/og.png` (1200x630). The
+image is drawn in `site/og/og.html` and rendered with `node site/og/render.js` (Playwright with
+Chromium, and the Inter and Bitstream Charter fonts). The PNG is committed, so the build needs no
+browser; it stops if the PNG is missing. Re-render it after changing `og.html`.
+
+The tags need absolute URLs: they are `HOTCODE_SITE_ORIGIN` (default
+`https://filipecabaco.github.io`) followed by the base path.
+
 ## What the build checks
 
 It stops with a message when a source file is missing, when a guide links to a repository file

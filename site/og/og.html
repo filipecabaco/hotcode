@@ -1,0 +1,51 @@
+<!doctype html>
+<!-- The Open Graph image (1200x630). Rendered to site/assets/og.png by render.js. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  html, body { width: 1200px; height: 630px; }
+  body {
+    background: oklch(98.6% 0.005 85);
+    color: oklch(23% 0.015 55);
+    font-family: Inter, "Helvetica Neue", Arial, sans-serif;
+    padding: 72px 80px 64px;
+    display: flex; flex-direction: column;
+    border-top: 14px solid oklch(54% 0.17 40);
+  }
+  .brand { display: flex; align-items: center; gap: 16px; font-size: 30px; font-weight: 600; letter-spacing: -0.01em; }
+  .brand svg { width: 48px; height: 48px; }
+  h1 {
+    font-family: Charter, "Bitstream Charter", Georgia, serif;
+    font-weight: 700; font-size: 70px; line-height: 1.06; letter-spacing: -0.02em;
+    margin-top: 44px; max-width: 980px;
+  }
+  p { font-size: 29px; line-height: 1.4; color: oklch(38% 0.015 55); margin-top: 22px; max-width: 900px; }
+  .diagram { margin-top: auto; }
+  .diagram svg { display: block; width: 1040px; height: 124px; }
+  .lines line { stroke: oklch(46% 0.015 60); stroke-width: 4; stroke-linecap: round; }
+  .mark { stroke: oklch(54% 0.17 40); stroke-width: 5; stroke-linecap: round; }
+  .note { font: 600 22px Inter, sans-serif; fill: oklch(47% 0.16 38); }
+</style>
+</head>
+<body>
+  <div class="brand">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#b9501f"/><path d="M8 11h16M8 16h16M8 21h16" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>
+    Hotcode
+  </div>
+  <h1>Update a running Elixir app without restarting it.</h1>
+  <p>Only the changed code ships. Open connections stay open, and the data in memory stays where it is.</p>
+  <div class="diagram">
+    <svg viewBox="0 0 1040 124" aria-hidden="true">
+      <g class="lines">
+        <line x1="2" y1="20" x2="1038" y2="20"/>
+        <line x1="2" y1="46" x2="1038" y2="46"/>
+        <line x1="2" y1="72" x2="1038" y2="72"/>
+      </g>
+      <line class="mark" x1="620" y1="4" x2="620" y2="86"/>
+      <text class="note" x="620" y="112" text-anchor="middle">new code, nothing dropped</text>
+    </svg>
+  </div>
+</body>
+</html>

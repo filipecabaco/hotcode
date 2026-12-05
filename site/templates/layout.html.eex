@@ -5,7 +5,23 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title><%= Site.Build.esc(@title) %></title>
-<meta name="description" content="<%= Site.Build.esc(@description) %>">
+<% og_title = String.replace_suffix(@title, " · Hotcode", "") %><meta name="description" content="<%= Site.Build.esc(@description) %>">
+<%= if @url do %><link rel="canonical" href="<%= @url %>">
+<meta property="og:url" content="<%= @url %>">
+<% end %><meta property="og:type" content="website">
+<meta property="og:site_name" content="Hotcode">
+<meta property="og:title" content="<%= Site.Build.esc(og_title) %>">
+<meta property="og:description" content="<%= Site.Build.esc(@description) %>">
+<meta property="og:image" content="<%= @site %>assets/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Hotcode: update a running Elixir app without restarting it.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="<%= Site.Build.esc(og_title) %>">
+<meta name="twitter:description" content="<%= Site.Build.esc(@description) %>">
+<meta name="twitter:image" content="<%= @site %>assets/og.png">
+<meta name="twitter:image:alt" content="Hotcode: update a running Elixir app without restarting it.">
 <link rel="icon" href="<%= @base %>assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="<%= @base %>assets/site.css">
 </head>

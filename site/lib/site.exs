@@ -186,6 +186,13 @@ defmodule Site.Build do
     if String.ends_with?(base, "/"), do: base, else: base <> "/"
   end
 
+  # Open Graph and Twitter cards need absolute URLs: the origin the site is served from.
+  defp site_origin do
+    System.get_env("HOTCODE_SITE_ORIGIN", "https://filipecabaco.github.io")
+    |> String.trim()
+    |> String.trim_trailing("/")
+  end
+
   # -- sources --------------------------------------------------------------------------------
 
   defp page_markdown(%{src: src}), do: Source.read!(src)
@@ -291,7 +298,7 @@ defmodule Site.Build do
 
     write(
       "docs/#{page.slug}/index.html",
-      layout(base, page.label <> " · Hotcode", description(page), body, "docs")
+      layout(base, page.label <> " · Hotcode", description(page), body, "docs", "docs/#{page.slug}/")
     )
   end
 
@@ -327,7 +334,7 @@ defmodule Site.Build do
 
     write(
       "docs/index.html",
-      layout(base, "Documentation · Hotcode", "Hotcode documentation", body, "docs")
+      layout(base, "Documentation · Hotcode", "Hotcode documentation", body, "docs", "docs/")
     )
   end
 
@@ -351,14 +358,15 @@ defmodule Site.Build do
         "Hotcode: update a running Elixir app without restarting it",
         "Hotcode ships a signed patch to running Elixir nodes without restarting them, so open connections and in-memory state are kept.",
         body,
-        nil
+        nil,
+        ""
       )
     )
   end
 
   defp write_not_found(base) do
     body = render("not_found.html.eex", base: base)
-    write("404.html", layout(base, "Page not found · Hotcode", "Page not found", body, nil))
+    write("404.html", layout(base, "Page not found · Hotcode", "Page not found", body, nil, nil))
   end
 
   # The code blocks on the landing page come from the README, so they cannot drift.
@@ -442,9 +450,15 @@ defmodule Site.Build do
     EEx.eval_file(Path.join([@site_dir, "templates", template]), assigns: assigns)
   end
 
-  defp layout(base, title, description, body, current) do
+  # `path` is the page's place under the base path ("" for the landing page), used for the
+  # absolute URLs Open Graph needs; nil for a page with no fixed address (the 404 page).
+  defp layout(base, title, description, body, current, path) do
+    site = site_origin() <> base
+
     render("layout.html.eex",
       base: base,
+      site: site,
+      url: path && site <> path,
       title: title,
       description: description,
       body: body,
@@ -504,6 +518,10 @@ defmodule Site.Build do
   end
 
   defp copy_assets do
+    # The Open Graph image is referenced by an absolute URL, which the link check does not follow.
+    unless File.regular?(Path.join([@site_dir, "assets", "og.png"])),
+      do: Source.fail("site/assets/og.png is missing: run node site/og/render.js")
+
     File.cp_r!(Path.join(@site_dir, "assets"), Path.join(@out_dir, "assets"))
   end
 
