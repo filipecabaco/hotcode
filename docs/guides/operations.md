@@ -38,8 +38,8 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `convergence` | `[mode: :report, after_ms: 60_000, interval_ms: 10_000, attempts: 3, backoff_ms: 5_000]` | the cluster-wide version table and its report: `mode: :off` disables it, `:report` reports and changes nothing, `:converge` also lets a reachable node that is behind pull the signed envelopes it lacks from a peer's `store_dir` and verify and deploy them itself ([Converging forward](clusters.md#converging-forward)); `after_ms` is how long a cluster may stay on two releases after a roll before it is reported (and before a lagging node pulls), `interval_ms` how often every node probes the others, `attempts` the pulls a node makes before it gives up and alerts, `backoff_ms` the wait between them (doubling). `:auto` does all of `:converge` and also runs the deadman: a release whose SIGNED statement carries `auto_rollback` (`--auto-rollback-after`) is undone on every node that has it when a reachable node has not caught up by the signed deadline, decided by one coordinator under the roll lock with a majority of the cluster visible ([Deadman rollback](clusters.md#deadman-rollback)); every node that should take part must run `:auto`, a node in another mode refuses the undo. `:spread` spreads a release whose signed statement carries a rollout policy from its canaries to every node ([Rolling out to a large cluster](epidemic-rollout.md)), and converges forward the others as `:converge` does |
 | `members_backend` | `:local` | how the version table is kept: `:local` (announcements and a probe of every node) or `:syn` (a `:syn` scope; needs the `:syn` dependency). Every node of a cluster must use the same. See `Hotcode.Cluster.Members.Backend` |
 | `syn_scope` | `:hotcode` | the `:syn` scope of `members_backend: :syn` |
-| `region` | none | this node's region, a string or `{m, f, a}` (Realtime: `{Realtime.Nodes, :region, []}`); nodes without one share `"default"`. Used by the spread for its order and its cap |
-| `canary` | `false` | `true`: picked first by `hotcode push --canary N` |
+| `metadata` | `%{}` | this node's free-form labels, a map or `{m, f, a}` returning one (`%{"region" => "eu-west-1", "tier" => "edge"}`). Hotcode gives no key a meaning: a rollout policy picks canaries by a `match` on it and may group the spread by one key (`group_by`). See "Node metadata" in [Rolling out to a large cluster](epidemic-rollout.md#node-metadata) |
+| `canary` | `false` | `true`: picked first among the canaries by `hotcode push --canary N` / `--canary-match` |
 | `canary_check` | `Hotcode.Health.check/0` | `{m, f, a}` sampled on a canary every `sample_ms`: `:ok`/`true` good, `false`/`{:error, _}` bad, or a number from 0 to 1 |
 | `spread` | `[sample_ms: 5_000, jitter_ms: 2_000, backoff_ms: 2_000, settle_ms: 0, tick_ms: 500, pull: true]` | `mode: :spread` timing: canary samples, the random wait before a pull, the wait after a busy source or a full cap (and between two pushes of one pusher), the wait before the health check after a pull, how often a node decides; `pull: false`: this node never fetches and asks to be pushed. See [Rolling out to a large cluster](epidemic-rollout.md) |
 | `undo_concurrency` | `8` | holders the undo of a halted spread rolls back at the same time (the deadman's undo goes one node after the other) |
@@ -57,7 +57,7 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `mix hotcode.build --manifest FILE --out FILE` | the same, against a manifest saved at release time instead of a live node ([Building without reaching the node](ci.md#building-without-reaching-the-node)) |
 | `mix hotcode.manifest --out FILE` | save the manifest of a build or of an assembled release (`--release DIR`), for `build --manifest` |
 | `mix hotcode.sign FILE --key K` | show what it authorizes, ask, add a signature. `--yes` skips the question |
-| `mix hotcode.push FILE TARGET` | upload. `--dry-run` plans only; `--local` limits to the node that answers; `--canary N` / `--canary-region R` to the canaries of a release with a rollout policy; `--wait-for-old-code 60s` waits for processes on displaced code before refusing |
+| `mix hotcode.push FILE TARGET` | upload. `--dry-run` plans only; `--local` limits to the node that answers; `--canary N` / `--canary-match KEY=VALUE` to the canaries of a release with a rollout policy; `--wait-for-old-code 60s` waits for processes on displaced code before refusing |
 | `mix hotcode.push FILE --targets LIST` | the same envelope to each node of a fleet that is not an Erlang cluster: canary, soak, bounded parallelism, health checks, undo on failure ([Fleets without distribution](ci.md#a-fleet-that-is-not-an-erlang-cluster)) |
 | `mix hotcode.deploy TARGET --key K` | build, sign and push in one step, for single-signer setups |
 | `mix hotcode.rollback TARGET --key K` | signed rollback. For a two-person rollback use `--out FILE`, `mix hotcode.sign`, then `--file FILE` |
@@ -401,7 +401,8 @@ hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY \
 
 Every target is surveyed first (status and a dry run; a target already on the release is
 skipped, so running the same command again resumes), then the canaries are deployed and checked,
-the soak passes, and the rest follow region by region, a bounded number at a time. Each node
+the soak passes, and the rest follow, a bounded number at a time (group by group of a metadata
+key with `--group-by`). Each node
 verifies the envelope itself, as for a single push, and runs its own `health_check`. Past
 `--max-failures` the push stops and rolls back the nodes it changed with a signed rollback (the
 same keys, or `--rollback-file` for a rollback signed in advance by the threshold). There is no

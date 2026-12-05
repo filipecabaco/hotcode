@@ -5,8 +5,8 @@ defmodule Hotcode.Spread.Plan do
   `Hotcode.Cluster.Members` table and carries out what it answers; the simulation in the test
   suite (200 nodes, no BEAMs) calls the same function with simulated rows and a simulated clock.
 
-  A row is `{node, %{status: :up | :down | :unreachable, version:, releases:, head:, region:,
-  spread:}}`, where `head` is the signed patch on top of the node's stack (with its `rollout`
+  A row is `{node, %{status: :up | :down | :unreachable, version:, releases:, head:,
+  metadata:, spread:}}`, where `head` is the signed patch on top of the node's stack (with its `rollout`
   policy, `seq`, `auto_rollback`, `applied_at`) and `spread` what the node says about the release
   it works on: `%{version:, seq:, role:, stage:, health:, canary:, reason:, updated_at:}`.
 
@@ -82,7 +82,20 @@ defmodule Hotcode.Spread.Plan do
     end
   end
 
-  def region_of(row), do: Map.get(row, :region) || "default"
+  @doc "The metadata a row says its node has (`%{}` when none)."
+  def metadata_of(row), do: Map.get(row, :metadata) || %{}
+
+  @doc """
+  The group of a row under `policy`: the value of its metadata key `group_by` (`nil` for a node
+  without that key: those nodes form one group), or `:cluster` when the policy groups nothing
+  (also a policy normalized by a build that had no `group_by`: it does not crash the tick).
+  """
+  def group_of(row, policy) do
+    case Map.get(policy, :group_by) do
+      nil -> :cluster
+      key -> Map.get(metadata_of(row), key)
+    end
+  end
 
   defp epoch_of(row), do: (Map.get(row, :spread) || %{}) |> Map.get(:epoch, 0)
 
@@ -204,85 +217,86 @@ defmodule Hotcode.Spread.Plan do
   end
 
   @doc """
-  Whether `region`'s turn has come: always with `order: :any`; with `:region_by_region` the
-  regions run one after the other, the canaries' regions first, then the others by name, and a
-  region starts when every reachable node of the regions before it runs the release (past its
-  health gate) or failed.
+  Whether `group`'s turn has come: always with `order: :any` (the default without `group_by`);
+  with `:group_by_group` the groups run one after the other, the canaries' groups first, then the
+  others by value (the group of nodes without the key last), and a group starts when every
+  reachable node of the groups before it runs the release (past its health gate) or failed.
   """
-  def region_turn?(region, rows, rel, sum) do
+  def group_turn?(group, rows, rel, sum) do
     if rel.policy.order == :any do
       true
     else
       failed = MapSet.new(sum.failed)
+      g = &group_of(&1, rel.policy)
 
       first =
         for {_n, r} <- sum.up,
             role_of(r, rel) in [:canary, :spreader],
             uniq: true,
-            do: region_of(r)
+            do: g.(r)
 
-      all = for({_n, r} <- rows, uniq: true, do: region_of(r)) |> Enum.sort()
-      order = Enum.sort(first) ++ (all -- first)
-      before = Enum.take_while(order, &(&1 != region))
+      all = for({_n, r} <- rows, uniq: true, do: g.(r)) |> sort_groups()
+      order = sort_groups(first) ++ (all -- first)
+      before = Enum.take_while(order, &(&1 != group))
 
       upgrading = MapSet.new(sum.upgrading)
 
       # settled: runs it and passed its health gate, or failed
       Enum.all?(sum.up, fn {n, r} ->
-        region_of(r) not in before or MapSet.member?(failed, n) or
+        g.(r) not in before or MapSet.member?(failed, n) or
           (r.version == rel.version and not MapSet.member?(upgrading, n))
       end)
     end
   end
 
+  # by value, the nodes without the key (`nil`) last
+  defp sort_groups(groups), do: Enum.sort_by(groups, &{is_nil(&1), &1})
+
   @doc """
-  The group whose cap applies to `me` (its region, or the whole cluster with
-  `per_region: false`): `%{key:, nodes:, cap:, busy:}`, `busy` the nodes of the group that say
-  they are upgrading. The cap is enforced by locks (`Hotcode.Spread`); this is what each node
+  The group whose cap applies to `me` (the nodes sharing its `group_by` value, or the whole
+  cluster without `group_by`): `%{key:, nodes:, cap:, busy:}`, `busy` the nodes of the group that
+  say they are upgrading. The cap is enforced by locks (`Hotcode.Spread`); this is what each node
   reads before it asks for one.
   """
-  def slot(me, region, rel, sum) do
-    group =
-      if rel.policy.per_region,
-        do: for({n, r} <- sum.up, region_of(r) == region, do: n),
-        else: for({n, _} <- sum.up, do: n)
+  def slot(me, group, rel, sum) do
+    nodes = for({n, r} <- sum.up, group_of(r, rel.policy) == group, do: n)
 
     %{
-      key: if(rel.policy.per_region, do: {:region, region}, else: :cluster),
-      nodes: Enum.sort(group),
-      cap: Policy.cap(rel.policy, length(group)),
-      busy: Enum.count(sum.upgrading, &(&1 in group and &1 != me))
+      key: slot_key(group, rel.policy),
+      nodes: Enum.sort(nodes),
+      cap: Policy.cap(rel.policy, length(nodes)),
+      busy: Enum.count(sum.upgrading, &(&1 in nodes and &1 != me))
     }
   end
 
-  @doc """
-  Whether this node sees a strict majority of its cap's group (its region, or the cluster with
-  `per_region: false`), counting every node the table knows in the group, reachable or not: two
-  sides of a partition can never both see one, so the slots taken on each side add up to the cap
-  at most. The same rule as the undo's quorum.
-  """
-  def group_majority?(region, rows, rel) do
-    group =
-      if rel.policy.per_region,
-        do: for({_n, r} <- rows, region_of(r) == region, do: r),
-        else: Enum.map(rows, &elem(&1, 1))
+  defp slot_key(:cluster, _policy), do: :cluster
+  defp slot_key(group, %{group_by: key}), do: {:group, key, group}
 
-    up = Enum.count(group, &(&1.status == :up))
-    up * 2 > length(group)
+  @doc """
+  Whether this node sees a strict majority of its cap's group (the nodes sharing its `group_by`
+  value, or the cluster without `group_by`), counting every node the table knows in the group,
+  reachable or not: two sides of a partition can never both see one, so the slots taken on each
+  side add up to the cap at most. The same rule as the undo's quorum.
+  """
+  def group_majority?(group, rows, rel) do
+    members = for {_n, r} <- rows, group_of(r, rel.policy) == group, do: r
+    up = Enum.count(members, &(&1.status == :up))
+    up * 2 > length(members)
   end
 
   @doc """
   The nodes `me` may pull `rel` from: reachable nodes that run it as `:spreader` or `:upgraded`,
-  those of its own region first (all of them, when its region has none yet).
+  those of its own group first (all of them, when its group has none yet, or without
+  `group_by`).
   """
-  def sources(region, rel, sum) do
+  def sources(group, rel, sum) do
     all =
       for {n, r} <- sum.up,
           r.version == rel.version,
           role_of(r, rel) in @sources,
-          do: {n, region_of(r)}
+          do: {n, group_of(r, rel.policy)}
 
-    case for({n, ^region} <- all, do: n) do
+    case for({n, g} <- all, g == group, do: n) do
       [] -> Enum.map(all, &elem(&1, 0))
       local -> local
     end
@@ -299,7 +313,7 @@ defmodule Hotcode.Spread.Plan do
     * `{:canary_passed, ratio}` / `{:halt, {:canary_failed, ratio}}`: the soak's verdict
     * `:promote`: enough canaries passed (and the signed promote, when the policy asks for one)
     * `{:pull, sources, slot}`: pull the release from one of `sources`, in a slot of `slot`
-    * `{:wait, why}`: pending, and not now (`:not_promoted`, `:region_order`, `:cap`, ...)
+    * `{:wait, why}`: pending, and not now (`:not_promoted`, `:group_order`, `:cap`, ...)
     * `{:undo, plan}`: this node coordinates the signed undo of a halted release
     * `:done`: every reachable node runs it (or failed)
     * `:idle`
@@ -396,16 +410,16 @@ defmodule Hotcode.Spread.Plan do
   defp soak_decision({:halt, ratio}), do: {:halt, {:canary_failed, ratio}}
 
   defp pending(%{me: me, row: row, rows: rows, now: now, rel: rel, sum: sum}, local) do
-    region = region_of(row)
-    slot = slot(me, region, rel, sum)
-    sources = sources(region, rel, sum)
+    group = group_of(row, rel.policy)
+    slot = slot(me, group, rel, sum)
+    sources = sources(group, rel, sum)
 
     cond do
       not sum.promoted? -> {:wait, :not_promoted}
-      not region_turn?(region, rows, rel, sum) -> {:wait, :region_order}
+      not group_turn?(group, rows, rel, sum) -> {:wait, :group_order}
       # a partition: only the side that sees a strict majority of the group's known nodes starts
       # upgrades, so two sides never each use the whole cap
-      not group_majority?(region, rows, rel) -> {:wait, :minority}
+      not group_majority?(group, rows, rel) -> {:wait, :minority}
       # it asked to be pushed (it cannot pull): a spreader does it, under the same caps
       local[:wants_push] == true -> {:wait, :push}
       slot.busy >= slot.cap -> {:wait, :cap}
@@ -421,7 +435,7 @@ defmodule Hotcode.Spread.Plan do
   @doc """
   The pending node `me` pushes to now, with the slot of its group: a node that asked for a push
   (it could not pull `push_after_attempts` times, or may not pull at all), whose designated pusher
-  (one of the sources of its region, chosen by a hash of its name) is `me`, whose region's turn
+  (one of the sources of its group, chosen by a hash of its name) is `me`, whose group's turn
   has come, whose group is under its cap, and not before `local.push_next_at`.
   """
   def push_target(me, rows, local, now, rel, sum) do
@@ -438,11 +452,11 @@ defmodule Hotcode.Spread.Plan do
 
   # `{n, slot}` when `me` is the designated pusher of `n` (row `r`) and may push to it now
   defp push_slot(n, r, me, {rows, rel, sum}) do
-    region = region_of(r)
-    srcs = region |> sources(rel, sum) |> Enum.sort()
-    slot = slot(n, region, rel, sum)
+    group = group_of(r, rel.policy)
+    srcs = group |> sources(rel, sum) |> Enum.sort()
+    slot = slot(n, group, rel, sum)
 
-    if designated?(srcs, n, me) and region_turn?(region, rows, rel, sum) and slot.busy < slot.cap,
+    if designated?(srcs, n, me) and group_turn?(group, rows, rel, sum) and slot.busy < slot.cap,
       do: {n, slot}
   end
 

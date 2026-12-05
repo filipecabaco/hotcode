@@ -34,10 +34,12 @@ and not yet run against a production fleet.
   read the keys from the `data` of a `{state_name, data}` state; tested with a host whose
   `code_change/4` forwards to the hosted module.
 - Fleets that are not an Erlang cluster (`Hotcode.Fleet`, [guide](docs/guides/ci.md#a-fleet-that-is-not-an-erlang-cluster)):
-  `hotcode push patch.hcp --targets FILE|-` (or `--target URL[=REGION]`, `--targets-cmd CMD`)
-  surveys every node (status and dry run; nodes already on the release are skipped, so a rerun
-  resumes), deploys `--canary N` nodes, checks them (the node's status and `--health-url`),
-  waits `--soak`, then the rest region by region, `--max-parallel` at a time, and past
+  `hotcode push patch.hcp --targets FILE|-` (or `--target URL[,key=value,...]`,
+  `--targets-cmd CMD`; each target may carry free-form `key=value` metadata) surveys every node
+  (status and dry run; nodes already on the release are skipped, so a rerun resumes), deploys
+  `--canary N` nodes (or those whose metadata matches `--canary-match KEY=VALUE`), checks them
+  (the node's status and `--health-url`), waits `--soak`, then the rest, `--max-parallel` at a
+  time (group by group of a metadata key with `--group-by KEY`, `--group-order`), and past
   `--max-failures` halts and rolls back the nodes it changed with a rollback signed by the same
   keys (or `--rollback-file`, or `--no-rollback`). One JSON entry per target; the exit codes keep
   their meaning (3 or 4: nothing changed anywhere, 5: a target failed after something changed).
@@ -68,16 +70,21 @@ and not yet run against a production fleet.
   [guide](docs/guides/epidemic-rollout.md)): the signed statement may carry a rollout policy
   (`"rollout"`, `--rollout-canary`, `--rollout-soak`, `--rollout-success`,
   `--rollout-max-unavailable`, `--rollout-halt-failures`, `--rollout-fanout`, `--rollout-order`,
-  `--rollout-deadline`, `--rollout-min-canaries`, `--[no-]rollout-per-region`,
-  `--require-promote`), shown to co-signers as `ROLLOUT:` lines and shape-checked by
+  `--rollout-deadline`, `--rollout-min-canaries`, `--rollout-canary-match`,
+  `--rollout-group-by`, `--require-promote`), shown to co-signers as `ROLLOUT:` lines and shape-checked by
   `Hotcode.Trust`; absent, the statement is unchanged. The operator deploys to the canaries only
-  (`hotcode push --canary N`, `--canary-region R`; `config :hotcode, canary: true`); they soak
+  (`hotcode push --canary N`, `--canary-match KEY=VALUE`; `config :hotcode, canary: true`).
+  Nodes describe themselves with free-form `config :hotcode, metadata:` labels
+  (`Hotcode.Spread.metadata/0`); Hotcode gives no key a meaning: the policy's `canary` may
+  `match` on them, and `group_by` names the key whose value groups the spread (a key has no
+  `[` or `]`; an `{m, f, a}` has 250 ms to answer, `Hotcode.Spread.Metadata`). The canaries soak
   (`canary_check`, sampled) and promote themselves, or wait for a signed promote
   (`mix hotcode.promote`, `Hotcode.Envelope.build_promote/1`, `Hotcode.Trust.verify_promote/2`).
-  Every other node pulls the release from a spreader or upgraded node (its own region first),
+  Every other node pulls the release from a spreader or upgraded node (its own group first),
   verifies it with its own loader (which also requires the policy and the expected release),
-  runs the health check, and rolls itself back on failure; regions go one after the other or all
-  at once, at most `max_unavailable_pct` of a region upgrading (`:global` slot locks), a source
+  runs the health check, and rolls itself back on failure; with `group_by`, groups go one after
+  the other or all at once, at most `max_unavailable_pct` of a group (without it, of the cluster)
+  upgrading (`:global` slot locks), a source
   serving at most `fanout` at once. `halt_failures` failures, or a canary missing its deadline,
   halt it, and a release that also carries `auto_rollback` is undone at once (the halt is the
   trigger; `after_ms` stays the deadman's deadline) with the deadman's rails.
@@ -87,7 +94,7 @@ and not yet run against a production fleet.
 - Spread: a push as the fallback of a pull. A node whose pulls reach no source
   `push_after_attempts` times (a signed policy field, `--rollout-push-after`, default 3), or that
   may not pull (`spread: [pull: false]`), asks for a push; one designated source pushes it
-  (`Hotcode.Spread.accept_push/3`), under the same cap, fanout, region order and halt rails, and
+  (`Hotcode.Spread.accept_push/3`), under the same cap, fanout, group order and halt rails, and
   the node verifies it as it would a pull; a refused push does not mark it failed. Audit
   `:spread_pushed`.
 - Spread: a halted release can be resumed by a signed statement (`hotcode resume`,
@@ -99,22 +106,22 @@ and not yet run against a production fleet.
   `Hotcode.Loader.allow_retry/2`, the replay counter untouched); refused as `:undone` once the
   undo ran, and the undo, under the same lock, skips a release a resume took out of the halt.
   Telemetry and audit `:spread_resumed`.
-- Spread: a node starts an upgrade only when it sees a strict majority of its region's known
-  nodes, so a partitioned region never uses the cap twice; under the slot it reads its region's
+- Spread: a node starts an upgrade only when it sees a strict majority of its group's known
+  nodes, so a partitioned group never uses the cap twice; under the slot it reads its group's
   nodes directly, so a failure there is never missed whatever the backend.
 - The undo of a halted spread rolls holders back 8 at a time (`undo_concurrency`) instead of
   one after the other (the deadman's undo is unchanged).
 - `Hotcode.Cluster.Members.Backend`: the version table through a backend; the built-in one
   (`Local`) is the default, `members_backend: :syn` keeps it in a `:syn` scope
   (`Hotcode.Cluster.Members.Syn`, `:syn` is an optional dependency). The table also carries each
-  node's `region` and `spread` role.
+  node's `metadata` and `spread` role.
 - `hotcode status TARGET --spread`, `hotcode wait TARGET [--done | --halted] --timeout --interval`
   (exit 0 done, 5 halted, **6** still going when the time ran out: a new exit code, for `wait`
   only), `hotcode promote`; `GET /spread` and `POST /promote` on the HTTP endpoint;
   `?scope=canary` on `POST /deploy`.
-- Tests: the state machine (`spread_plan_test.exs`), the policy (`spread_policy_test.exs`), six
-  `:peer` cluster tests with `:syn` and regions (`cluster_spread_test.exs`), and a simulation of
-  200 nodes in five regions with no BEAMs (`spread_sim_test.exs`, `Hotcode.SpreadSim`).
+- Tests: the state machine (`spread_plan_test.exs`), the policy (`spread_policy_test.exs`),
+  `:peer` cluster tests with `:syn` and groups (`cluster_spread_test.exs`), and a simulation of
+  200 nodes in five groups with no BEAMs (`spread_sim_test.exs`, `Hotcode.SpreadSim`).
 
 - Documentation: a shorter README, with the detail moved to three new guides:
   [Features and support](docs/guides/features.md),
@@ -286,7 +293,7 @@ and not yet run against a production fleet.
   `socket`, `on`, `subscribe` or `register` call.
 - `Hotcode.Cluster.Members.lineage/0` judges "ahead" over the distinct `(version, history)` pairs
   instead of node by node: the same answer, without a cost quadratic in the number of nodes.
-- `Hotcode.Loader.status/0` also returns `region` and `spread`; the stack entry and `head` keep the
+- `Hotcode.Loader.status/0` also returns `metadata` and `spread`; the stack entry and `head` keep the
   signed `rollout` policy; `Hotcode.Loader.auto_rollback/2` also accepts `mode: :spread`.
 
 - The step callback of `Hotcode.Versioned` and `Hotcode.Table` is now `upgrade/2` (was

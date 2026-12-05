@@ -84,24 +84,50 @@ defmodule Hotcode.SpreadPolicyTest do
                deadline_ms: 120_000,
                fanout: 4,
                max_unavailable_pct: 10,
-               per_region: true,
-               order: :region_by_region,
+               group_by: nil,
+               order: :any,
                halt_failures: {:count, 1},
                require_promote: false
              } = Policy.normalize(%{"soak_ms" => 60_000, "success" => 0.99})
 
+      # with group_by the groups go one after the other unless the policy says otherwise
+      assert %{order: :group_by_group} =
+               Policy.normalize(%{
+                 "soak_ms" => 60_000,
+                 "success" => 0.99,
+                 "spread" => %{"group_by" => "region"}
+               })
+
       p =
         Policy.normalize(%{
-          "canary" => ["eu-west-1"],
+          "canary" => %{"match" => %{"region" => "eu-west-1", "tier" => ["a", "b"]}},
           "soak_ms" => 1_000,
           "success" => 1,
           "halt_failures" => "5%",
-          "spread" => %{"order" => "any", "per_region" => false}
+          "spread" => %{"order" => "any", "group_by" => "zone"}
         })
 
-      assert p.canary == {:regions, ["eu-west-1"]}
+      assert p.canary == {:match, %{"region" => ["eu-west-1"], "tier" => ["a", "b"]}, :all}
       assert p.halt_failures == {:pct, 5}
-      assert p.order == :any and p.per_region == false
+      assert p.order == :any and p.group_by == "zone"
+
+      p =
+        Policy.normalize(%{
+          "canary" => %{"match" => %{"tier" => "canary"}, "count" => 2},
+          "soak_ms" => 1_000,
+          "success" => 1
+        })
+
+      assert p.canary == {:match, %{"tier" => ["canary"]}, 2}
+    end
+
+    test "a metadata selector matches when every key matches one of its values" do
+      m = Policy.normalize_match(%{"region" => ["eu", "us"], "tier" => "edge"})
+      assert Policy.matches?(m, %{"region" => "eu", "tier" => "edge", "az" => "1"})
+      assert Policy.matches?(m, %{"region" => "us", "tier" => "edge"})
+      refute Policy.matches?(m, %{"region" => "ap", "tier" => "edge"})
+      refute Policy.matches?(m, %{"region" => "eu"})
+      refute Policy.matches?(m, nil)
     end
 
     test "anything else is refused" do
@@ -118,8 +144,15 @@ defmodule Hotcode.SpreadPolicyTest do
             Map.put(base, "deadline_ms", 59_999),
             Map.put(base, "canary", 0),
             Map.put(base, "canary", []),
-            Map.put(base, "canary", [""]),
+            Map.put(base, "canary", ["eu-west-1"]),
             Map.put(base, "canary", "eu"),
+            Map.put(base, "canary", %{"match" => %{}}),
+            Map.put(base, "canary", %{"match" => %{"region" => ""}}),
+            Map.put(base, "canary", %{"match" => %{"region" => []}}),
+            Map.put(base, "canary", %{"match" => %{"region" => 1}}),
+            Map.put(base, "canary", %{"match" => %{"region" => "eu"}, "count" => 0}),
+            Map.put(base, "canary", %{"match" => %{"region" => "eu"}, "extra" => 1}),
+            Map.put(base, "canary", %{"count" => 2}),
             Map.put(base, "min_canaries", 0),
             Map.put(base, "halt_failures", 0),
             Map.put(base, "halt_failures", "0%"),
@@ -128,7 +161,14 @@ defmodule Hotcode.SpreadPolicyTest do
             Map.put(base, "require_promote", "yes"),
             Map.put(base, "spread", %{"fanout" => 0}),
             Map.put(base, "spread", %{"max_unavailable_pct" => 101}),
-            Map.put(base, "spread", %{"order" => "random"}),
+            Map.put(base, "spread", %{"order" => "random", "group_by" => "region"}),
+            # an order with no group_by orders nothing: refused rather than ignored
+            Map.put(base, "spread", %{"order" => "any"}),
+            Map.put(base, "spread", %{"order" => "group_by_group"}),
+            Map.put(base, "spread", %{"order" => "region_by_region"}),
+            Map.put(base, "spread", %{"per_region" => true}),
+            Map.put(base, "spread", %{"group_by" => ""}),
+            Map.put(base, "spread", %{"group_by" => 1}),
             Map.put(base, "spread", %{"extra" => 1}),
             Map.put(base, "spread", []),
             Map.put(base, "anything", 1),
@@ -376,7 +416,7 @@ defmodule Hotcode.SpreadPolicyTest do
       assert out =~ "ROLLOUT:     the nodes spread this release among themselves"
       assert out =~ "2 canary node(s), soak 60 s, >= 99.0% healthy"
       assert out =~ "then waits for a SIGNED promote"
-      assert out =~ "<= 10% of a region upgrading at once"
+      assert out =~ "the whole cluster at once; <= 10% of the cluster upgrading at once"
       assert out =~ "halts at:  3 failed node(s)"
 
       {:ok, info} = Envelope.describe(v2())
@@ -402,11 +442,12 @@ defmodule Hotcode.SpreadPolicyTest do
       p =
         CLI.rollout_opt(
           [
-            rollout_canary: "2",
+            rollout_canary: 2,
             rollout_soak: "60s",
             rollout_success: "0.99",
             rollout_max_unavailable: "10%",
             rollout_halt_failures: "5%",
+            rollout_group_by: "region",
             rollout_order: "any",
             require_promote: true
           ],
@@ -418,19 +459,52 @@ defmodule Hotcode.SpreadPolicyTest do
                "soak_ms" => 60_000,
                "success" => 0.99,
                "require_promote" => true,
-               "spread" => %{"max_unavailable_pct" => 10, "order" => "any"},
+               "spread" => %{
+                 "max_unavailable_pct" => 10,
+                 "group_by" => "region",
+                 "order" => "any"
+               },
                "halt_failures" => "5%"
              }
 
-      assert CLI.rollout_opt(rollout_soak: "1m", rollout_canary: "eu-west-1, us-east-1")[:canary] ==
-               ["eu-west-1", "us-east-1"]
+      p =
+        CLI.rollout_opt(
+          rollout_soak: "1m",
+          rollout_canary: 1,
+          rollout_canary_match: "region=eu-west-1",
+          rollout_canary_match: "region=us-east-1",
+          rollout_canary_match: "tier=canary",
+          rollout_group_by: "region"
+        )
+
+      assert Policy.field(p) == %{
+               "canary" => %{
+                 "match" => %{"region" => ["eu-west-1", "us-east-1"], "tier" => ["canary"]},
+                 "count" => 1
+               },
+               "soak_ms" => 60_000,
+               "success" => 1.0,
+               "spread" => %{"group_by" => "region"}
+             }
+
+      assert {:ok, info} = Envelope.describe(v2(rollout: p))
+      out = capture_io(fn -> CLI.show_info(info) end)
+      assert out =~ "1 canary node(s) with region=eu-west-1|us-east-1 and tier=canary"
+      assert out =~ "one region group after the other; <= 10% of a region group upgrading"
 
       assert CLI.rollout_opt([]) == nil
     end
 
     test "refuse anything else with the usage code" do
       for opts <- [
-            [rollout_canary: "2"],
+            [rollout_canary: 2],
+            [rollout_soak: "60s", rollout_canary: 0],
+            [rollout_soak: "60s", rollout_canary_match: "region"],
+            [rollout_soak: "60s", rollout_canary_match: "=eu"],
+            [rollout_soak: "60s", rollout_group_by: ""],
+            [rollout_soak: "60s", rollout_group_by: "re[gion]"],
+            [rollout_soak: "60s", rollout_order: "any"],
+            [rollout_soak: "60s", rollout_order: "region_by_region"],
             [rollout_soak: "5s"],
             [rollout_soak: "60s", rollout_success: "1.5"],
             [rollout_soak: "60s", rollout_max_unavailable: "0%"],

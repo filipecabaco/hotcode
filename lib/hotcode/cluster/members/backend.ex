@@ -16,7 +16,7 @@ defmodule Hotcode.Cluster.Members.Backend do
   other.
 
   `status` is the map of `Hotcode.Loader.status/0` (version, history, releases, head, required,
-  region, spread); `probe/1` answers, for each node asked, `{:ok, status}`, `:down`,
+  metadata, spread); `probe/1` answers, for each node asked, `{:ok, status}`, `:down`,
   `:unreachable` or `:tooling` (a node that runs no Hotcode: a shell, the CLI).
   """
 
@@ -130,7 +130,9 @@ if Code.ensure_loaded?(:syn) do
     def announce(status) do
       ensure_scope()
       # called from the Members process itself: it is the member, and syn monitors it
-      meta = Map.take(status, [:version, :history, :releases, :head, :required, :region, :spread])
+      meta =
+        Map.take(status, [:version, :history, :releases, :head, :required, :metadata, :spread])
+
       :ok = :syn.join(scope(), @group, self(), meta)
     end
 

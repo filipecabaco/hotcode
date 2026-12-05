@@ -417,7 +417,7 @@ defmodule Hotcode.Loader do
        head: head_of(st.stack),
        required: st.stack |> Enum.flat_map(&Map.get(&1, :requires, [])) |> Enum.uniq(),
        # what this node tells its peers about the spread of a release (`Hotcode.Spread`)
-       region: Hotcode.Spread.region(),
+       metadata: Hotcode.Spread.metadata(),
        spread: Hotcode.Spread.meta()
      }, st}
   end

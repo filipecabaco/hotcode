@@ -53,9 +53,11 @@ defmodule Hotcode.Rollout do
   Entry point used by the HTTP endpoint and the CLI: rolls across this node and its peers.
 
   `scope: :canary` rolls over the canaries of a release that spreads itself (`Hotcode.Spread`)
-  and nothing else: `canary: n` and `canary_region: r` pick them (`Hotcode.Spread.pick_canaries/2`;
+  and nothing else: `canary: n` and `canary_match: %{key => value}` pick them (`Hotcode.Spread.pick_canaries/2`;
   default: the signed policy's `canary`). The envelope must carry a rollout policy, else
-  `{:error, %{stage: :plan, reason: :no_rollout_policy}}` before anything is touched.
+  `{:error, %{stage: :plan, reason: :no_rollout_policy}}` before anything is touched; a
+  `canary_match` that is not a valid selector is `:bad_canary_match`, and one no reachable node
+  matches is `:no_canary_found`, both before anything is touched.
   """
   def deploy_cluster(binary, opts \\ []) do
     if Keyword.get(opts, :scope) == :canary,
@@ -67,14 +69,17 @@ defmodule Hotcode.Rollout do
   # is read from the statement here only to pick them; every node verifies it itself.
   defp deploy_canaries(binary, opts) do
     with {:policy, policy} when policy != nil <- {:policy, rollout_policy(binary)},
-         {:targets, [_ | _] = targets} <-
-           {:targets, Hotcode.Spread.pick_canaries(policy, opts)} do
+         {:picked, {:ok, [_ | _] = targets}} <-
+           {:picked, Hotcode.Spread.pick_canaries(policy, opts)} do
       roll(binary, targets, opts)
     else
       {:policy, _} ->
         {:error, %{node: node(), stage: :plan, reason: :no_rollout_policy, rolled_back: []}}
 
-      {:targets, _} ->
+      {:picked, {:error, reason}} ->
+        {:error, %{node: node(), stage: :plan, reason: reason, rolled_back: []}}
+
+      {:picked, {:ok, []}} ->
         {:error, %{node: node(), stage: :plan, reason: :no_canary_found, rolled_back: []}}
     end
   end
@@ -94,13 +99,13 @@ defmodule Hotcode.Rollout do
     do:
       Map.new(nodes(opts), fn n -> {n, call(n, Hotcode.Loader, :rollback_signed, [envelope])} end)
 
-  # what a node tells its peers about a spread (`region`, `spread`) is not part of the history an
+  # what a node tells its peers about a spread (`metadata`, `spread`) is not part of the history an
   # operator reads here: `hotcode status --spread` shows it
   def status_cluster(opts \\ []),
     do:
       Map.new(nodes(opts), fn n ->
         case call(n, Hotcode.Loader, :status, []) do
-          %{} = st -> {n, Map.drop(st, [:region, :spread])}
+          %{} = st -> {n, Map.drop(st, [:metadata, :spread])}
           other -> {n, other}
         end
       end)

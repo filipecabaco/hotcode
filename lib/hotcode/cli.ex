@@ -471,6 +471,7 @@ defmodule Hotcode.CLI do
 
   @rollout_flags [
     :rollout_canary,
+    :rollout_canary_match,
     :rollout_min_canaries,
     :rollout_soak,
     :rollout_deadline,
@@ -478,7 +479,7 @@ defmodule Hotcode.CLI do
     :rollout_fanout,
     :rollout_push_after,
     :rollout_max_unavailable,
-    :rollout_per_region,
+    :rollout_group_by,
     :rollout_order,
     :rollout_halt_failures,
     :require_promote
@@ -487,7 +488,8 @@ defmodule Hotcode.CLI do
   @doc "The OptionParser switches of the signed rollout policy (`mix hotcode.build`, `deploy`)."
   def rollout_switches,
     do: [
-      rollout_canary: :string,
+      rollout_canary: :integer,
+      rollout_canary_match: [:string, :keep],
       rollout_min_canaries: :integer,
       rollout_soak: :string,
       rollout_deadline: :string,
@@ -495,7 +497,7 @@ defmodule Hotcode.CLI do
       rollout_fanout: :integer,
       rollout_push_after: :integer,
       rollout_max_unavailable: :string,
-      rollout_per_region: :boolean,
+      rollout_group_by: :string,
       rollout_order: :string,
       rollout_halt_failures: :string,
       require_promote: :boolean
@@ -524,6 +526,7 @@ defmodule Hotcode.CLI do
   defp rollout_policy(opts, soak) do
     [
       canary: canary!(opts[:rollout_canary]),
+      canary_match: match_opt(opts, :rollout_canary_match),
       min_canaries: opts[:rollout_min_canaries],
       soak_ms: soak,
       deadline_ms:
@@ -533,7 +536,7 @@ defmodule Hotcode.CLI do
       fanout: opts[:rollout_fanout],
       push_after_attempts: opts[:rollout_push_after],
       max_unavailable_pct: pct!(opts[:rollout_max_unavailable]),
-      per_region: opts[:rollout_per_region],
+      group_by: key_opt("--rollout-group-by", opts[:rollout_group_by]),
       order: order!(opts[:rollout_order]),
       halt_failures: halt!(opts[:rollout_halt_failures])
     ]
@@ -565,11 +568,58 @@ defmodule Hotcode.CLI do
   end
 
   defp canary!(nil), do: nil
+  defp canary!(n) when n >= 1, do: n
+  defp canary!(_n), do: fail(:usage, "--rollout-canary: a count, 1 or more")
 
-  defp canary!(text) do
-    case Integer.parse(text) do
-      {n, ""} when n >= 1 -> n
-      _ -> text |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+  @doc """
+  A metadata key given to a flag (`--rollout-group-by`, `--group-by`): `nil` when the flag is
+  absent. A key of 1 to 64 bytes without `[` or `]` (`Hotcode.Spread.Policy.key?/1`); anything
+  else fails with the usage code.
+  """
+  def key_opt(_flag, nil), do: nil
+
+  def key_opt(flag, text) do
+    if Hotcode.Spread.Policy.key?(text),
+      do: text,
+      else: fail(:usage, "#{flag}: a metadata key of 1 to 64 bytes, without [ or ]")
+  end
+
+  @doc """
+  The metadata selector given with a repeatable `key=value` flag (`--canary-match`,
+  `--rollout-canary-match`): `%{key => [value]}`, a key given more than once matching any of its
+  values, or `nil` when the flag is absent. A malformed pair fails with the usage code.
+  """
+  def match_opt(opts, flag) do
+    case Keyword.get_values(opts, flag) do
+      [] ->
+        nil
+
+      pairs ->
+        match =
+          pairs
+          |> Enum.map(&match_pair!(&1, flag))
+          |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+          |> Map.new(fn {k, vs} -> {k, Enum.uniq(vs)} end)
+
+        if Hotcode.Spread.Policy.selector?(match),
+          do: match,
+          else: fail(:usage, "--#{flag_name(flag)}: at most 16 keys and 50 values per key")
+    end
+  end
+
+  defp flag_name(flag), do: flag |> to_string() |> String.replace("_", "-")
+
+  defp match_pair!(text, flag) do
+    case Hotcode.Fleet.parse_pair(text) do
+      {:ok, k, v} ->
+        {k, v}
+
+      :error ->
+        fail(
+          :usage,
+          "--#{flag_name(flag)} #{inspect(text)}: expected key=value (1 to 64 bytes each, " <>
+            "the key without [ or ])"
+        )
     end
   end
 
@@ -592,8 +642,8 @@ defmodule Hotcode.CLI do
   end
 
   defp order!(nil), do: nil
-  defp order!(o) when o in ["region_by_region", "any"], do: o
-  defp order!(_), do: fail(:usage, "--rollout-order: region_by_region or any")
+  defp order!(o) when o in ["group_by_group", "any"], do: o
+  defp order!(_), do: fail(:usage, "--rollout-order: group_by_group or any")
 
   defp halt!(nil), do: nil
 

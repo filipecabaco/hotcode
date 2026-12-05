@@ -5,7 +5,8 @@ defmodule Hotcode.Spread.Policy do
   "Rolling out to a large cluster").
 
       "rollout": {
-        "canary": 2,                 # how many canaries (or a list of regions: ["eu-west-1"])
+        "canary": 2,                 # how many canaries, or the nodes whose metadata matches:
+                                     #   {"match": {"tier": "canary"}, "count": 2}
         "min_canaries": 1,           # canaries that must pass before any of them promotes
         "soak_ms": 60000,            # how long a canary is watched
         "deadline_ms": 120000,       # the canaries must pass before this (default 2 x soak_ms)
@@ -14,29 +15,42 @@ defmodule Hotcode.Spread.Policy do
         "spread": {
           "fanout": 4,               # envelopes one node serves at once
           "push_after_attempts": 3,  # failed pulls before a spreader pushes to the node
-          "max_unavailable_pct": 10, # share of a region (or of the cluster) upgrading at once
-          "per_region": true,        # the cap above is per region (false: cluster-wide)
-          "order": "region_by_region"  # or "any"
+          "max_unavailable_pct": 10, # share of a group (or of the cluster) upgrading at once
+          "group_by": "region",      # optional: a metadata key; the cap above is per group
+          "order": "group_by_group"  # or "any": with group_by, groups go one after the other
         },
         "halt_failures": 3           # or "5%": the epidemic stops when this many nodes failed
       }
 
-  `soak_ms` and `success` are required; everything else has the default shown. The shape is
+  `soak_ms` and `success` are required; everything else has the default shown, except
+  `group_by`, which is absent by default: the cap is then cluster-wide and there is one group.
+
+  Nodes describe themselves with free-form metadata (`config :hotcode, metadata: %{"region" =>
+  "eu-west-1", "tier" => "edge"}`, see `Hotcode.Spread.metadata/0`). Hotcode gives no key a
+  meaning: a `canary` match picks nodes by it, and `group_by` names the key whose value groups
+  them (nodes without the key form one group of their own). In `match`, a value is a string or
+  a list of strings (any of them); a node matches when every key matches. Without `count`,
+  every matching node is a canary.
+
+  The shape is
   checked by `Hotcode.Trust` before a node accepts the statement (`:bad_statement` otherwise), so
   nothing downstream meets a field of the wrong type. A statement without the field is exactly
   the statement Hotcode wrote before the field existed.
   """
 
   @keys ~w(canary min_canaries soak_ms deadline_ms success require_promote spread halt_failures)
-  @spread_keys ~w(fanout max_unavailable_pct per_region order push_after_attempts)
-  @orders %{"region_by_region" => :region_by_region, "any" => :any}
+  @spread_keys ~w(fanout max_unavailable_pct group_by order push_after_attempts)
+  @canary_keys ~w(match count)
+  @orders %{"group_by_group" => :group_by_group, "any" => :any}
+  @max_match_keys 16
+  @max_match_values 50
 
   @min_ms 1_000
   @max_ms 86_400_000
   @max_count 1_000
 
   @type t :: %{
-          canary: {:count, pos_integer()} | {:regions, [String.t()]},
+          canary: {:count, pos_integer()} | {:match, match(), pos_integer() | :all},
           min_canaries: pos_integer(),
           soak_ms: pos_integer(),
           deadline_ms: pos_integer(),
@@ -45,10 +59,13 @@ defmodule Hotcode.Spread.Policy do
           fanout: pos_integer(),
           push_after_attempts: pos_integer(),
           max_unavailable_pct: pos_integer(),
-          per_region: boolean(),
-          order: :region_by_region | :any,
+          group_by: String.t() | nil,
+          order: :group_by_group | :any,
           halt_failures: {:count, pos_integer()} | {:pct, pos_integer()}
         }
+
+  @typedoc "A metadata selector: every key must match one of its values."
+  @type match :: %{String.t() => [String.t()]}
 
   @doc "Is this the JSON shape of a valid policy (`nil`, absent, is valid)?"
   @spec valid?(term()) :: boolean()
@@ -83,25 +100,51 @@ defmodule Hotcode.Spread.Policy do
   defp canary?(nil), do: true
   defp canary?(n) when is_integer(n), do: count?(n)
 
-  defp canary?([_ | _] = regions),
-    do:
-      length(regions) <= 50 and
-        Enum.all?(regions, &(is_binary(&1) and byte_size(&1) in 1..64))
+  defp canary?(%{"match" => match} = c),
+    do: known_keys?(c, @canary_keys) and selector?(match) and opt_count?(c["count"])
 
   defp canary?(_), do: false
+
+  @doc "Is this a valid metadata selector (`%{key => value | [value]}`, at least one key)?"
+  @spec selector?(term()) :: boolean()
+  def selector?(%{} = m) when map_size(m) in 1..@max_match_keys,
+    do: Enum.all?(m, fn {k, v} -> key?(k) and match_values?(v) end)
+
+  def selector?(_), do: false
+
+  defp match_values?(v) when is_binary(v), do: label?(v)
+
+  defp match_values?([_ | _] = vs),
+    do: length(vs) <= @max_match_values and Enum.all?(vs, &label?/1)
+
+  defp match_values?(_), do: false
+
+  @doc "Is this a metadata label (a key or a value): a string of 1 to 64 bytes?"
+  @spec label?(term()) :: boolean()
+  def label?(x), do: is_binary(x) and byte_size(x) in 1..64
+
+  @doc """
+  Is this a valid metadata key? A label of 1 to 64 bytes without `[` or `]`: a selector travels
+  as `canary_match[KEY][]=VALUE` in a query string, and a bracket in KEY would change how the
+  server parses it.
+  """
+  @spec key?(term()) :: boolean()
+  def key?(x), do: label?(x) and not String.contains?(x, ["[", "]"])
 
   defp spread?(nil), do: true
 
   defp spread?(%{} = s) do
     known_keys?(s, @spread_keys) and
       Enum.all?(~w(fanout push_after_attempts max_unavailable_pct), &opt_in?(s[&1], 1..100)) and
-      opt_boolean?(s["per_region"]) and order?(s["order"])
+      (is_nil(s["group_by"]) or key?(s["group_by"])) and order?(s["order"], s["group_by"])
   end
 
   defp spread?(_), do: false
 
-  defp order?(nil), do: true
-  defp order?(order), do: Map.has_key?(@orders, order)
+  # an order orders groups: without `group_by` there is nothing to order, and a statement that
+  # says something with no effect is refused
+  defp order?(nil, _group_by), do: true
+  defp order?(order, group_by), do: group_by != nil and Map.has_key?(@orders, order)
 
   defp halt?(nil), do: true
   defp halt?(n) when is_integer(n), do: n >= 1 and n <= 100_000
@@ -136,25 +179,44 @@ defmodule Hotcode.Spread.Policy do
       fanout: s["fanout"] || 4,
       push_after_attempts: s["push_after_attempts"] || 3,
       max_unavailable_pct: s["max_unavailable_pct"] || 10,
-      per_region: s["per_region"] != false,
-      order: Map.get(@orders, s["order"] || "region_by_region"),
+      group_by: s["group_by"],
+      order: Map.get(@orders, s["order"] || default_order(s["group_by"])),
       halt_failures: normalize_halt(p["halt_failures"])
     }
   end
 
+  defp default_order(nil), do: "any"
+  defp default_order(_group_by), do: "group_by_group"
+
   defp normalize_canary(nil), do: {:count, 1}
   defp normalize_canary(n) when is_integer(n), do: {:count, n}
-  defp normalize_canary(regions), do: {:regions, regions}
+
+  defp normalize_canary(%{"match" => match} = c),
+    do: {:match, normalize_match(match), c["count"] || :all}
+
+  @doc "A valid selector with every value as a list."
+  @spec normalize_match(map()) :: match()
+  def normalize_match(match), do: Map.new(match, fn {k, v} -> {k, List.wrap(v)} end)
+
+  @doc "Does `metadata` (a node's, `%{String.t() => String.t()}`) match the selector?"
+  @spec matches?(match(), map() | nil) :: boolean()
+  def matches?(match, metadata) do
+    meta = metadata || %{}
+    Enum.all?(match, fn {k, vs} -> Map.get(meta, k) in vs end)
+  end
 
   defp normalize_halt(nil), do: {:count, 1}
   defp normalize_halt(n) when is_integer(n), do: {:count, n}
   defp normalize_halt(pct), do: parse_pct(pct)
 
   @doc """
-  The JSON field for `Hotcode.Envelope.build/2` from options: `canary:` (count or region list),
+  The JSON field for `Hotcode.Envelope.build/2` from options: `canary:` (a count),
+  `canary_match:` (a selector, `%{"tier" => "canary"}`; with `canary:` it is the count among the
+  matching nodes),
   `min_canaries:`, `soak_ms:`, `deadline_ms:`, `success:`, `require_promote:`, `fanout:`,
   `push_after_attempts:`,
-  `max_unavailable_pct:`, `per_region:`, `order:` (`:region_by_region | :any`), `halt_failures:`
+  `max_unavailable_pct:`, `group_by:` (a metadata key), `order:` (`:group_by_group | :any`),
+  `halt_failures:`
   (count or `"5%"`). Only what is given is written. Raises `ArgumentError` on an invalid policy.
   """
   @spec field(keyword() | map() | nil) :: map() | nil
@@ -168,14 +230,14 @@ defmodule Hotcode.Spread.Policy do
         "fanout" => o[:fanout],
         "push_after_attempts" => o[:push_after_attempts],
         "max_unavailable_pct" => o[:max_unavailable_pct],
-        "per_region" => o[:per_region],
+        "group_by" => o[:group_by],
         "order" => o[:order] && to_string(o[:order])
       }
       |> compact()
 
     policy =
       %{
-        "canary" => o[:canary],
+        "canary" => canary_field(o[:canary], o[:canary_match]),
         "min_canaries" => o[:min_canaries],
         "soak_ms" => o[:soak_ms],
         "deadline_ms" => o[:deadline_ms],
@@ -188,6 +250,9 @@ defmodule Hotcode.Spread.Policy do
 
     if valid?(policy), do: policy, else: raise(ArgumentError, "invalid rollout policy")
   end
+
+  defp canary_field(count, nil), do: count
+  defp canary_field(count, match), do: compact(%{"match" => match, "count" => count})
 
   defp compact(map), do: map |> Enum.reject(fn {_, v} -> is_nil(v) end) |> Map.new()
 
@@ -224,7 +289,8 @@ defmodule Hotcode.Spread.Policy do
     canary =
       case p.canary do
         {:count, n} -> "#{n} canary node(s)"
-        {:regions, rs} -> "canaries in #{Enum.join(rs, ", ")}"
+        {:match, m, :all} -> "every node with #{describe_match(m)}"
+        {:match, m, n} -> "#{n} canary node(s) with #{describe_match(m)}"
       end
 
     promote =
@@ -238,8 +304,7 @@ defmodule Hotcode.Spread.Policy do
         {:pct, n} -> "#{n}% of the nodes failed"
       end
 
-    order = if p.order == :any, do: "all regions at once", else: "region by region"
-    scope = if p.per_region, do: "of a region", else: "of the cluster"
+    {order, scope} = group_text(p)
 
     [
       "ROLLOUT:     the nodes spread this release among themselves",
@@ -251,6 +316,13 @@ defmodule Hotcode.Spread.Policy do
       "  halts at:  #{halt}"
     ]
   end
+
+  defp group_text(%{group_by: nil}), do: {"the whole cluster at once", "of the cluster"}
+  defp group_text(%{group_by: k, order: :any}), do: {"all #{k} groups at once", "of a #{k} group"}
+  defp group_text(%{group_by: k}), do: {"one #{k} group after the other", "of a #{k} group"}
+
+  defp describe_match(m),
+    do: m |> Enum.sort() |> Enum.map_join(" and ", fn {k, vs} -> "#{k}=#{Enum.join(vs, "|")}" end)
 
   defp secs(ms) when rem(ms, 1000) == 0, do: "#{div(ms, 1000)} s"
   defp secs(ms), do: "#{ms} ms"

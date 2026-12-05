@@ -109,7 +109,7 @@ defmodule Hotcode.Client do
 
   @doc """
   Sends a signed envelope to be rolled out. Options: `scope: :local | :canary` (with `:canary`,
-  `:canary_region`), and `wait_for_old_code: ms` (see `Hotcode.Drain`).
+  `:canary_match`, a metadata selector), and `wait_for_old_code: ms` (see `Hotcode.Drain`).
   """
   def deploy(client, envelope, opts \\ [])
 
@@ -122,7 +122,7 @@ defmodule Hotcode.Client do
       |> rpc(
         Hotcode.Rollout,
         :deploy_cluster,
-        [envelope, Keyword.take(opts, [:scope, :canary, :canary_region, :wait_for_old_code])],
+        [envelope, Keyword.take(opts, [:scope, :canary, :canary_match, :wait_for_old_code])],
         @roll_ms
       )
       |> unwrap()
@@ -159,7 +159,7 @@ defmodule Hotcode.Client do
         @roll_ms
       )
 
-  # `?scope=local`, `?scope=canary&canary=N&canary_region=R`, and `wait_for_old_code=MS` with any
+  # `?scope=local`, `?scope=canary&canary=N&canary_match[KEY][]=VALUE`, and `wait_for_old_code=MS` with any
   # of them. The query is part of what the request signs.
   defp query(opts) do
     params = scope_params(opts[:scope], opts) ++ [wait_for_old_code: opts[:wait_for_old_code]]
@@ -169,9 +169,15 @@ defmodule Hotcode.Client do
   defp scope_params(:local, _opts), do: [scope: "local"]
 
   defp scope_params(:canary, opts),
-    do: [scope: "canary", canary: opts[:canary], canary_region: opts[:canary_region]]
+    do: [scope: "canary", canary: opts[:canary]] ++ match_params(opts[:canary_match])
 
   defp scope_params(_scope, _opts), do: []
+
+  defp match_params(nil), do: []
+
+  defp match_params(match) do
+    for {k, vs} <- Enum.sort(match), v <- List.wrap(vs), do: {"canary_match[#{k}][]", v}
+  end
 
   defp query_string([]), do: ""
   defp query_string(params), do: "?" <> URI.encode_query(params)

@@ -12,12 +12,15 @@ defmodule Hotcode.Fleet do
        (so running the same command again resumes where it stopped). A target that refuses the
        plan or cannot be reached counts as a failure: more than `max_failures` and nothing is
        deployed anywhere.
-    2. **canaries**: the first `canary` targets (default 1) are deployed, then checked: the node's
+    2. **canaries**: the first `canary` targets (default 1) are deployed, or with `canary_match`
+       the targets whose metadata matches (all of them, or the first `canary` when it is given),
+       then checked: the node's
        own status must list the release and be accepting, and the health URL (if any) must
        answer 2xx within `health_timeout_ms`. Then `soak_ms` passes and the canaries are checked
        again. Any canary failure halts the push, whatever `max_failures` says.
-    3. **the rest**, region by region (the order of first appearance, or `region_order`), at most
-       `max_parallel` at a time; a region is finished before the next starts. Each target is
+    3. **the rest**, at most `max_parallel` at a time; with `group_by` (a metadata key) group by
+       group (the order of first appearance, or `group_order`), a group finished before the next
+       starts. Each target is
        checked as the canaries were. When the failures exceed `max_failures`, no new target is
        started.
     4. **on a halt**, every target this run changed is rolled back, newest first, with a signed
@@ -35,16 +38,20 @@ defmodule Hotcode.Fleet do
   alias Hotcode.Fleet.Target
 
   defmodule Target do
-    @moduledoc "One node of a fleet: its URL, an optional region, an optional health URL."
+    @moduledoc "One node of a fleet: its URL, free-form metadata, an optional health URL."
     @enforce_keys [:url]
-    defstruct [:url, region: nil, health: nil]
+    defstruct [:url, metadata: %{}, health: nil]
 
-    @type t :: %__MODULE__{url: String.t(), region: String.t() | nil, health: String.t() | nil}
+    @type t :: %__MODULE__{
+            url: String.t(),
+            metadata: %{String.t() => String.t()},
+            health: String.t() | nil
+          }
   end
 
   @type result :: %{
           target: String.t(),
-          region: String.t() | nil,
+          metadata: %{String.t() => String.t()},
           phase: :survey | :canary | :fleet,
           status:
             :deployed
@@ -65,10 +72,12 @@ defmodule Hotcode.Fleet do
   Reads a target list: one target per line, `#` starts a comment, blank lines are skipped.
 
       https://10.0.0.5:4747
-      https://10.0.0.6:4747=eu-west            # region after `=`
+      https://10.0.0.6:4747 region=eu-west tier=canary
       https://10.0.1.7:4747 region=us-east health=https://10.0.1.7/healthz
 
-  A target is an `http://` or `https://` URL of a node's Hotcode endpoint. Returns
+  A target is an `http://` or `https://` URL of a node's Hotcode endpoint, then any number of
+  `key=value` metadata pairs (free-form: `canary_match` and `group_by` use them), and `health=URL`,
+  the one reserved key. Keys and values are 1 to 64 bytes. Returns
   `{:ok, [Target]}` or `{:error, message}` naming the line.
   """
   @spec parse_targets(String.t()) :: {:ok, [Target.t()]} | {:error, String.t()}
@@ -92,31 +101,51 @@ defmodule Hotcode.Fleet do
   defp add_target({:ok, t}, _n, acc), do: {:cont, {:ok, [t | acc]}}
   defp add_target({:error, why}, n, _acc), do: {:halt, {:error, "line #{n}: #{why}"}}
 
-  @doc "A target from one `URL[=REGION]` argument (`--target`)."
+  @doc "A target from one `URL [key=value ...]` argument (`--target`)."
   @spec parse_target(String.t()) :: {:ok, Target.t()} | {:error, String.t()}
   def parse_target(text), do: parse_line(String.split(text))
 
+  # `URL=VALUE` is not a target: metadata comes after the URL, as `key=value` fields
   defp parse_line([first | extras]) do
-    {url, region} =
-      case String.split(first, "=", parts: 2) do
-        [url, region] when region != "" -> {url, region}
-        [url | _] -> {url, nil}
-      end
+    url = String.trim_trailing(first, "/")
 
-    url = String.trim_trailing(url, "/")
-
-    with :ok <- check_url(url) do
-      Enum.reduce_while(extras, {:ok, %Target{url: url, region: region}}, &parse_field/2)
+    with :ok <- check_url(url),
+         :ok <- no_equals(url) do
+      Enum.reduce_while(extras, {:ok, %Target{url: url}}, &parse_field/2)
     end
   end
 
-  defp parse_field("region=" <> r, {:ok, t}) when r != "", do: {:cont, {:ok, %{t | region: r}}}
   defp parse_field("health=" <> h, {:ok, t}), do: h |> check_url() |> put_health(t, h)
 
-  defp parse_field(other, _),
-    do: {:halt, {:error, "unknown field #{inspect(other)} (expected region=R or health=URL)"}}
+  defp parse_field(field, {:ok, t}) do
+    case parse_pair(field) do
+      {:ok, k, v} ->
+        if Map.has_key?(t.metadata, k),
+          do: {:halt, {:error, "the key #{inspect(k)} is given twice"}},
+          else: {:cont, {:ok, %{t | metadata: Map.put(t.metadata, k, v)}}}
 
-  defp put_health(:ok, t, h), do: {:cont, {:ok, %{t | health: h}}}
+      :error ->
+        {:halt, {:error, "bad field #{inspect(field)} (expected key=value or health=URL)"}}
+    end
+  end
+
+  @doc """
+  One `key=value` pair, both 1 to 64 bytes and the key without `[` or `]`
+  (`Hotcode.Spread.Policy.key?/1`): `{:ok, key, value}` or `:error`.
+  """
+  @spec parse_pair(String.t()) :: {:ok, String.t(), String.t()} | :error
+  def parse_pair(text) do
+    case String.split(text, "=", parts: 2) do
+      [k, v] when byte_size(v) in 1..64 ->
+        if Hotcode.Spread.Policy.key?(k), do: {:ok, k, v}, else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp put_health(:ok, %{health: nil} = t, h), do: {:cont, {:ok, %{t | health: h}}}
+  defp put_health(:ok, _t, _h), do: {:halt, {:error, "health= is given twice"}}
   defp put_health(error, _t, _h), do: {:halt, error}
 
   defp check_url(url) do
@@ -124,6 +153,15 @@ defmodule Hotcode.Fleet do
       %URI{scheme: s, host: h} when s in ["http", "https"] and is_binary(h) and h != "" -> :ok
       _ -> {:error, "#{inspect(url)} is not an http(s) URL"}
     end
+  end
+
+  defp no_equals(url) do
+    if String.contains?(url, "="),
+      do:
+        {:error,
+         "#{inspect(url)}: put metadata after the URL as key=value fields " <>
+           "(a target list: separated by spaces; --target: by commas)"},
+      else: :ok
   end
 
   defp check_unique(targets) do
@@ -134,29 +172,38 @@ defmodule Hotcode.Fleet do
   end
 
   @doc """
-  Targets in the order they are deployed: grouped by region, the regions in `region_order`
-  first (in that order), then the others in the order they first appear. Targets without a
-  region form the group `nil`, placed where they first appear. Within a region the file's order
-  is kept.
+  Targets in the order they are deployed. Without `group_by`, the list's order. With it (a
+  metadata key), grouped by that key's value, the values in `group_order` first (in that order),
+  then the others in the order they first appear. Targets without the key form the group `nil`,
+  placed where they first appear. Within a group the list's order is kept.
   """
-  @spec order([Target.t()], [String.t()]) :: [Target.t()]
-  def order(targets, region_order \\ []) do
-    seen = targets |> Enum.map(& &1.region) |> Enum.uniq()
-    regions = Enum.filter(region_order, &(&1 in seen)) ++ (seen -- region_order)
-    groups = Enum.group_by(targets, & &1.region)
-    Enum.flat_map(regions, &Map.get(groups, &1, []))
+  @spec order([Target.t()], String.t() | nil, [String.t()]) :: [Target.t()]
+  def order(targets, group_by, group_order \\ [])
+  def order(targets, nil, _group_order), do: targets
+
+  def order(targets, group_by, group_order) do
+    seen = targets |> Enum.map(&group_of(&1, group_by)) |> Enum.uniq()
+    values = Enum.filter(group_order, &(&1 in seen)) ++ (seen -- group_order)
+    groups = Enum.group_by(targets, &group_of(&1, group_by))
+    Enum.flat_map(values, &Map.get(groups, &1, []))
   end
+
+  defp group_of(_t, nil), do: nil
+  defp group_of(t, key), do: Map.get(t.metadata, key)
 
   @doc """
   Deploys `envelope` (signed) to `targets`. Options:
 
     * `:max_parallel` - targets in flight at once, default 1
     * `:canary` - targets deployed and checked first, default 1 (0: none)
+    * `:canary_match` - a metadata selector (`%{"tier" => "canary"}`, a value or a list of
+      values per key): the canaries are the matching targets, every one unless `:canary` is given
     * `:soak_ms` - wait after the canaries before checking them again, default 0
     * `:max_failures` - failures tolerated before halting, default 0 (canaries: always 0)
     * `:health_url` - checked after each deploy; `{host}` is replaced by the target's host
     * `:health_timeout_ms` - how long a health URL may take to answer 2xx, default 30 s
-    * `:region_order` - regions first, in this order
+    * `:group_by` - a metadata key: the targets are deployed group by group
+    * `:group_order` - with `:group_by`, these values first, in this order
     * `:rollback` - `{:keys, [private_key]}` (build and sign a rollback when needed),
       `{:envelope, binary}` (a pre-signed rollback), or `:none` (leave the done targets)
     * `:dry_run` - survey only
@@ -166,6 +213,8 @@ defmodule Hotcode.Fleet do
     * `:log` - `fn line -> ... end` for progress lines
     * `:sleep` - `fn ms -> ... end`, default `Process.sleep/1`
 
+  A `:canary_match` that no target matches is a usage error: nothing is surveyed or deployed.
+
   Returns `{:ok, report}` when no target failed and `{:error, kind, report}` otherwise, where
   `kind` is `:refused` or `:unreachable` when nothing was changed anywhere, else `:failed`. The
   report is `%{release:, status:, halted:, counts:, targets: [result]}`.
@@ -173,9 +222,34 @@ defmodule Hotcode.Fleet do
   @spec run(binary(), [Target.t()], keyword()) ::
           {:ok, map()} | {:error, :refused | :unreachable | :failed | :usage, map()}
   def run(envelope, targets, opts \\ []) do
-    case release(envelope) do
-      {:ok, rel} -> do_run(envelope, rel, targets, options(opts))
+    o = options(opts)
+
+    with {:ok, rel} <- release(envelope),
+         :ok <- canaries_exist(targets, o) do
+      do_run(envelope, rel, targets, o)
+    else
       {:error, why} -> {:error, :usage, %{message: why, targets: []}}
+    end
+  end
+
+  # a canary_match that is malformed, that no target has, or that comes with `canary: 0` would
+  # leave the push without the canaries it names: refused before the survey. (Matching targets
+  # that are all already on the release are fine: a rerun resumes, and says so.)
+  defp canaries_exist(_targets, %{canary_match: nil}), do: :ok
+
+  defp canaries_exist(targets, %{canary_match: match, canary: n}) do
+    cond do
+      not Hotcode.Spread.Policy.selector?(match) ->
+        {:error, "canary_match #{inspect(match)} is not a valid selector"}
+
+      n == 0 ->
+        {:error, "canary_match with canary 0 picks no canary"}
+
+      Enum.any?(targets, &Hotcode.Spread.Policy.matches?(match, &1.metadata)) ->
+        :ok
+
+      true ->
+        {:error, "no target matches canary_match #{inspect(match)}"}
     end
   end
 
@@ -195,12 +269,15 @@ defmodule Hotcode.Fleet do
   defp options(opts) do
     %{
       max_parallel: max(Keyword.get(opts, :max_parallel, 1), 1),
-      canary: max(Keyword.get(opts, :canary, 1), 0),
+      canary: opts |> Keyword.get(:canary) |> canary_count(opts[:canary_match]),
+      canary_match:
+        opts[:canary_match] && Hotcode.Spread.Policy.normalize_match(opts[:canary_match]),
       soak_ms: Keyword.get(opts, :soak_ms, 0),
       max_failures: max(Keyword.get(opts, :max_failures, 0), 0),
       health_url: opts[:health_url],
       health_timeout_ms: Keyword.get(opts, :health_timeout_ms, 30_000),
-      region_order: Keyword.get(opts, :region_order, []),
+      group_by: opts[:group_by],
+      group_order: Keyword.get(opts, :group_order, []),
       rollback: Keyword.get(opts, :rollback, :none),
       dry_run: Keyword.get(opts, :dry_run, false),
       transport: Keyword.get(opts, :transport, Hotcode.Fleet.HTTP),
@@ -213,8 +290,12 @@ defmodule Hotcode.Fleet do
     }
   end
 
+  defp canary_count(nil, nil), do: 1
+  defp canary_count(nil, _match), do: :all
+  defp canary_count(n, _match), do: max(n, 0)
+
   defp do_run(envelope, rel, targets, o) do
-    ordered = order(targets, o.region_order)
+    ordered = order(targets, o.group_by, o.group_order)
     o.log.("release #{rel.version}: #{length(ordered)} target(s)")
 
     {surveyed, []} =
@@ -236,10 +317,23 @@ defmodule Hotcode.Fleet do
         finish(rel, surveyed, nil, o)
 
       true ->
-        {canaries, rest} = Enum.split(pending, o.canary)
+        {canaries, rest} = split_canaries(pending, o)
+
+        if canaries == [] and o.canary_match,
+          do: o.log.("no matching target is pending: the rest deploys without a canary phase")
+
         surveyed = Enum.reject(surveyed, &(&1.status == :planned))
         deploy_phases(envelope, rel, canaries, rest, surveyed, o)
     end
+  end
+
+  # the first `canary` targets, or the matching ones (all, or the first `canary` of them)
+  defp split_canaries(pending, %{canary_match: nil, canary: n}), do: Enum.split(pending, n)
+
+  defp split_canaries(pending, %{canary_match: match, canary: n}) do
+    matching = Enum.filter(pending, &Hotcode.Spread.Policy.matches?(match, &1.metadata))
+    canaries = if n == :all, do: matching, else: Enum.take(matching, n)
+    {canaries, pending -- canaries}
   end
 
   defp deploy_phases(envelope, rel, canaries, rest, surveyed, o) do
@@ -285,7 +379,7 @@ defmodule Hotcode.Fleet do
   end
 
   defp fleet(envelope, rel, rest, done, o) do
-    groups = Enum.chunk_by(rest, & &1.region)
+    groups = Enum.chunk_by(rest, &group_of(&1, o.group_by))
     tolerated = o.max_failures
 
     {results, halted?} =
@@ -296,7 +390,7 @@ defmodule Hotcode.Fleet do
       else: finish(rel, results, nil, o)
   end
 
-  # a region after the halt: nothing of it starts
+  # a group after the halt: nothing of it starts
   defp deploy_group(group, {acc, true}, _envelope, _rel, _o),
     do: {acc ++ Enum.map(group, &not_started(&1, :fleet)), true}
 
@@ -315,7 +409,7 @@ defmodule Hotcode.Fleet do
 
   @doc """
   The status of every target, `max_parallel` (default 8) at a time:
-  `[%{target:, region:, version:, history:, accepting:, error:}]`, in the targets' order.
+  `[%{target:, metadata:, version:, history:, accepting:, error:}]`, in the targets' order.
   Options: `:max_parallel`, `:transport`, `:ctx` as for `run/3`.
   """
   @spec status([Target.t()], keyword()) :: [map()]
@@ -336,7 +430,7 @@ defmodule Hotcode.Fleet do
   end
 
   defp target_status(t, transport, ctx) do
-    base = %{target: t.url, region: t.region}
+    base = %{target: t.url, metadata: t.metadata}
 
     case transport.status(t, ctx) do
       {:ok, st} -> Map.merge(base, Map.take(st, [:version, :history, :accepting]))
@@ -550,7 +644,7 @@ defmodule Hotcode.Fleet do
     %{
       t: t,
       target: t.url,
-      region: t.region,
+      metadata: t.metadata,
       phase: phase,
       status: status,
       kind: nil,

@@ -177,10 +177,12 @@ defmodule Hotcode.HardeningBuildTest do
       assert t.url == "https://clean.example:4747"
     end
 
-    test "one --target value is one target: a newline or a space is refused" do
+    test "one --target value is one target: a newline, a space or health= is refused" do
       for value <- [
             "https://a.example:4747\nhttps://b.example:4747",
             "https://a.example:4747 health=http://169.254.169.254/x",
+            "https://a.example:4747,health=http://169.254.169.254/x",
+            "https://a.example:4747,region",
             "https://a.example:4747\t",
             "https://a.example:4747\r"
           ] do
@@ -188,8 +190,39 @@ defmodule Hotcode.HardeningBuildTest do
         assert err =~ "--target"
       end
 
-      assert [%{url: "https://a.example:4747", region: "eu"}] =
-               Push.targets!(target: "https://a.example:4747=eu")
+      assert [%{url: "https://a.example:4747", metadata: %{"region" => "eu", "tier" => "canary"}}] =
+               Push.targets!(target: "https://a.example:4747,region=eu,tier=canary")
+    end
+
+    test "--canary-match: KEY=VALUE pairs, a repeated key matching any of its values" do
+      assert [scope: :canary, canary_match: %{"tier" => ["canary", "edge"], "zone" => ["b"]}] =
+               Push.scope_opts(
+                 canary_match: "tier=canary",
+                 canary_match: "zone=b",
+                 canary_match: "tier=edge",
+                 canary_match: "tier=canary"
+               )
+
+      assert [scope: :canary, canary: 2, canary_match: %{"zone" => ["b"]}] =
+               Push.scope_opts(canary: 2, canary_match: "zone=b")
+
+      for bad <- ["tier", "=edge", "tier=", String.duplicate("k", 65) <> "=v"] do
+        assert {2, err} = cli_exit(fn -> Push.scope_opts(canary_match: bad) end)
+        assert err =~ "--canary-match"
+      end
+
+      assert {2, err} = cli_exit(fn -> Push.scope_opts(local: true, canary_match: "a=b") end)
+      assert err =~ "exclude each other"
+    end
+
+    test "--group-order needs --group-by; the fleet flags need a target list" do
+      assert {2, err} = cli_exit(fn -> Push.fleet("envelope", group_order: "eu,us") end)
+      assert err =~ "--group-order goes with --group-by"
+
+      assert {2, err} =
+               cli_exit(fn -> Push.run(["p.hcp", "https://a:4747", "--group-by", "zone"]) end)
+
+      assert err =~ "--group-by"
     end
 
     test "--rollback-file is checked before anything is deployed" do

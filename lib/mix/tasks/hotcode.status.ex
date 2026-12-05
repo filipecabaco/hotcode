@@ -6,7 +6,7 @@ defmodule Mix.Tasks.Hotcode.Status do
 
   `--spread` shows, instead of every node's history, the spread of a release as that one node
   sees the cluster (`Hotcode.Spread.status/0`, one call however large the cluster): its phase,
-  the count of nodes per role and per region, the canaries' health, failures, whether it halted,
+  the count of nodes per role (and per group, when the policy has `group_by`), the canaries' health, failures, whether it halted,
   and a rough time left.
 
   With a target list (as for `mix hotcode.push --targets`, see `Hotcode.Fleet`), each node of a
@@ -55,9 +55,7 @@ defmodule Mix.Tasks.Hotcode.Status do
     s = &Hotcode.CLI.safe/1
 
     for r <- results do
-      Hotcode.CLI.say(
-        "#{r.target}#{if r.region, do: " [#{s.(r.region)}]", else: ""}  #{status_line(r, s)}"
-      )
+      Hotcode.CLI.say("#{r.target}#{metadata_text(r[:metadata], s)}  #{status_line(r, s)}")
     end
 
     case for(%{error: _} = r <- results, do: r.target) do
@@ -101,8 +99,13 @@ defmodule Mix.Tasks.Hotcode.Status do
     end
   end
 
-  @doc false
+  defp metadata_text(meta, _s) when meta in [nil, %{}], do: ""
+
+  defp metadata_text(meta, s),
+    do: " [" <> Enum.map_join(Enum.sort(meta), " ", fn {k, v} -> s.("#{k}=#{v}") end) <> "]"
+
   # One paragraph for a person. HTTP answers with string keys, distribution with atoms.
+  @doc false
   def summary(st) do
     s = &Hotcode.CLI.safe/1
     head = "spread: " <> s.(get(st, :phase)) <> release_text(get(st, :release), s)
@@ -112,13 +115,13 @@ defmodule Mix.Tasks.Hotcode.Status do
         s.(get(st, :up)) <>
         " up of " <> s.(get(st, :known)) <> "; roles: " <> s.(inspect(get(st, :counts)))
 
-    regions =
-      for {region, counts} <- get(st, :regions) || %{},
-          do: "  " <> s.(region) <> ": " <> s.(inspect(counts))
+    groups =
+      for {group, counts} <- get(st, :groups) || %{},
+          do: "  " <> s.(group) <> ": " <> s.(inspect(counts))
 
     halted = halted_lines(get(st, :halted), s)
     eta = eta_lines(get(st, :eta_ms))
-    Enum.join([head, nodes] ++ regions ++ halted ++ eta, "\n")
+    Enum.join([head, nodes] ++ groups ++ halted ++ eta, "\n")
   end
 
   defp release_text(rel, _s) when rel in [nil, false], do: ""

@@ -232,7 +232,7 @@ if Code.ensure_loaded?(Plug.Router) do
     defp scope_opts(q) do
       case q["scope"] do
         "local" -> [scope: :local]
-        "canary" -> [scope: :canary] ++ canary_count(q["canary"]) ++ canary_region(q)
+        "canary" -> [scope: :canary] ++ canary_count(q["canary"]) ++ canary_match(q)
         _ -> [scope: :cluster]
       end
     end
@@ -244,10 +244,10 @@ if Code.ensure_loaded?(Plug.Router) do
       end
     end
 
-    defp canary_region(%{"canary_region" => region}) when is_binary(region),
-      do: [canary_region: region]
-
-    defp canary_region(_q), do: []
+    # `canary_match[key][]=value`, decoded by Plug into `%{key => [value]}`. Passed on as it came:
+    # `Hotcode.Rollout` refuses a malformed one rather than fall back to the policy's canaries
+    defp canary_match(%{"canary_match" => match}), do: [canary_match: match]
+    defp canary_match(_q), do: []
 
     defp json(conn, status, data) do
       conn

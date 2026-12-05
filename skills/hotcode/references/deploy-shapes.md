@@ -29,9 +29,9 @@ Four questions decide every shape. Ask the human each one; do not guess.
 | Desktop app (Tauri sidecar, Burrito, ampoule single binary) | not a fit | nothing | no operator to push to a user's machine; no pull flow in Hotcode; packed runtimes untested |
 | CLI, escript, Mix task, library | not a fit | nothing | no long-running node |
 | One node | good | `mix hotcode.deploy TARGET`, `--dry-run`, `rollback` | nothing extra |
-| Independent nodes (no distribution) | good | `hotcode push patch.hcp --targets FILE`: survey, canary, soak, bounded parallelism, region order, health checks, signed undo of the nodes done, resume | no `applied?/1` gate, no convergence or deadman between nodes |
-| Erlang cluster, one region, up to tens of nodes | good | serial roll with a health check after each node and automatic undo; `convergence: [mode: :report or :converge]`; deadman with `:auto` | messages between nodes must work across two releases |
-| Erlang cluster across regions, hundreds of nodes | good, more setup | canaries then `mode: :spread` with a signed rollout policy, per region caps, `members_backend: :syn` | the mixed-version window lasts the whole spread; envelope TTL must cover it |
+| Independent nodes (no distribution) | good | `hotcode push patch.hcp --targets FILE`: survey, canary, soak, bounded parallelism, optional order by a metadata key, health checks, signed undo of the nodes done, resume | no `applied?/1` gate, no convergence or deadman between nodes |
+| Erlang cluster, up to tens of nodes | good | serial roll with a health check after each node and automatic undo; `convergence: [mode: :report or :converge]`; deadman with `:auto` | messages between nodes must work across two releases |
+| Erlang cluster, hundreds of nodes | good, more setup | canaries then `mode: :spread` with a signed rollout policy, optional per-group caps (`group_by` a node metadata key), `members_backend: :syn` | the mixed-version window lasts the whole spread; envelope TTL must cover it |
 
 ## Mix release + systemd on VMs
 
@@ -125,10 +125,10 @@ a small LiveView app ran with `auto_stop_machines` and `min_machines_running = 0
    the code it replaces). `hotcode sign` (twice for `threshold: 2`).
 2. `hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY --canary 1 --soak 5m
    --max-parallel 4 --health-url "https://{host}/healthz" --json`. `targets.txt` has one
-   `https://host:4747[=REGION]` per line; `--targets-cmd CMD` reads it from a command (ECS tasks,
+   `https://host:4747 [key=value ...]` per line (free-form metadata); `--targets-cmd CMD` reads it from a command (ECS tasks,
    Fly machines), `--target URL` from the command line.
 3. It surveys every node (status and dry run; a node already on the release is skipped, so a
-   rerun resumes), deploys the canaries, soaks, then the rest region by region, checks each
+   rerun resumes), deploys the canaries, soaks, then the rest (group by group with `--group-by`), checks each
    node's status and the health URL, and on more than `--max-failures` failures halts and rolls
    back the nodes it changed with a rollback signed by the same keys (or `--rollback-file` for a
    pre-signed one when one key is below the threshold).
@@ -143,17 +143,18 @@ capability your nodes already exchange. Details: `docs/guides/ci.md#a-fleet-that
 
 ## Erlang clusters
 
-* Up to tens of nodes in one region: `mix hotcode.deploy TARGET` rolls node by node, preflight
+* Up to tens of nodes: `mix hotcode.deploy TARGET` rolls node by node, preflight
   on every node first, health check after each, undo on failure. One roll at a time
   (`:roll_in_progress`). Add `expected_nodes` so a partition closes the `applied?/1` gate.
 * Keep the cluster from drifting: `convergence: [mode: :converge]` (needs `store_dir` on the
   sources); `:auto` adds the deadman for releases signed with `--auto-rollback-after`.
-* Large or multi-region: `convergence: [mode: :spread]` on every node, the same
-  `members_backend` everywhere (`:syn` needs `{:syn, "~> 3.3"}`), `region:` as a string or MFA,
+* Large: `convergence: [mode: :spread]` on every node, the same
+  `members_backend` everywhere (`:syn` needs `{:syn, "~> 3.3"}`), `metadata:` as a map or MFA
+  (free-form labels; the policy may match canaries on them and group the spread by one key),
   `canary: true` on chosen nodes, a `canary_check`. The signers add `--rollout-*` flags; the
   operator pushes to the canaries only (`hotcode push r.hcp TARGET --canary 2`) and waits
   (`hotcode wait`). Size `--ttl-minutes` to the canary deadline plus the spread. Verify that every
-  module named in your config exists (`region:` and `canary_check:` MFAs).
+  module named in your config exists (`metadata:` and `canary_check:` MFAs).
 * A multi-region Phoenix service with libcluster, `:syn` and `gen_rpc` is the target shape for
   spread. Its data plane (`gen_rpc`, `:erpc`) carries MFA calls between releases: list them and
   plan expand/contract.

@@ -1,6 +1,7 @@
 defmodule Hotcode.SpreadSimTest do
   @moduledoc """
-  The spread at the size it is meant for, SIMULATED: 200 nodes in 5 regions, no BEAMs. Every
+  The spread at the size it is meant for, SIMULATED: 200 nodes in 5 groups (metadata
+  `"region"`, the key the policy groups by), no BEAMs. Every
   decision is the real one (`Hotcode.Spread.Plan.decide/4`); the clock, the view's delay, the
   transport, the locks and the loader are the simulation's (see `Hotcode.SpreadSim`). What these
   tests show is that the rules converge, keep the caps, halt, and spread the work; that a real
@@ -17,7 +18,7 @@ defmodule Hotcode.SpreadSimTest do
     "soak_ms" => 30_000,
     "success" => 0.99,
     "halt_failures" => 3,
-    "spread" => %{"fanout" => 4, "max_unavailable_pct" => 10}
+    "spread" => %{"fanout" => 4, "max_unavailable_pct" => 10, "group_by" => "region"}
   }
 
   # nodes whose health check fails after the deploy: n007, n012, n017, n022 are all in r1
@@ -34,7 +35,7 @@ defmodule Hotcode.SpreadSimTest do
     |> Enum.max()
   end
 
-  describe "200 nodes, 5 regions, region by region (the default)" do
+  describe "200 nodes, 5 groups, group by group (the default with group_by)" do
     setup do
       %{r: SpreadSim.run(@policy)}
     end
@@ -50,13 +51,13 @@ defmodule Hotcode.SpreadSimTest do
       assert r.done_at < 400_000
     end
 
-    test "no region ever has more than max_unavailable_pct upgrading", %{r: r} do
+    test "no group ever has more than max_unavailable_pct upgrading", %{r: r} do
       # 10% of 40 nodes
       for {_region, max} <- r.max_upgrading, do: assert(max <= 4)
       assert map_size(r.max_upgrading) == 5
     end
 
-    test "regions go one after the other, the canaries' region first", %{r: r} do
+    test "groups go one after the other, the canaries' group first", %{r: r} do
       first_in =
         for {at, :infected, n} <- r.events, reduce: %{} do
           acc -> Map.put_new(acc, r.regions[n], at)
@@ -91,7 +92,7 @@ defmodule Hotcode.SpreadSimTest do
     end
   end
 
-  test "order: :any runs the regions in parallel, much sooner, with the same caps" do
+  test "order: :any runs the groups in parallel, much sooner, with the same caps" do
     rbr = SpreadSim.run(@policy)
     any = SpreadSim.run(put_in(@policy, ["spread", "order"], "any"))
 
@@ -102,14 +103,8 @@ defmodule Hotcode.SpreadSimTest do
     assert any.max.served <= 20
   end
 
-  test "a cluster-wide cap (per_region: false) holds across regions" do
-    policy =
-      put_in(@policy, ["spread"], %{
-        "fanout" => 4,
-        "max_unavailable_pct" => 5,
-        "per_region" => false,
-        "order" => "any"
-      })
+  test "without group_by, one cluster-wide cap holds across the groups" do
+    policy = put_in(@policy, ["spread"], %{"fanout" => 4, "max_unavailable_pct" => 5})
 
     r = SpreadSim.run(policy)
     assert r.outcome == :done

@@ -1,7 +1,7 @@
 defmodule Hotcode.FleetSimTest do
   @moduledoc """
   `Hotcode.Fleet` against a simulated fleet of up to 200 nodes (a fake transport): bounded
-  parallelism, the canary stop, the failure threshold, region order, resume and the undo. The
+  parallelism, the canary stop, the failure threshold, group order, resume and the undo. The
   same code against real nodes over HTTP is in `fleet_http_test.exs`.
   """
   use ExUnit.Case, async: true
@@ -130,11 +130,14 @@ defmodule Hotcode.FleetSimTest do
     {:ok, envelope: signed(:v2, %{"Elixir.Demo.Session" => nil})}
   end
 
+  # `regions`: each target's metadata "region", in turn (`nil`: none)
   defp fleet(n, regions \\ [nil]) do
     for i <- 1..n do
+      region = Enum.at(regions, rem(i - 1, length(regions)))
+
       %Target{
         url: "https://n#{i}.test:4747",
-        region: Enum.at(regions, rem(i - 1, length(regions)))
+        metadata: if(region, do: %{"region" => region}, else: %{})
       }
     end
   end
@@ -287,16 +290,21 @@ defmodule Hotcode.FleetSimTest do
     end
   end
 
-  describe "regions" do
-    test "deployed region by region, a region finished before the next starts",
+  describe "groups" do
+    test "with group_by, deployed group by group, a group finished before the next starts",
          %{envelope: env} do
       c = ctx()
       targets = fleet(30, ["eu", "us", "ap"])
 
       assert {:ok, _} =
-               run(env, targets, c, max_parallel: 4, canary: 1, region_order: ["us"])
+               run(env, targets, c,
+                 max_parallel: 4,
+                 canary: 1,
+                 group_by: "region",
+                 group_order: ["us"]
+               )
 
-      region = Map.new(targets, &{&1.url, &1.region})
+      region = Map.new(targets, &{&1.url, &1.metadata["region"]})
       events = Sim.events(c)
       starts = for {:deploy_start, u} <- events, do: region[u]
       # us first (the canary is the first us target), then eu, then ap: order of first appearance
@@ -317,6 +325,71 @@ defmodule Hotcode.FleetSimTest do
         )
 
       assert last_us_end < first_eu_start
+    end
+
+    test "without group_by, the list's order, whatever the metadata", %{envelope: env} do
+      c = ctx()
+      targets = fleet(6, ["eu", "us"])
+      assert {:ok, _} = run(env, targets, c, canary: 1)
+      assert for({:deploy_start, u} <- Sim.events(c), do: u) == Enum.map(targets, & &1.url)
+    end
+
+    test "a canary_match no target has is a usage error: nothing surveyed, nothing deployed",
+         %{envelope: env} do
+      c = ctx()
+      targets = fleet(4, ["eu", "us"])
+
+      assert {:error, :usage, %{message: msg}} =
+               run(env, targets, c, canary_match: %{"region" => "ap"})
+
+      assert msg =~ "no target matches"
+      assert Sim.events(c) == []
+
+      # --canary 0 asks for no canaries and a match asks for some: contradictory, refused
+      c = ctx()
+
+      assert {:error, :usage, %{message: msg}} =
+               run(env, targets, c, canary: 0, canary_match: %{"region" => "eu"})
+
+      assert msg =~ "canary 0"
+      assert Sim.events(c) == []
+
+      assert {:error, :usage, %{message: msg}} =
+               run(env, targets, ctx(), canary_match: %{"region" => ["eu", ""]})
+
+      assert msg =~ "not a valid selector"
+    end
+
+    test "matching canaries already on the release: a rerun goes on without them",
+         %{envelope: env} do
+      targets = fleet(4, ["eu", "us"])
+      eu = for t <- targets, t.metadata["region"] == "eu", into: %{}, do: {t.url, :already}
+
+      assert {:ok, report} = run(env, targets, ctx(eu), canary_match: %{"region" => "eu"})
+      assert report.counts == %{skipped: 2, deployed: 2}
+      assert for(r <- report.targets, r.phase == :canary, do: r) == []
+    end
+
+    test "canary_match picks the canaries by metadata: all of them, or the first N",
+         %{envelope: env} do
+      targets =
+        for {i, tier} <- [{1, "core"}, {2, "canary"}, {3, "core"}, {4, "canary"}, {5, "canary"}],
+            do: %Target{url: url(i), metadata: %{"tier" => tier}}
+
+      c = ctx()
+      assert {:ok, report} = run(env, targets, c, canary_match: %{"tier" => "canary"})
+      canaries = for r <- report.targets, r.phase == :canary, do: r.target
+      assert canaries == [url(2), url(4), url(5)]
+
+      c = ctx()
+
+      assert {:ok, report} =
+               run(env, targets, c, canary: 1, canary_match: %{"tier" => ["canary"]})
+
+      assert [url(2)] == for(r <- report.targets, r.phase == :canary, do: r.target)
+      # the canary first, then the rest in the list's order
+      assert for({:deploy_start, u} <- Sim.events(c), do: u) ==
+               [url(2), url(1), url(3), url(4), url(5)]
     end
   end
 
@@ -379,38 +452,50 @@ defmodule Hotcode.FleetSimTest do
   end
 
   describe "parse_targets/1" do
-    test "URL, URL=REGION, region= and health= fields, comments and blank lines" do
+    test "URL, key=value metadata and health= fields, comments and blank lines" do
       text = """
       # the fleet
       https://a:4747
-      https://b:4747=eu-west     # region after =
+      https://b:4747 region=eu-west tier=canary    # any keys
 
-      https://c:4747/ region=us health=https://c/healthz
+      https://c:4747/ zone=us-1 health=https://c/healthz
       """
 
       assert {:ok,
               [
-                %Target{url: "https://a:4747", region: nil},
-                %Target{url: "https://b:4747", region: "eu-west"},
-                %Target{url: "https://c:4747", region: "us", health: "https://c/healthz"}
+                %Target{url: "https://a:4747", metadata: %{}},
+                %Target{
+                  url: "https://b:4747",
+                  metadata: %{"region" => "eu-west", "tier" => "canary"}
+                },
+                %Target{
+                  url: "https://c:4747",
+                  metadata: %{"zone" => "us-1"},
+                  health: "https://c/healthz"
+                }
               ]} = Fleet.parse_targets(text)
     end
 
     test "bad lines are named" do
       assert {:error, "line 2: " <> _} = Fleet.parse_targets("https://a:1\napp@host\n")
-      assert {:error, "line 1: " <> _} = Fleet.parse_targets("https://a:1 colour=red")
+      assert {:error, "line 1: " <> _} = Fleet.parse_targets("https://a:1 colour")
+      assert {:error, "line 1: " <> _} = Fleet.parse_targets("https://a:1 =red")
+      assert {:error, "line 1: " <> _} = Fleet.parse_targets("https://a:1 colour=")
+      assert {:error, "line 1: " <> _} = Fleet.parse_targets("https://a:1=eu")
 
       assert {:error, "https://a:1 is listed twice"} =
                Fleet.parse_targets("https://a:1\nhttps://a:1")
     end
 
-    test "order/2: regions in region_order first, then by first appearance" do
+    test "order/3: grouped by a metadata key, group_order first, then by first appearance" do
       ts =
-        for {u, r} <- [a: "x", b: "y", c: "x", d: nil, e: "z"],
-            do: %Target{url: "#{u}", region: r}
+        for {u, z} <- [a: "x", b: "y", c: "x", d: nil, e: "z"],
+            do: %Target{url: "#{u}", metadata: if(z, do: %{"zone" => z}, else: %{})}
 
-      assert Enum.map(Fleet.order(ts), & &1.url) == ~w(a c b d e)
-      assert Enum.map(Fleet.order(ts, ["z", "y"]), & &1.url) == ~w(e b a c d)
+      assert Enum.map(Fleet.order(ts, nil), & &1.url) == ~w(a b c d e)
+      assert Enum.map(Fleet.order(ts, "zone"), & &1.url) == ~w(a c b d e)
+      assert Enum.map(Fleet.order(ts, "zone", ["z", "y"]), & &1.url) == ~w(e b a c d)
+      assert Enum.map(Fleet.order(ts, "other"), & &1.url) == ~w(a b c d e)
     end
   end
 

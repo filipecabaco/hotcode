@@ -53,8 +53,8 @@ fill this table for the project and show it to the human.
 | Desktop / CLI / library | not a fit | stop |
 | One node | good | `mix hotcode.deploy` |
 | Independent nodes (no Erlang distribution) | good | `hotcode push patch.hcp --targets FILE`: canary, soak, bounded parallelism, health checks, signed undo of the nodes done; no `applied?/1` gate |
-| Erlang cluster, one region, tens of nodes | good | serial roll with health checks and automatic undo |
-| Erlang cluster, many regions or hundreds of nodes | good, more setup | canaries then `mode: :spread` with a signed rollout policy |
+| Erlang cluster, tens of nodes | good | serial roll with health checks and automatic undo |
+| Erlang cluster, hundreds of nodes | good, more setup | canaries then `mode: :spread` with a signed rollout policy |
 
 Ask the human, and write down the answers:
 
@@ -66,7 +66,9 @@ Ask the human, and write down the answers:
    person, or two people), where private keys live (laptops, the CI secret store, never a server),
    where the node reads public keys from (an env var or secret read in `config/runtime.exs`).
 3. **store_dir**: which path survives a restart of the node, owned by the service user, mode 0700.
-4. **Fleet**: one node, independent nodes, or a cluster; regions; which node is the canary.
+4. **Fleet**: one node, independent nodes, or a cluster; which nodes are the canaries, and
+   whether the spread should be paced per group of nodes (by region, zone, tier: any label the
+   human wants, set as node `metadata`).
 
 Per-shape config and gaps: `references/deploy-shapes.md`.
 
@@ -176,7 +178,7 @@ config :hotcode,
   release, the safe default. OTP, Elixir and Hotcode are always refused.
 * `server`: loopback by default. Off loopback it needs `tls:`; plain HTTP is refused. Without
   `:bandit` loaded the server does not start (a warning is logged).
-* Cluster keys only if the nodes are connected: `expected_nodes`, `convergence`, `region`,
+* Cluster keys only if the nodes are connected: `expected_nodes`, `convergence`, `metadata`,
   `canary`, `canary_check`, `members_backend` (STEP 8).
 * Bandit WebSocket handlers holding your structs: `carriers: [Bandit.DelegatingHandler]`.
   Hosted behaviours: `hosts: [GenStage, :gen_event]` (a `gen_statem` host:
@@ -324,7 +326,8 @@ Details and full workflow files: `references/ci-recipes.md`.
   saved with the release (`mix hotcode.build --manifest manifest.json`; all nodes must run the
   same release), sign once, then `hotcode push patch.hcp --targets targets.txt --canary 1
   --soak 5m --max-parallel N --health-url ... --json`: it surveys every node, deploys the canary,
-  soaks, rolls the rest region by region, and on failure rolls back the nodes it changed (signed
+  soaks, rolls the rest (group by group with `--group-by KEY` over the targets' `key=value`
+  metadata), and on failure rolls back the nodes it changed (signed
   by the same keys, or `--rollback-file`). A rerun skips nodes already on the release. Use
   `--ttl-minutes` long enough for the whole fleet. `Hotcode.Cluster.applied?/1`, convergence,
   deadman and spread do not exist here: say so.
@@ -333,9 +336,11 @@ Details and full workflow files: `references/ci-recipes.md`.
   `expected_nodes`. `convergence: [mode: :report]` (default) reports drift; `:converge` pulls
   missing envelopes from peers (needs `store_dir`); `:auto` adds the deadman for releases built
   with `--auto-rollback-after`. `--local` deploys to one node as a canary.
-* **Large or multi-region cluster**: `convergence: [mode: :spread]` on every node, the same
-  `members_backend` everywhere, `region:`, `canary: true` on chosen nodes, a `canary_check`. Build
-  with `--rollout-canary`, `--rollout-soak`, `--rollout-max-unavailable`, `--rollout-halt-failures`
+* **Large cluster**: `convergence: [mode: :spread]` on every node, the same `members_backend`
+  everywhere, `metadata:` with whatever labels the human wants to select or group nodes by,
+  `canary: true` on chosen nodes, a `canary_check`. Build with `--rollout-canary` (and
+  `--rollout-canary-match KEY=VALUE` to pick canaries by metadata, `--rollout-group-by KEY` to
+  cap and order the spread per group), `--rollout-soak`, `--rollout-max-unavailable`, `--rollout-halt-failures`
   (and `--require-promote` for a signed go-ahead after the canaries pass), push with
   `--canary N`, then `hotcode wait`. Size `--ttl-minutes` to cover the whole spread.
 * **Mixed versions**: a change to anything nodes send each other takes three releases (readers;

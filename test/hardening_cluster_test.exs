@@ -83,7 +83,7 @@ defmodule Hotcode.HardeningClusterTest do
           else: %{version: "1", seq: 1, rollout: nil}
         ),
       required: [],
-      region: "r",
+      metadata: %{"region" => "r"},
       spread: meta
     }
   end
