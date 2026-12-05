@@ -1,0 +1,48 @@
+<div class="wrap docs">
+  <nav class="side-nav" aria-label="Documentation">
+    <%= @nav %>
+  </nav>
+
+  <main id="main" class="doc-main">
+    <details class="menu">
+      <summary>Documentation menu</summary>
+      <nav aria-label="Documentation, small screens">
+        <%= @nav %>
+      </nav>
+    </details>
+
+    <article class="prose">
+      <%= Site.Build.with_inline_toc(@page) %>
+    </article>
+
+    <footer class="doc-foot">
+      <%= if @edit_url do %>
+      <p><a href="<%= @edit_url %>">Edit this page on GitHub</a></p>
+      <% end %>
+      <%= if @sources != [] do %>
+      <p>Built from the source files:
+        <%= for {{path, url}, i} <- Enum.with_index(@sources) do %><%= if i > 0, do: ", " %><a href="<%= url %>"><code><%= path %></code></a><% end %>.
+      </p>
+      <% end %>
+      <nav class="pager" aria-label="Previous and next page">
+        <%= if @prev do %>
+        <a class="pager-prev" href="<%= @base %>docs/<%= @prev.slug %>/" rel="prev"><span>Previous</span><%= Site.Build.esc(@prev.label) %></a>
+        <% else %><span></span><% end %>
+        <%= if @next do %>
+        <a class="pager-next" href="<%= @base %>docs/<%= @next.slug %>/" rel="next"><span>Next</span><%= Site.Build.esc(@next.label) %></a>
+        <% end %>
+      </nav>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+    <%= if @page.toc != [] do %>
+    <p class="toc-title">On this page</p>
+    <ul>
+      <%= for item <- @page.toc do %>
+      <li class="toc-<%= item.level %>"><a href="#<%= item.id %>"><%= item.html %></a></li>
+      <% end %>
+    </ul>
+    <% end %>
+  </aside>
+</div>

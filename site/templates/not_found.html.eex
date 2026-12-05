@@ -1,0 +1,4 @@
+<main id="main" class="wrap prose not-found">
+  <h1>Page not found</h1>
+  <p>There is no page at this address. Try the <a href="<%= @base %>docs/">documentation index</a> or go back to the <a href="<%= @base %>">start page</a>.</p>
+</main>

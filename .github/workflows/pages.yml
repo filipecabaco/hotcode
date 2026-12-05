@@ -1,0 +1,86 @@
+name: Site
+
+# Builds the documentation site (site/build.exs) and, on main, publishes it to GitHub Pages.
+# Some pages are generated from source files, so those files are in the path filters too.
+
+on:
+  pull_request:
+    paths: &paths
+      - "site/**"
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "skills/**"
+      - "lib/hotcode/credo/**"
+      - "lib/hotcode/test.ex"
+      - "lib/hotcode/test/**"
+      - "lib/hotcode/analyzer.ex"
+      - "lib/hotcode/trust.ex"
+      - "lib/hotcode/guard.ex"
+      - "lib/hotcode/loader.ex"
+      - "lib/hotcode/shadow.ex"
+      - "lib/hotcode/health.ex"
+      - "lib/hotcode/rollout.ex"
+      - "lib/hotcode/cluster/members.ex"
+      - "lib/hotcode/cli/main.ex"
+      - "lib/mix/tasks/**"
+      - "test/credo/**"
+      - ".github/workflows/pages.yml"
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+          elixir-version: "1.19"
+          version-type: loose
+
+      # Mix.install compiles the site's dependencies once; the NIF download is cached too
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/mix/installs
+            ~/.cache/rustler_precompiled
+          key: site-${{ runner.os }}-${{ hashFiles('site/build.exs', 'site/lib/*.exs') }}
+          restore-keys: site-${{ runner.os }}-
+
+      - name: Build the site
+        run: elixir site/build.exs
+        env:
+          HOTCODE_SITE_BASE: /hotcode/
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/_out
+
+  deploy:
+    name: Deploy
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/configure-pages@v6
+
+      - id: deployment
+        uses: actions/deploy-pages@v5

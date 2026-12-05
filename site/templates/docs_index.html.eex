@@ -1,0 +1,29 @@
+<div class="wrap docs docs-index">
+  <nav class="side-nav" aria-label="Documentation">
+    <%= @nav %>
+  </nav>
+
+  <main id="main" class="doc-main">
+    <details class="menu">
+      <summary>Documentation menu</summary>
+      <nav aria-label="Documentation, small screens">
+        <%= @nav %>
+      </nav>
+    </details>
+
+    <article class="prose">
+      <h1>Documentation</h1>
+      <p>New here? Read <a href="<%= @base %>docs/getting-started/">Getting started</a>, then follow <a href="<%= @base %>docs/walkthrough/">one change, step by step</a>. Hotcode is experimental, so <a href="<%= @base %>docs/limits/">Limits</a> is worth reading before you decide.</p>
+
+      <%= for {group, pages} <- @groups do %>
+      <h2 id="<%= group |> String.downcase() |> String.replace(" ", "-") %>"><%= Site.Build.esc(group) %></h2>
+      <ul class="index-list">
+        <%= for page <- pages do %>
+        <li><a href="<%= @base %>docs/<%= page.slug %>/"><%= Site.Build.esc(page.label) %></a>
+          <%= if page.desc != "" do %><span><%= @desc.(page) %></span><% end %></li>
+        <% end %>
+      </ul>
+      <% end %>
+    </article>
+  </main>
+</div>

@@ -1,0 +1,189 @@
+<main id="main">
+  <section class="hero">
+    <div class="wrap">
+      <h1>Update a running Elixir app without restarting it.</h1>
+      <p class="lead">Hotcode sends only the code that changed to your live servers. Open connections stay open, and the data in memory stays where it is.</p>
+      <p class="actions">
+        <a class="btn" href="<%= @base %>docs/getting-started/">Get started</a>
+        <a class="btn btn-quiet" href="<%= @base %>docs/walkthrough/">See one change, step by step</a>
+      </p>
+      <p class="fine">Experimental. MIT licensed. Not on Hex yet.</p>
+    </div>
+  </section>
+
+  <section class="band" id="problem">
+    <div class="wrap split">
+      <h2>A deploy restarts your servers</h2>
+      <div class="copy">
+        <p>When you deploy a new version, each server stops and starts again. Everyone connected to it is dropped and has to reconnect. Everything the app held in memory is gone. Caches start empty. Sessions and counters start from zero.</p>
+        <p>Teams plan around this. They deploy at quiet hours, or they accept a burst of reconnects.</p>
+        <p>Erlang, the platform Elixir runs on, can already swap code inside a running system. But the upgrade files it needs are written by hand, and the standard release tools do not generate them.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="idea">
+    <div class="wrap split">
+      <h2>Change the code while the app keeps running</h2>
+      <div class="copy">
+        <p>Think of a shop with a queue at the till. A restart closes the shop, sends everyone home and opens again with the new price list. A hot upgrade hands the cashier the new price list while the queue keeps moving.</p>
+      </div>
+      <figure class="diagram">
+        <svg viewBox="0 0 400 190" role="img" aria-labelledby="d1-title d1-desc">
+          <title id="d1-title">A restart</title>
+          <desc id="d1-desc">Three connections run, then all stop together while the server is down and the memory is emptied. The connections start again afterwards and the memory is empty.</desc>
+          <text class="d-title" x="0" y="20">With a restart</text>
+          <text class="d-label" x="0" y="62">connections</text>
+          <text class="d-label" x="0" y="152">memory</text>
+          <rect class="d-gap"x="196" y="38" width="76" height="132" rx="4"/>
+          <text class="d-note" x="234" y="104" text-anchor="middle">server</text>
+          <text class="d-note" x="234" y="121" text-anchor="middle">down</text>
+          <g class="d-lines">
+            <line x1="100" y1="50" x2="196" y2="50"/><line x1="272" y1="50" x2="392" y2="50"/>
+            <line x1="100" y1="70" x2="196" y2="70"/><line x1="272" y1="70" x2="392" y2="70"/>
+            <line x1="100" y1="90" x2="196" y2="90"/><line x1="272" y1="90" x2="392" y2="90"/>
+          </g>
+          <rect class="d-mem" x="100" y="136" width="96" height="22" rx="3"/>
+          <rect class="d-mem-empty" x="272" y="136" width="120" height="22" rx="3"/>
+          <text class="d-note" x="332" y="177" text-anchor="middle">starts empty</text>
+        </svg>
+        <svg viewBox="0 0 400 190" role="img" aria-labelledby="d2-title d2-desc">
+          <title id="d2-title">A hot upgrade</title>
+          <desc id="d2-desc">Three connections run without a break. New code arrives at one point in time and the memory bar carries on unchanged.</desc>
+          <text class="d-title" x="0" y="20">With Hotcode</text>
+          <text class="d-label" x="0" y="62">connections</text>
+          <text class="d-label" x="0" y="152">memory</text>
+          <g class="d-lines">
+            <line x1="100" y1="50" x2="392" y2="50"/>
+            <line x1="100" y1="70" x2="392" y2="70"/>
+            <line x1="100" y1="90" x2="392" y2="90"/>
+          </g>
+          <line class="d-mark" x1="234" y1="36" x2="234" y2="116"/>
+          <text class="d-note d-accent" x="234" y="130" text-anchor="middle">new code</text>
+          <rect class="d-mem" x="100" y="136" width="292" height="22" rx="3"/>
+          <text class="d-note" x="246" y="177" text-anchor="middle">kept</text>
+        </svg>
+        <figcaption>Time runs left to right. Each line is a connected user.</figcaption>
+      </figure>
+      <div class="copy">
+        <p>Hotcode compares your new build with the code running on the server and sends only the modules that changed. The server loads them in one step. Processes keep running, and their data is converted to the new shape where it needs to be. Where a process has to be replaced, Hotcode hands its data and its connections to the new one.</p>
+        <p><a href="<%= @base %>docs/how-it-works/">How a deploy works, step by step</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="who">
+    <div class="wrap split">
+      <h2>Who it is for</h2>
+      <div class="copy two">
+        <div>
+          <h3>A good fit</h3>
+          <ul>
+            <li>Long-lived connections you do not want to drop: websockets, raw TCP, Phoenix Channels.</li>
+            <li>Data in processes or ETS tables that is slow or costly to rebuild.</li>
+            <li>A team that can ask for two signatures on a deploy and keep the keys off servers.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Not a fit, or not yet</h3>
+          <ul>
+            <li>Anything that needs a production track record today.</li>
+            <li>A change that upgrades Erlang/OTP, Elixir or Hotcode itself.</li>
+            <li>An app with nothing to keep across a restart. A stateless server that restarts in a second gains little.</li>
+          </ul>
+        </div>
+        <p class="wide"><a href="<%= @base %>docs/limits/">The full list of limits</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="features">
+    <div class="wrap split">
+      <h2>What you get</h2>
+      <dl class="facts">
+        <div>
+          <dt>Signed patches only</dt>
+          <dd>A server holds public keys and never a private one. It loads a patch only if the patch carries enough signatures, was made for that environment, has not been used before and is less than 15 minutes old. You can require two people to sign. <a href="<%= @base %>docs/security/">Security</a></dd>
+        </div>
+        <div>
+          <dt>Undo</dt>
+          <dd>Every deploy can be rolled back. If something fails halfway, the server puts the old code back. If it cannot, it refuses further deploys rather than carry on in a state nobody can describe.</dd>
+        </div>
+        <div>
+          <dt>Health checks</dt>
+          <dd>A cluster is upgraded one node at a time, with a health check after each. If one fails, the nodes already done go back to the previous release. A release can also carry a signed deadline: if the cluster has not followed by then, it is undone. <a href="<%= @base %>docs/clusters/">Clusters</a></dd>
+        </div>
+        <div>
+          <dt>Checks that catch mistakes before you ship</dt>
+          <dd><%= @rule_count %> code rules for your editor and CI find the patterns that break a hot deploy. A dry run lists what would change and what is risky. On the server, new code is tried on copies of live data before it is loaded. Test helpers run a hot deploy inside your own test suite. <a href="<%= @base %>docs/checks/">Checks we run</a></dd>
+        </div>
+        <div>
+          <dt>One node up to 200 or more</dt>
+          <dd>Start with a single node. For a cluster, roll node by node. For a large fleet, deploy to a few canary nodes and the rest pull the release from each other, region by region, with a cap on how many upgrade at once. This is designed for 200 nodes and more. So far it has been tested in simulation with 200 nodes in five regions, not on a real fleet. <a href="<%= @base %>docs/epidemic-rollout/">Large clusters</a></dd>
+        </div>
+        <div>
+          <dt>Runs from CI</dt>
+          <dd>Every command takes <code>--json</code> and exits with a code that says what happened, so a pipeline can tell &ldquo;refused, nothing ran&rdquo; from &ldquo;rolled back&rdquo;. <a href="<%= @base %>docs/ci/">Deploying from CI</a></dd>
+        </div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="band" id="change">
+    <div class="wrap split">
+      <h2>What a change looks like</h2>
+      <ol class="steps">
+        <li>
+          <h3>Change the code</h3>
+          <p>Edit your app as usual. If a change alters what the data in a process means, add one small step that converts the old shape to the new one, and one that converts back.</p>
+          <%= @snippets.cart %>
+        </li>
+        <li>
+          <h3>Look before you ship</h3>
+          <p>A dry run lists what would change and what is risky. Nothing is touched.</p>
+          <%= @snippets.dry_run %>
+        </li>
+        <li>
+          <h3>Roll it out</h3>
+          <p>Hotcode ships only the changed modules, node by node, and checks health after each node.</p>
+          <%= @snippets.deploy %>
+        </li>
+        <li>
+          <h3>Undo it if you need to</h3>
+          <p>A rollback is a signed deploy too, so it needs the same signers. For two signers, one builds and signs, the other reads what is being signed, signs and pushes.</p>
+          <%= @snippets.rollback %>
+          <p><a href="<%= @base %>docs/walkthrough/">Follow a whole session from version 1 to version 3 and back</a></p>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="band" id="status">
+    <div class="wrap split">
+      <h2>Where it stands</h2>
+      <div class="copy">
+        <p><strong>Hotcode is experimental.</strong> Please read this before you rely on it.</p>
+        <ul>
+          <li>It is not on Hex yet. Use a git or path dependency.</li>
+          <li>It has not been run on a production fleet. It has been tested on a three-node demo app (Phoenix Channels, Postgres, a Rust NIF and a raw TCP feed) that moves through eleven versions and back while clients stay connected, and in simulation with 200 nodes.</li>
+          <li>It needs Elixir 1.17 or later and OTP 26 to 29.</li>
+          <li>It does not protect against someone who holds the Erlang cookie, or a signer whose machine is compromised.</li>
+          <li>It is MIT licensed.</li>
+        </ul>
+        <p><a href="<%= @base %>docs/limits/">Limits</a> &middot; <a href="<%= @base %>docs/security/">Security</a> &middot; <a href="<%= @base %>docs/changelog/">Changelog</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="links">
+    <div class="wrap split">
+      <h2>Where to go next</h2>
+      <ul class="link-list">
+        <li><a href="<%= @base %>docs/">Documentation</a> <span>guides, reference and checks</span></li>
+        <li><a href="<%= @base %>docs/getting-started/">Getting started</a> <span>install, configure, first deploy</span></li>
+        <li><a href="<%= @repo %>">Hotcode on GitHub</a> <span>source, issues, license</span></li>
+        <li><a href="<%= @base %>docs/agent-skill/">The agent skill</a> <span>hand it to a coding agent to adopt Hotcode for you; the skill itself is in <a href="<%= @repo %>/tree/main/skills/hotcode"><code>skills/hotcode</code></a></span></li>
+      </ul>
+    </div>
+  </section>
+</main>

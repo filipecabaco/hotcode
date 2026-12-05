@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title><%= Site.Build.esc(@title) %></title>
+<meta name="description" content="<%= Site.Build.esc(@description) %>">
+<link rel="icon" href="<%= @base %>assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="<%= @base %>assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap bar">
+    <a class="brand" href="<%= @base %>">Hotcode</a>
+    <nav class="top-nav" aria-label="Site">
+      <a href="<%= @base %>docs/"<%= if @current == "docs", do: ~s( aria-current="true") %>>Docs</a>
+      <a href="<%= @base %>docs/agent-skill/">Agent skill</a>
+      <a href="<%= @repo %>">GitHub</a>
+    </nav>
+  </div>
+</header>
+<%= @body %>
+<footer class="site-footer">
+  <div class="wrap foot">
+    <p>Hotcode is MIT licensed and experimental. <a href="<%= @repo %>">Source on GitHub</a>.</p>
+    <p>This site is built from the repository's own docs and code.</p>
+  </div>
+</footer>
+</body>
+</html>
