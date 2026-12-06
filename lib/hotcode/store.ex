@@ -509,7 +509,51 @@ defmodule Hotcode.Store do
     do_reapply(rest, prev_seq, revoked)
   end
 
+  # A new image baked from a hot-deployed tree (the advice for containers: hot patch now, bake
+  # the image soon) contains the stored patches' code. They no longer fit, and nothing is wrong:
+  # dropped as superseded, at info level, instead of rejected.
+  defp failed(all, source, :no_longer_fits_this_release = reason, _prev_seq, _revoked) do
+    if release_contains?(all),
+      do: supersede(all, source),
+      else: discard(all, source, reason)
+  end
+
   defp failed(all, source, reason, _prev_seq, _revoked), do: discard(all, source, reason)
+
+  # what the remaining stored patches would leave the code at, applied in order, is exactly what
+  # this node runs
+  defp release_contains?(all) do
+    final =
+      Enum.reduce_while(all, %{}, fn source, acc ->
+        case load(source) do
+          {:ok, bundle, _force, _seq, _base, _apps, _major, _signed} ->
+            to = Map.new(bundle.modules, fn {m, %{md5: md5}} -> {Atom.to_string(m), md5} end)
+            to = Enum.reduce(bundle.removed, to, &Map.put(&2, Atom.to_string(&1), nil))
+            {:cont, Map.merge(acc, to)}
+
+          _ ->
+            {:halt, :unknown}
+        end
+      end)
+
+    is_map(final) and final != %{} and
+      Enum.all?(final, fn {name, md5} -> current_md5(name) == md5 end)
+  end
+
+  defp supersede(all, source) do
+    files = for {:file, file} <- all, do: file
+
+    Logger.info(
+      "hotcode: this release already contains stored patch #{name(source)} and #{length(files) - 1} later one(s) (an image baked after hot deploys); dropping them as superseded"
+    )
+
+    Hotcode.Audit.record(:superseded, %{stored_patch: name(source), patches: length(files)})
+
+    # kept, renamed, like a rejected file: nothing replays them, the evidence stays
+    stamp = System.os_time(:second)
+    Enum.each(files, &File.rename(&1, "#{&1}.superseded-#{stamp}"))
+    :ok
+  end
 
   # a fetched envelope is not ours to delete
   # The path is `store_dir` (operator configuration) and a file name listed from it.

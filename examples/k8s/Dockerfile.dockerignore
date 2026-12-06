@@ -1,0 +1,9 @@
+**/_build
+**/deps
+**/.expert
+**/.elixir_ls
+**/*.key
+doc
+erl_crash.dump
+examples/pulse
+test

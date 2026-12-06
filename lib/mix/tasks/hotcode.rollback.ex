@@ -7,7 +7,8 @@ defmodule Mix.Tasks.Hotcode.Rollback do
   signature threshold, audience, expiry and replay rules as a deploy. One stolen key
   cannot undo a deploy that needed two people. For a two-person rule build the
   statement with `--out FILE`, pass the file around for `hotcode.sign`, and send it
-  with `--file FILE`.
+  with `--file FILE`. `TARGET` takes the same forms as for `mix hotcode.push`, `k8s://`
+  included (`--no-record` to skip recording the release).
 
   Exit codes: 0 ok, 2 usage, 3 node unreachable, 4 refused, 5 failed. See the CI guide.
   """
@@ -24,7 +25,8 @@ defmodule Mix.Tasks.Hotcode.Rollback do
           cookie: :string,
           cacert: :string,
           out: :string,
-          file: :string
+          file: :string,
+          record: :boolean
         ],
         1
       )
@@ -43,11 +45,11 @@ defmodule Mix.Tasks.Hotcode.Rollback do
     else
       client
       |> Hotcode.Client.rollback(envelope, if(opts[:local], do: [scope: :local], else: []))
-      |> rolled_back()
+      |> rolled_back(fn -> Hotcode.CLI.record(target, client, opts) end)
     end
   end
 
-  defp rolled_back({:ok, result}) do
+  defp rolled_back({:ok, result}, record) do
     Hotcode.CLI.say(Hotcode.CLI.show(result))
 
     # the cluster answers with one result per node: a refusal is in there, not in the status
@@ -59,10 +61,12 @@ defmodule Mix.Tasks.Hotcode.Rollback do
       )
     end
 
+    record.()
     Hotcode.CLI.ok(%{status: :rolled_back, result: result})
   end
 
-  defp rolled_back({:error, reason}), do: Hotcode.CLI.fail_reason("rollback failed", reason)
+  defp rolled_back({:error, reason}, _record),
+    do: Hotcode.CLI.fail_reason("rollback failed", reason)
 
   @doc false
   def refused_nodes(result) do

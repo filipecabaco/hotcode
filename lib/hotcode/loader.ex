@@ -665,8 +665,7 @@ defmodule Hotcode.Loader do
     end
   end
 
-  defp configured_releases,
-    do: :hotcode |> Application.get_env(:releases, []) |> Enum.map(&to_string/1)
+  defp configured_releases, do: Hotcode.Cluster.declared_releases()
 
   # A conditional undo (the roll that applied a patch undoing it) must hit that patch and no
   # other: another operator's patch may have landed on top in the meantime.

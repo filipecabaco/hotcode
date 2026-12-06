@@ -91,6 +91,40 @@ defmodule Hotcode.StoreTest do
     assert [_] = Path.wildcard(Path.join(dir, "**/*.rejected-*"))
   end
 
+  test "an image baked after hot deploys contains the stored patches: superseded, not rejected",
+       %{dir: dir} do
+    boot_release(:v1)
+    {:ok, _} = Loader.deploy(unpack!(bundles().v2))
+    {:ok, _} = Loader.deploy(unpack!(bundles().v3))
+
+    # the image was rebuilt from the tree that had both patches (what a bake does)
+    me = self()
+    id = "store-superseded-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      id,
+      [:hotcode, :audit],
+      fn _, _, meta, _ -> send(me, {:audit, meta}) end,
+      nil
+    )
+
+    boot_release(:v3)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn -> Store.reapply() end)
+
+    :telemetry.detach(id)
+
+    assert [3] = vsn()
+    assert patches(dir) == []
+    assert length(Path.wildcard(Path.join(dir, "**/*.superseded-*"))) == 2
+    assert Path.wildcard(Path.join(dir, "**/*.rejected-*")) == []
+    assert_received {:audit, %{event: :superseded, patches: 2}}
+    refute_received {:audit, %{event: :rejected}}
+    assert log =~ "already contains stored patch"
+    refute log =~ "[error]"
+  end
+
   test "rollback also forgets the persisted patch", %{dir: dir} do
     boot_release(:v1)
     {:ok, _} = Loader.deploy(unpack!(bundles().v2))

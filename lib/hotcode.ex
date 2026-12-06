@@ -44,6 +44,16 @@ defmodule Hotcode do
   def unlock, do: Hotcode.Guard.unlock()
 
   @doc """
+  True when this node may take traffic: false while a node started from its image is behind
+  its cluster and catching up (`Hotcode.Readiness`). Never blocks. For a readiness probe, use
+  `plug Hotcode.Probes`, or:
+
+      get "/readyz", do: send_resp(conn, if(Hotcode.ready?(), do: 200, else: 503), "")
+  """
+  @spec ready?() :: boolean()
+  defdelegate ready?, to: Hotcode.Readiness
+
+  @doc """
   Starts the HTTP endpoint at runtime. Options: `:port`, `:ip`, `:tls`
   (`[certfile:, keyfile:]`). Subject to the same rules as the configured server:
   keys must be configured, and plain HTTP is refused off loopback.

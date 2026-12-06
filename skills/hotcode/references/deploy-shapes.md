@@ -22,7 +22,7 @@ Four questions decide every shape. Ask the human each one; do not guess.
 |---|---|---|---|
 | Mix release on a VM, systemd (tarball + symlink) | good | everything per node; roll and spread if the nodes are clustered | `store_dir` outside the release dir (systemd `StateDirectory=`); a symlink rollback onto an older tarball leaves stored patches built against another base: wipe `store_dir` on a full redeploy or declare `releases:` |
 | Mix release in Docker on ECS/Fargate | fair | HTTPS deploys per task; `hotcode push --targets-cmd` over the running tasks (canary, health checks, undo) | Fargate disks are ephemeral (EFS, `store_fetch` from a bucket, or accept losing patches on task restart); a network path from CI to the task (VPN, Tailscale, a tunnel) |
-| Mix release on Kubernetes | fair | HTTPS through a ClusterIP service and `kubectl port-forward` or Tailscale; roll and spread when pods are clustered (libcluster) | `store_dir` on a PersistentVolume (StatefulSet) or accept that a restarted pod comes back on the image; immutable-image policy may forbid it: ask |
+| Mix release on Kubernetes | good when clustered | `k8s://NS/statefulset/APP` targets (`kubectl port-forward` to a loopback endpoint, no Service for 4747); roll and spread when pods are clustered (`dns_cluster`, libcluster); convergence and `plug Hotcode.Probes` keep a new pod out of the Service until it caught up | `store_dir` on a PVC or an `emptyDir`; bake soon and declare `releases:`; immutable-image policy may forbid it: ask. See `kubernetes.md` |
 | Mix release on Fly.io, always on, with a volume | good | HTTPS on 4747 over the private network (`fly proxy`, WireGuard) or Tailscale; `store_dir` on the volume | a second port means a `[[services]]` entry or private-only access; Fly's private network is IPv6 (`server: [ip: {0, 0, 0, 0, 0, 0, 0, 0}]`, not covered by Hotcode's tests) |
 | Fly.io or any platform that scales to zero (`auto_stop_machines`, `min_machines_running = 0`) | poor | patches apply while the machine runs | a stopped machine restarts from the image: patches are lost unless `store_dir` is on a volume or `store_fetch` hands them back at boot; usually not worth it |
 | Serverless, ephemeral disk, immutable image as policy | not a fit | nothing durable | say so and stop, unless the human accepts "a patch lives until the next image" |
@@ -81,14 +81,20 @@ with no distribution between regions.
 
 ## Kubernetes
 
-A Phoenix JSON API with a Rustler NIF ran as a Deployment (StatefulSet when clustered).
+The full procedure is `kubernetes.md`. In short:
 
-* `store_dir` on a PersistentVolumeClaim (StatefulSet), or an `emptyDir` with the same caveat as
-  Fargate (`store_fetch` from a bucket or a mounted volume closes it). Ask whether the team's policy allows code to change outside the image at all: some
-  teams write "hot upgrades are not supported" in their docs.
-* Transport: a ClusterIP Service for port 4747, TLS from a Secret, reached with
-  `kubectl port-forward` or Tailscale. Argo CD can run the deploy as a PostSync hook Job
-  (`ci-recipes.md`).
+* `mix hotcode.gen.k8s` writes the StatefulSet, the headless Service (`publishNotReadyAddresses`),
+  the NetworkPolicy, the PodDisruptionBudget, a deployer Role (`pods/portforward`, never
+  `pods/exec`) and `rel/env.sh.eex` (node name from the pod IP, pinned distribution port).
+* Transport: the endpoint stays on loopback; `mix hotcode.deploy k8s://NS/statefulset/APP`
+  opens `kubectl port-forward` for the command, and annotates the workload with what runs.
+* `store_dir` on a PersistentVolumeClaim, or an `emptyDir`: with
+  `convergence: [mode: :converge]` a pod started from the image pulls its peers' patches, and
+  `plug Hotcode.Probes` (`/readyz`) keeps it out of the Service until then. `store_fetch` from a
+  bucket covers pods that are not clustered.
+* Bake each hot patch into the next image soon, declare its `releases:` in the image, and tag
+  every build. Argo CD can run the deploy as a PostSync hook Job (`ci-recipes.md`).
+* Ask whether the team's policy allows code to change outside the image at all.
 * A NIF module that does not change is never shipped. Changing it is restart-only.
 
 ## Fly.io

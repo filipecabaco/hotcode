@@ -125,6 +125,10 @@
           <dt>Runs from CI</dt>
           <dd>Every command takes <code>--json</code> and exits with a code that says what happened, so a pipeline can tell &ldquo;refused, nothing ran&rdquo; from &ldquo;rolled back&rdquo;. <a href="<%= @base %>docs/ci/">Deploying from CI</a></dd>
         </div>
+        <div>
+          <dt>Containers and Kubernetes</dt>
+          <dd>Deploy through <code>kubectl port-forward</code> with a <code>k8s://</code> target; the server's endpoint never leaves the pod. A pod started from the image takes the patches its peers run, and stays out of the load balancer until it has. Bake each patch into the next image, and the image says what it contains. <a href="<%= @base %>docs/containers/">Containers and Kubernetes</a></dd>
+        </div>
       </dl>
     </div>
   </section>

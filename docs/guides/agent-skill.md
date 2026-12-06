@@ -11,6 +11,7 @@ through the same steps a careful person would, in order, and stops where a human
 | `SKILL.md` | the procedure: when not to use Hotcode, the deployment-shape triage, the audit, classification, install and configuration, code conversions, tests, CI, first deploy, rollout, and a final report |
 | `references/hazards.md` | every hot-deploy hazard: how to find it, why it breaks, the fix, whether it stays restart-only |
 | `references/deploy-shapes.md` | systemd, Docker on ECS, Kubernetes, Fly.io, independent nodes, Erlang clusters, desktop and CLI: what works and what is missing |
+| `references/kubernetes.md` | clustered pods on Kubernetes: `mix hotcode.gen.k8s`, `k8s://` targets, catch-up and readiness, health-gated rolls, baking, what to verify |
 | `references/conversion-templates.md` | before and after code: `Hotcode.Versioned`, `Hotcode.Table`, `Hotcode.Swap`, closures, supervisors, hooks |
 | `references/ci-recipes.md` | toolchain pins, exit codes, GitHub Actions, the fleet push for independent nodes, building against a saved manifest, Argo CD |
 | `references/troubleshooting.md` | each refusal and failure, and what the agent does about it |

@@ -175,6 +175,32 @@ Check that `store_dir` is set and writable, whether the node's `audit.log` shows
 `persist_failed`, and whether the stored patch still fits the release: a release that has moved past it discards the
 patch at boot (the log says `no_longer_fits_this_release`).
 
+### A pod stays not Ready (`/readyz` answers 503)
+
+The body says why (`Hotcode.Readiness.reason/0`):
+
+- `not ready: settling`: the pod started less than `readiness: [settle_ms: ...]` ago (15 s by
+  default). It waits for its peers to connect before it judges whether it is behind.
+- `not ready: behind`: its release is behind its cluster's head and convergence has not caught it
+  up yet. It pulls after `convergence: [after_ms: ...]`; `Hotcode.Cluster.Members.report/0`
+  shows `converge` (`:pulling`, `:failed` with `last_error`). `:no_stored_envelope` means no peer
+  kept the envelope: give every pod a `store_dir`. `:expired` means the envelope is past its
+  `--ttl-minutes`: deploy the release again, or bake it. If the pod runs an image baked with the
+  head release, declare it (`config :hotcode, releases: [...]`): see
+  [Containers and Kubernetes](containers.md).
+
+### A `k8s://` command exits 3 at once
+
+The tunnel did not open, and the message is kubectl's own: the namespace, kind or name is wrong,
+the kubectl context is not the one you meant (`?context=`), or your Role lacks
+`pods/portforward` create. Run the same `kubectl port-forward` by hand to see it.
+
+### Stored patches were dropped as `superseded` at boot
+
+Nothing is wrong: the pod booted an image that already contains those patches (it was baked from
+the tree that had them). The files are kept, renamed `*.superseded-<time>`, and the audit log
+records `superseded`.
+
 ### Connections dropped during a deploy
 
 Hotcode itself does not close sockets. Check whether the process that owned the socket was one

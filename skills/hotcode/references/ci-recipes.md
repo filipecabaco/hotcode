@@ -213,3 +213,20 @@ A hot deploy is an action, not a state. Run it as a `PostSync` hook `Job` with `
 not present while dependencies compile), the key from a Kubernetes Secret as an env var, and the
 node's CA mounted for `--cacert`. Argo CD must not compile code. The manifests in Hotcode's
 `docs/guides/ci.md` were written from the documentation of those systems and not run on them.
+
+## Kubernetes: the deploy job
+
+The job's image is the release Dockerfile's build stage plus `kubectl` (same OTP, Elixir and
+paths as the image the pods run), with a kubeconfig or service account bound to the deployer Role
+(`pods/portforward`, the workload get/patch). Then:
+
+```
+MIX_ENV=prod mix hotcode.deploy k8s://NS/statefulset/APP --key env:HOTCODE_KEY --json
+# 0 deployed (the workload is annotated with the release), 3 the tunnel did not open,
+# 4 refused (nothing ran), 5 the roll failed and was rolled back
+```
+
+After a successful hot deploy, the same pipeline (or the next merge) builds the next image from
+that tree, passes the pods' releases (`mix hotcode.status ... --json`, `history`) as
+`--build-arg HOTCODE_RELEASES=...`, and rolls the image out with a new tag. See `kubernetes.md`.
+

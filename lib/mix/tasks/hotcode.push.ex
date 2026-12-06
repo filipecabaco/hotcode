@@ -9,9 +9,12 @@ defmodule Mix.Tasks.Hotcode.Push do
         [--health-url URL] [--health-timeout 30s]
         [--rollback-file F | --no-rollback] [--wait-for-old-code 60s] [--dry-run] [--json]
 
-  `TARGET` is `https://host:4747` (needs `--key` to sign the request) or a node
-  name (`app@10.0.0.5`, cookie). Whatever the transport, the node decides by the
-  signatures inside the envelope.
+  `TARGET` is `https://host:4747` (needs `--key` to sign the request), a node
+  name (`app@10.0.0.5`, cookie), or a platform target reached through a tunnel opened for the
+  command: `k8s://NAMESPACE/KIND/NAME` (`kubectl port-forward`), `ssh://USER@HOST` (`ssh -L`),
+  `cmd:COMMAND` (any forwarder of `{port}`), see `Hotcode.Target`. After a deploy, a `k8s://`
+  target records the release on the workload (`--no-record` to skip). Whatever the transport,
+  the node decides by the signatures inside the envelope.
 
   `--canary N` and/or `--canary-match KEY=VALUE` (repeatable; a key given twice matches either
   value) deploy only to the canaries of a release whose signed statement carries a rollout policy:
@@ -82,7 +85,8 @@ defmodule Mix.Tasks.Hotcode.Push do
     group_by: :string,
     group_order: :string,
     rollback_file: :string,
-    rollback: :boolean
+    rollback: :boolean,
+    record: :boolean
   ]
 
   @fleet_flags [
@@ -173,7 +177,10 @@ defmodule Mix.Tasks.Hotcode.Push do
 
     if opts[:dry_run],
       do: Hotcode.CLI.ok(%{status: :planned, plan: plan}),
-      else: deploy(client, envelope, plan, deploy_opts)
+      else:
+        deploy(client, envelope, plan, deploy_opts, fn ->
+          Hotcode.CLI.record(target, client, opts)
+        end)
   end
 
   defp plan!(client, envelope) do
@@ -187,10 +194,11 @@ defmodule Mix.Tasks.Hotcode.Push do
     end
   end
 
-  defp deploy(client, envelope, plan, deploy_opts) do
+  defp deploy(client, envelope, plan, deploy_opts, record) do
     case Hotcode.Client.deploy(client, envelope, deploy_opts) do
       {:ok, result} ->
         Hotcode.CLI.say("deployed: #{Hotcode.CLI.show(result)}")
+        record.()
         Hotcode.CLI.ok(%{status: :deployed, plan: plan, result: result})
 
       {:error, reason} ->

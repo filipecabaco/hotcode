@@ -685,6 +685,11 @@ defmodule Hotcode.Cluster.Members do
       setting(:mode) == :spread and spread_policy?(rows, lin.head) ->
         %{cv | lag_since: nil, next_at: nil}
 
+      # an image baked from a tree with the head release in it, declared in its config: the
+      # node runs that code already (cold), and its replay counter would refuse every envelope
+      lin.head in Hotcode.Cluster.declared_releases() ->
+        %{cv | lag_since: nil, next_at: nil}
+
       node() in lin.behind ->
         maybe_pull(cv, lin, rows, now)
 
