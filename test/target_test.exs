@@ -157,7 +157,7 @@ defmodule Hotcode.TargetTest do
 
       File.write!(fake, """
       #!/bin/sh
-      echo "$@" >> #{log}
+      printf "%s\\n" "$*" >> #{log}
       case "$*" in
         *annotate*) [ -n "$FAKE_FAIL" ] && { echo 'forbidden' >&2; exit 1; }; echo annotated ;;
       esac
