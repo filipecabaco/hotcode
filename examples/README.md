@@ -1,6 +1,12 @@
 # Examples
 
-One example, and it is the whole library at work: [`pulse/`](pulse/README.md) is a small Phoenix
+Two examples. [`k8s/`](k8s/README.md) runs a clustered Phoenix LiveView dashboard as a
+StatefulSet on a local Kubernetes (OrbStack): eleven versions moved forward and back with
+`k8s://` targets from a container shaped like a CI deploy job, a regression caught by the
+health-gated roll, pods that catch up before they are Ready, and a control panel to drive it.
+See the guide [Containers and Kubernetes](../docs/guides/containers.md).
+
+The other is the whole library at work: [`pulse/`](pulse/README.md) is a small Phoenix
 Channels app with Ecto/Postgres, a Rust NIF, a raw TCP feed and a second OTP application, with
 its versions inside it. It runs as three nodes connected by Erlang distribution. You move the
 cluster forward and back with the real `mix hotcode.*` tasks while a separate checker, a

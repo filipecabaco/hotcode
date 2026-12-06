@@ -87,7 +87,10 @@ defmodule Hotcode.CLI.Main do
       hotcode resume TARGET --key FILE|env:NAME [--version V] [--out F | --file F] [--cookie ...] [--json]
       hotcode gen-key NAME [--dir DIR]
 
-    TARGET is https://host:4747 or a node name (app@host). Building a patch runs in your
+    TARGET is https://host:4747, a node name (app@host), or a target reached through a tunnel:
+    k8s://NAMESPACE/KIND/NAME (kubectl port-forward), ssh://USER@HOST (ssh -L), cmd:COMMAND
+    (any command forwarding {port}). After a deploy or rollback, k8s:// records the release on
+    the workload (--no-record to skip). Building a patch runs in your
     project: mix hotcode.build TARGET --out patch.hcp (or --manifest manifest.json, saved with
     mix hotcode.manifest when the release was built). --targets pushes to a fleet of nodes that
     are not an Erlang cluster, one by one: canary, soak, health checks, undo on failure.

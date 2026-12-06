@@ -9,7 +9,8 @@ defmodule Mix.Tasks.Hotcode.Deploy do
 
   `--requires`, `--auto-rollback-after`, `--auto-rollback-attempts`, `--ttl-minutes` and the
   `--rollout-*` flags are as for `mix hotcode.build`; `--canary N`, `--canary-match KEY=VALUE` and
-  `--wait-for-old-code 60s` as for `mix hotcode.push`.
+  `--wait-for-old-code 60s` as for `mix hotcode.push`. `TARGET` takes the same forms as for
+  `mix hotcode.push`, `k8s://` included (`--no-record` to skip recording the release).
 
   `--key` takes a file or `env:NAME`; `--json` and the exit codes are as for
   `mix hotcode.push`. In CI see the CI guide.
@@ -35,7 +36,8 @@ defmodule Mix.Tasks.Hotcode.Deploy do
               ttl_minutes: :integer,
               canary: :integer,
               canary_match: [:string, :keep],
-              wait_for_old_code: :string
+              wait_for_old_code: :string,
+              record: :boolean
             ] ++ Hotcode.CLI.rollout_switches()
 
   @impl true

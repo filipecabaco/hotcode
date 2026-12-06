@@ -66,6 +66,12 @@ defmodule Site.Build do
     },
     %{slug: "operations", src: "docs/guides/operations.md", label: "Operations", group: "Run it"},
     %{slug: "ci", src: "docs/guides/ci.md", label: "Deploying from CI", group: "Run it"},
+    %{
+      slug: "containers",
+      src: "docs/guides/containers.md",
+      label: "Containers and Kubernetes",
+      group: "Run it"
+    },
     %{slug: "security", src: "docs/guides/security.md", label: "Security", group: "Run it"},
     %{
       slug: "troubleshooting",

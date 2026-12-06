@@ -8,7 +8,7 @@ description: Use when adopting, configuring, auditing for, converting code to, d
 You help a human adopt Hotcode in their Elixir project. Hotcode diffs a build against a running
 node, ships only the changed beams in an envelope signed with Ed25519 keys, and loads them on the
 node while processes keep running. Read this whole file before changing anything. The details are
-in `references/`: `hazards.md`, `deploy-shapes.md`, `conversion-templates.md`, `ci-recipes.md`,
+in `references/`: `hazards.md`, `deploy-shapes.md`, `kubernetes.md`, `conversion-templates.md`, `ci-recipes.md`,
 `troubleshooting.md`. Hotcode's own guides are in its repository under `docs/guides/`.
 
 Hotcode is experimental: not on Hex, not run against a production fleet. Say so to the human
@@ -45,7 +45,8 @@ fill this table for the project and show it to the human.
 |---|---|---|
 | Mix release, VM + systemd | good | `store_dir` via `StateDirectory=`, outside the release dir; loopback server + SSH tunnel works without TLS |
 | Mix release in Docker on ECS/Fargate | fair | ephemeral disk (EFS, `store_fetch` from a bucket, or accept losing patches on task restart); hard part is a network path from CI; `hotcode push --targets-cmd` over the tasks |
-| Mix release on Kubernetes | fair | `store_dir` on a PVC (StatefulSet) or accept loss; ClusterIP + port-forward or Tailscale; ask about immutable-image policy |
+| Mix release on Kubernetes, clustered pods | good, more setup | `mix hotcode.gen.k8s`; deploy with `k8s://NS/statefulset/APP` (port-forward, endpoint on loopback); `store_dir` on a PVC or an `emptyDir`; `convergence: [mode: :converge]` + `plug Hotcode.Probes` so new pods catch up before they are Ready; bake soon and declare `releases:`; ask about immutable-image policy. Procedure: `references/kubernetes.md` |
+| Mix release on Kubernetes, pods not clustered | fair | independent nodes: `hotcode push --targets-cmd` over the pods; a replaced pod runs the image until the next deploy (or `store_fetch`) |
 | Fly.io, always on, with a volume | good | `store_dir` on the volume; reach 4747 over the private (IPv6) network or through `fly proxy` |
 | Fly.io, always on, no volume (ephemeral disk) | fair | a restart returns to the image and loses patches: `store_fetch` from a bucket, a volume (ask), or the team accepts that a hot patch lasts until the next restart or release |
 | Scale to zero, serverless, ephemeral only | not a fit | a stopped machine restarts on the image |
@@ -59,9 +60,10 @@ fill this table for the project and show it to the human.
 Ask the human, and write down the answers:
 
 1. **Transport**: how will the deploy command reach each node? HTTPS on `server:` (TLS needed off
-   loopback), loopback HTTP through an SSH tunnel or a same-host tunnel sidecar, HTTPS through
-   `fly proxy`, or Erlang distribution (needs the cookie, which is full trust). Prefer HTTPS or a
-   tunnel. The `hotcode` client reaches IPv4 and IPv6 addresses.
+   loopback), loopback HTTP through a tunnel the command opens itself (`k8s://NS/KIND/NAME` for
+   `kubectl port-forward`, `ssh://USER@HOST` for `ssh -L`, `cmd:COMMAND` for `fly proxy {port}:4747`
+   and the like), or Erlang distribution (needs the cookie, which is full trust). Prefer a tunnel
+   to a loopback endpoint, or HTTPS. The `hotcode` client reaches IPv4 and IPv6 addresses.
 2. **Keys**: who signs, how many signers (recommend `threshold: 2` for production: CI plus a
    person, or two people), where private keys live (laptops, the CI secret store, never a server),
    where the node reads public keys from (an env var or secret read in `config/runtime.exs`).
@@ -293,6 +295,9 @@ Details and full workflow files: `references/ci-recipes.md`.
   and pin the newest `node24` major. Never guess a version.
 * The key: protected environment, only in the sign/deploy step, never in `deps.get`/compile.
 * Argo CD: a `PostSync` hook Job, `backoffLimit: 0`, from a pre-built builder image.
+* Kubernetes: the deploy job runs the image's build stage plus kubectl, and targets
+  `k8s://NS/statefulset/APP`; after every hot deploy, bake the next image and declare its
+  `releases:` (`references/kubernetes.md`).
 * Add a gate that sends changes to restart-only paths to the normal release pipeline.
 
 ## STEP 7: first deploy

@@ -469,13 +469,17 @@ version: resolve dependencies once, not separately on each machine that builds.
 
 ## Ephemeral disks and immutable images
 
+For clustered containers (Kubernetes StatefulSets and Deployments), see
+[Containers and Kubernetes](containers.md): `k8s://` targets, catch-up with readiness probes,
+health-gated rolls and baking.
+
 A hot patch lives in memory, and in `store_dir` if there is one. What survives a restart:
 
 | the node restarts... | `store_dir` on a durable disk | no durable disk | no disk, `store_fetch` |
 |---|---|---|---|
 | on the same image | patches re-verified and re-applied at boot | **lost**: the node runs the image's code | re-fetched, re-verified, re-applied at boot |
 | on a new image that contains the patches | stored patches are no-ops | nothing to do | fetched patches are no-ops |
-| on a new image that moved past them | discarded (`no_longer_fits_this_release`) | nothing to do | discarded, as stored ones |
+| on a new image that moved past them | dropped as `superseded` when the image contains their code (baked from the tree that had them), else discarded (`no_longer_fits_this_release`) | nothing to do | discarded, as stored ones |
 
 A container replaced by its scheduler (an ECS task after a health failure, a pod rescheduled, a
 Fly machine without a volume) is "the same image, no durable disk": it comes back on the image's

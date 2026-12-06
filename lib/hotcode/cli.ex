@@ -206,9 +206,74 @@ defmodule Hotcode.CLI do
   end
 
   def client(target, opts) do
-    if String.starts_with?(target, "http"),
-      do: http_client(target, keys(opts), opts),
-      else: node_client(target, opts)
+    cond do
+      resolved = resolve_target(target) ->
+        http_client(tunnel(target, resolved), keys(opts), opts)
+
+      String.starts_with?(target, "http") ->
+        http_client(target, keys(opts), opts)
+
+      true ->
+        node_client(target, opts)
+    end
+  end
+
+  defp resolve_target(target) do
+    Hotcode.Target.resolve(target)
+  rescue
+    e in ArgumentError -> fail(:usage, Exception.message(e))
+  end
+
+  # A platform target (`k8s://`, `ssh://`, `cmd:`, or one from config) is reached through a
+  # tunnel opened once per command (`deploy` builds against a node, then pushes to it) that
+  # dies with this VM. A tunnel that cannot open is unreachable, in the tool's own words.
+  defp tunnel(target, resolved) do
+    Process.get({__MODULE__, :tunnel, target}) ||
+      try do
+        {url, _handle} = Hotcode.Target.open(resolved)
+        Process.put({__MODULE__, :tunnel, target}, url)
+        url
+      rescue
+        e in RuntimeError -> fail(:unreachable, Exception.message(e))
+      end
+  end
+
+  @doc """
+  After a deploy or a rollback through a platform target, let the platform record the release
+  the node now runs (`Hotcode.Target`: the `k8s://` adapter annotates the workload). Nothing for
+  URLs and node names, and nothing with `--no-record`. A failure only warns: the deploy or the
+  rollback already happened.
+  """
+  def record(target, client, opts) do
+    with true <- Keyword.get(opts, :record, true),
+         resolved when resolved != nil <- resolve_target(target),
+         {:ok, version} <- running_version(client) do
+      case Hotcode.Target.record(resolved, version) do
+        :recorded ->
+          say("recorded release #{version || "release"} on #{target}")
+
+        :ok ->
+          :ok
+
+        {:error, out} ->
+          IO.puts(:stderr, "warning: could not record the release on #{target}: #{inspect(out)}")
+      end
+    end
+
+    :ok
+  end
+
+  # what the node behind the tunnel runs now (nil: the release it booted)
+  defp running_version(client) do
+    case Hotcode.Client.status(client, scope: :local) do
+      {:ok, %{"nodes" => nodes}} when is_map(nodes) and map_size(nodes) > 0 ->
+        status = nodes |> Map.values() |> hd()
+        {:ok, Map.get(status, "version") || Map.get(status, :version)}
+
+      _ ->
+        IO.puts(:stderr, "warning: could not read the release to record it")
+        :error
+    end
   end
 
   defp http_client(target, [key | _], opts) do

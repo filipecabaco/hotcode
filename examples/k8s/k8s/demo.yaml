@@ -1,0 +1,296 @@
+# Hot code upgrades on Kubernetes. Applied by `elixir ctl.exs start`, which first creates the
+# `demo-secrets` Secret (RELEASE_COOKIE, HOTCODE_PUBKEY, DATABASE_URL) in the namespace.
+#
+# Practices this follows, and why they matter for hot upgrades, are in README.md.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hotcode-demo
+  labels:
+    # every pod here must meet the "restricted" Pod Security Standard
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+# ---------------------------------------------------------------- who may deploy
+# Hot deploys go through `kubectl port-forward pod/<name>` to Hotcode's loopback-only endpoint.
+# A deployer needs exactly this and NOT `pods/exec`: exec runs anything in the pod, with no
+# signature checked. (The signature, not RBAC, decides what code may load.)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: hotcode-deployer, namespace: hotcode-demo}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/portforward]
+    verbs: [create]
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, patch] # annotate the deployed release on the workload
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: hotcode-deployers, namespace: hotcode-demo}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: hotcode-deployer}
+subjects:
+  - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: hotcode-deployers}
+---
+# ---------------------------------------------------------------- network
+# Default deny, then only what is needed. Erlang distribution (EPMD 4369 + the pinned port
+# 9100) is reachable from the app's own pods only: with the cookie it is full remote code
+# execution, so it must never be open to the rest of the cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: hotcode-demo}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: demo, namespace: hotcode-demo}
+spec:
+  podSelector: {matchLabels: {app: demo}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: demo}}}]
+      ports: [{port: 4369}, {port: 9100}]
+    # HTTP from anywhere (browsers through the LoadBalancer, the swarm)
+    - ports: [{port: 4000}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: postgres, namespace: hotcode-demo}
+spec:
+  podSelector: {matchLabels: {app: postgres}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: demo}}}]
+      ports: [{port: 5432}]
+---
+# ---------------------------------------------------------------- Postgres (demo only)
+apiVersion: v1
+kind: Service
+metadata: {name: postgres, namespace: hotcode-demo}
+spec:
+  selector: {app: postgres}
+  ports: [{port: 5432}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: postgres, namespace: hotcode-demo}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: postgres}}
+  template:
+    metadata: {labels: {app: postgres}}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: postgres
+          image: postgres:17
+          env:
+            - {name: POSTGRES_PASSWORD, valueFrom: {secretKeyRef: {name: demo-secrets, key: POSTGRES_PASSWORD}}}
+            - {name: POSTGRES_DB, value: demo}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          # 2 connections per app pod: room for ~90 pods
+          args: [-c, max_connections=200]
+          ports: [{containerPort: 5432}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          readinessProbe:
+            exec: {command: [pg_isready, -U, postgres]}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: run, mountPath: /var/run/postgresql}
+      volumes:
+        - {name: data, emptyDir: {}}
+        - {name: run, emptyDir: {}}
+---
+# ---------------------------------------------------------------- the app
+# Headless: one A record per pod, for DNSCluster. publishNotReadyAddresses lets pods find each
+# other before they are Ready: a new pod must join the cluster to catch up, and only becomes
+# Ready (/readyz) once it has.
+apiVersion: v1
+kind: Service
+metadata: {name: demo-headless, namespace: hotcode-demo}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: demo}
+  ports: [{name: epmd, port: 4369}, {name: dist, port: 9100}]
+---
+# What browsers and the swarm connect to. OrbStack serves LoadBalancers on localhost.
+apiVersion: v1
+kind: Service
+metadata: {name: demo, namespace: hotcode-demo}
+spec:
+  type: LoadBalancer
+  selector: {app: demo}
+  ports: [{name: http, port: 4000, targetPort: 4000}]
+---
+# At most one pod down at a time for voluntary disruptions (node drains, upgrades).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: demo, namespace: hotcode-demo}
+spec:
+  maxUnavailable: 1
+  selector: {matchLabels: {app: demo}}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: demo, namespace: hotcode-demo}
+spec:
+  serviceName: demo-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector: {matchLabels: {app: demo}}
+  template:
+    metadata: {labels: {app: demo}}
+    spec:
+      enableServiceLinks: false # else the `demo` Service injects DEMO_PORT=tcp://... into every pod
+      # longer than the 5 s preStop + Phoenix's shutdown, so sockets close cleanly
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway # DoNotSchedule on a real multi-node cluster
+          labelSelector: {matchLabels: {app: demo}}
+      initContainers:
+        - name: migrate
+          image: hotcode-demo:v1
+          imagePullPolicy: IfNotPresent
+          command: [/app/bin/demo, eval, "Demo.Release.migrate()"]
+          env:
+            - {name: DATABASE_URL, valueFrom: {secretKeyRef: {name: demo-secrets, key: DATABASE_URL}}}
+            - {name: ROLE, value: swarm} # keeps env.sh from naming a node for a one-off eval
+            - {name: RELEASE_TMP, value: /tmp}
+          securityContext: &container-security
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      containers:
+        - name: demo
+          image: hotcode-demo:v1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 4000}
+            - {name: epmd, containerPort: 4369}
+            - {name: dist, containerPort: 9100}
+          env:
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - {name: ROLE, value: server}
+            - {name: DNS_CLUSTER_QUERY, value: demo-headless.hotcode-demo.svc.cluster.local}
+            - {name: HOTCODE_STORE, value: /data/hotcode}
+            # the release writes its runtime config and crash dumps here: the root is read-only
+            - {name: RELEASE_TMP, value: /tmp}
+            - {name: ERL_CRASH_DUMP, value: /tmp/erl_crash.dump}
+            # Density (measured: 126 MiB -> about 55 MiB per pod). Interactive mode loads a module
+            # on first use instead of all 1,556 at boot; Hotcode diffs, checks and rolls back
+            # not-yet-loaded modules from disk. One scheduler (and one dirty CPU/IO scheduler)
+            # per pod, no busy-waiting: many small nodes, not a few big ones.
+            - {name: RELEASE_MODE, value: interactive}
+            - {name: ERL_FLAGS, value: "+S 1:1 +SDcpu 1:1 +SDio 1 +A 1 +sbwt none +sbwtdcpu none +sbwtdio none"}
+            - {name: POOL_SIZE, value: "2"}
+            - {name: DATABASE_URL, valueFrom: {secretKeyRef: {name: demo-secrets, key: DATABASE_URL}}}
+            - {name: RELEASE_COOKIE, valueFrom: {secretKeyRef: {name: demo-secrets, key: RELEASE_COOKIE}}}
+            - {name: HOTCODE_PUBKEY, valueFrom: {secretKeyRef: {name: demo-secrets, key: HOTCODE_PUBKEY}}}
+          securityContext: *container-security
+          # boot (and replaying stored patches) may take a while: liveness waits for this
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+            failureThreshold: 60
+          # Ready only once this pod runs what its peers run (Hotcode.ready?/0)
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+          # generous: a deploy suspends processes for milliseconds, never the probe's plug
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            failureThreshold: 6
+          lifecycle:
+            # let the endpoint removal reach every proxy before SIGTERM stops the listener
+            preStop: {exec: {command: [sleep, "5"]}}
+          # A memory limit, and no CPU limit: CFS throttling stalls BEAM schedulers.
+          resources:
+            requests: {cpu: 50m, memory: 80Mi}
+            limits: {memory: 192Mi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: tmp, emptyDir: {sizeLimit: 32Mi}}
+  # Hotcode's store_dir. With convergence, peers hand their patches to a pod that has none, so
+  # an emptyDir would also do; a volume keeps a restarted pod's own patches across restarts
+  # even when it is the only pod.
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 16Mi}}
+---
+# ---------------------------------------------------------------- the users
+# Same image, ROLE=swarm: each pod holds SWARM_CLIENTS websockets open through the `demo`
+# Service (kube-proxy spreads them over the pods) and checks every reply.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: swarm, namespace: hotcode-demo}
+spec:
+  replicas: 4
+  selector: {matchLabels: {app: swarm}}
+  template:
+    metadata: {labels: {app: swarm}}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: swarm
+          image: hotcode-demo:v1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - {name: ROLE, value: swarm}
+            - {name: SWARM_HOST, value: demo.hotcode-demo.svc.cluster.local}
+            - {name: SWARM_CLIENTS, value: "16"}
+            - {name: RELEASE_TMP, value: /tmp}
+            - {name: RELEASE_MODE, value: interactive}
+            - {name: ERL_FLAGS, value: "+S 1:1 +SDcpu 1:1 +SDio 1 +A 1 +sbwt none +sbwtdcpu none +sbwtdio none"}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 48Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: tmp, emptyDir: {sizeLimit: 32Mi}}

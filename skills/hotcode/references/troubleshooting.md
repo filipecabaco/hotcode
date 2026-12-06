@@ -85,3 +85,16 @@ A signed `--force` overrides any block. Never add it. Only the human may, after 
 | "N modules not shipped" at build | dependency beams that differ only by build path (harmless), or your own namespace missing from `allowed_prefixes` (`MyAppWeb`): read the module names |
 | "nothing to deploy" though code changed | built with another `MIX_ENV`, or every change is outside `allowed_prefixes` |
 | callers crash for a few milliseconds during a swap | add a bounded retry for idempotent calls (`conversion-templates.md`) |
+
+## Kubernetes and containers
+
+* A pod stays not Ready: read the `/readyz` body. `not ready: settling` clears after
+  `readiness: [settle_ms: ...]`. `not ready: behind`: convergence has not caught it up; read
+  `Hotcode.Cluster.Members.report().converge` on the pod (`bin/APP rpc`, never `pods/exec` as
+  a deploy path): `:no_stored_envelope` (give every pod a `store_dir`), `:expired` (redeploy or
+  bake). A pod on an image baked with the head release must declare it (`releases:`). Do not force
+  readiness.
+* `k8s://` exits 3 at once: the tunnel did not open; the message is kubectl's (wrong
+  name or context, missing `pods/portforward`). Report it; do not widen RBAC to `pods/exec`.
+* `superseded` at boot is expected after a bake: the image contains those patches.
+

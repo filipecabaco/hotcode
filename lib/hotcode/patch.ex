@@ -259,9 +259,15 @@ defmodule Hotcode.Patch do
     end
   end
 
+  # The git short SHA, or the time when there is no repository, or no git at all (a CI or deploy
+  # container built from a source tree without .git: System.cmd raises on a missing executable).
+  # `git` is the executable found on PATH, run with fixed arguments.
+  # sobelow_skip ["CI.System"]
   defp default_version do
-    case System.cmd("git", ["rev-parse", "--short", "HEAD"], stderr_to_stdout: true) do
-      {sha, 0} -> String.trim(sha)
+    with git when is_binary(git) <- System.find_executable("git"),
+         {sha, 0} <- System.cmd(git, ["rev-parse", "--short", "HEAD"], stderr_to_stdout: true) do
+      String.trim(sha)
+    else
       _ -> DateTime.utc_now() |> DateTime.to_unix() |> Integer.to_string()
     end
   end

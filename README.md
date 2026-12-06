@@ -144,6 +144,7 @@ To have a coding agent do the adoption, give it the skill in `skills/hotcode/` (
 | [Rolling out to a large cluster](docs/guides/epidemic-rollout.md) | canaries, then the nodes spread a release among themselves; the policy, the rails, Realtime |
 | [Security](docs/guides/security.md) | threat model, what a signature binds, key management |
 | [Deploying from CI](docs/guides/ci.md) | the toolchain image, exit codes, GitHub Actions, Argo |
+| [Containers and Kubernetes](docs/guides/containers.md) | `k8s://` targets, catch-up and readiness probes, health-gated rolls, baking, `mix hotcode.gen.k8s` |
 | [Testing your hot deploys](docs/guides/testing.md) | `use Hotcode.Test` and its assertions |
 | [Credo rules](docs/guides/static-analysis.md) | `mix hotcode.check` and the seventeen rules |
 | [Operations](docs/guides/operations.md) | configuration, commands, audit, telemetry, hooks, runbook |

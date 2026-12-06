@@ -44,6 +44,7 @@ versions it runs on, what it does not do, and how it is tested.
 | mixed versions: `--requires` (signed) orders releases, `Hotcode.Cluster.applied?/1` gates a new message format, `expected_nodes` covers partitions, `releases:` declares what an image already contains | [Clusters](clusters.md) |
 | convergence: every node tracks every node's release (`Hotcode.Cluster.members/0`); `:report` (the default) reports divergence, `:converge` lets a node that is behind pull signed envelopes from a peer | [Converging forward](clusters.md#converging-forward) |
 | `:auto` adds a deadman: a release whose signed statement carries `auto_rollback` is undone cluster-wide if the cluster has not followed it by the deadline | [Deadman rollback](clusters.md#deadman-rollback) |
+| readiness: `plug Hotcode.Probes` (`/healthz`, `/readyz`, `Hotcode.ready?/0`); a node started from its image is not Ready until convergence caught it up, and a node whose image declares the head release is not behind it | [Catch up, and only then take traffic](containers.md#catch-up-and-only-then-take-traffic) |
 
 ## Delivery
 
@@ -56,6 +57,8 @@ versions it runs on, what it does not do, and how it is tested.
 | two transports: signed HTTPS requests (needs `plug` and `bandit`) and Erlang distribution (needs the cookie) | [Transports](getting-started.md#transports) |
 | `--key env:NAME` reads a private key from a CI secret; the node can be reached over Tailscale | [The key in a secret manager](ci.md#the-key-lives-in-the-secret-manager), [Tailscale](ci.md#tailscale) |
 | GitHub Actions workflows (one signer, or CI plus a human signer) and Argo Workflows / Argo CD manifests | [GitHub Actions](ci.md#github-actions), [Argo](ci.md#argo) |
+| targets reached through a tunnel the command opens: `k8s://NAMESPACE/KIND/NAME` (`kubectl port-forward`), `ssh://`, `cmd:`, or a project's own; the workload is annotated with the release that runs | [Containers and Kubernetes](containers.md#reach-the-pods-targets) |
+| `mix hotcode.gen.k8s`: StatefulSet, headless Service, NetworkPolicy, PodDisruptionBudget, deployer Role, `rel/env.sh.eex` | [Containers and Kubernetes](containers.md#start-from-the-generator) |
 
 ## Developer tooling
 

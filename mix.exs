@@ -103,6 +103,7 @@ defmodule Hotcode.MixProject do
           filename: "epidemic-rollout"
         ],
         "docs/guides/ci.md": [title: "Deploying from CI", filename: "ci"],
+        "docs/guides/containers.md": [title: "Containers and Kubernetes", filename: "containers"],
         "docs/guides/static-analysis.md": [title: "Credo rules", filename: "static-analysis"],
         "docs/guides/testing.md": [title: "Testing your hot deploys", filename: "testing"],
         "docs/guides/operations.md": [filename: "operations"],
@@ -149,6 +150,15 @@ defmodule Hotcode.MixProject do
           Hotcode.Spread.Plan,
           Hotcode.Store,
           Hotcode.Health
+        ],
+        "Containers and platforms": [
+          Hotcode.Readiness,
+          Hotcode.Probes,
+          Hotcode.Target,
+          Hotcode.Target.Kube,
+          Hotcode.Target.SSH,
+          Hotcode.Target.Command,
+          Hotcode.Tunnel
         ],
         "Entry points": [Hotcode, Hotcode.Semver],
         "Building patches": [

@@ -11,6 +11,18 @@ and not yet run against a production fleet.
 
 ### Added
 
+- **Containers and Kubernetes.** `Hotcode.ready?/0` (`Hotcode.Readiness`) and
+  `plug Hotcode.Probes` (`/healthz`, `/readyz`): with convergence that catches up, a pod started
+  from its image is not Ready until it runs its cluster's release; once Ready it stays Ready;
+  `readiness: [settle_ms: ...]`. Targets reached through a tunnel opened for the command:
+  `k8s://NAMESPACE/KIND/NAME` (`kubectl port-forward`), `ssh://`, `cmd:`, and a project's own
+  (`Hotcode.Target`, `config :hotcode, targets: %{...}`); a tunnel that cannot open is exit 3 at
+  once, in the tool's own words; after a deploy or rollback a `k8s://` workload is annotated with
+  the release that runs (`--no-record` to skip). A node whose image declares the cluster's head
+  release (`releases:`) is not behind it: convergence does not pull it and readiness does not hold
+  it back (`Hotcode.Cluster.declared_releases/0`). `mix hotcode.gen.k8s` writes a StatefulSet,
+  headless Service, NetworkPolicy, PodDisruptionBudget and deployer Role, and `rel/env.sh.eex`.
+  The guide "Containers and Kubernetes", and the example `examples/k8s`.
 - Closures held in state are reported before a deploy: the plan (`--dry-run`, the preflight,
   every deploy) reads the states of the processes the deploy touches and reports each closure
   defined in a patched module as `:closure_in_state` (warn), with the process, how many processes
@@ -302,6 +314,14 @@ and not yet run against a production fleet.
   (`{:no_step, :upgrade, n}`, `{:step_failed, :upgrade, n, message}`), and the testing helpers
   `assert_migrates/3` and `assert_table_migration/3` are now `assert_upgrades/3` and
   `assert_table_upgrade/3`. No alias is kept: rename the clauses.
+
+### Fixed (found by the `k8s` example)
+
+- Building a patch where `git` is not installed (a CI or deploy container) crashed with
+  `:enoent` instead of naming the patch by its build time.
+- A pod booting an image baked after several hot deploys logged every stored patch as
+  `rejected`, at error level. When the image contains their code they are now dropped as
+  `superseded`, at info level (audit `superseded`), and kept renamed.
 
 ### Fixed (found by the cluster and distribution end-to-end tests)
 

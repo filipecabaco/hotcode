@@ -211,6 +211,15 @@ defmodule Hotcode.Cluster do
     :ok
   end
 
+  @doc """
+  The releases this node's image declares it contains (`config :hotcode, releases: [...]`), as
+  strings. A node that declares the cluster's head release runs it, cold: convergence does not
+  pull it and `Hotcode.Readiness` does not hold the node back (an image baked after hot deploys).
+  """
+  @spec declared_releases() :: [String.t()]
+  def declared_releases,
+    do: :hotcode |> Application.get_env(:releases, []) |> Enum.map(&to_string/1)
+
   defp expected, do: Application.get_env(:hotcode, :expected_nodes, [])
 end
 
