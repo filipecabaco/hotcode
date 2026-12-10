@@ -188,7 +188,8 @@ defmodule Hotcode.Loader do
 
   @doc """
   What this node has deployed: `%{node:, version:, history:, releases:, modules:, persisted:,
-  last_seq:, accepting:, head:, required:}`. `accepting` is false while the node is unconfigured,
+  last_seq:, accepting:, head:, required:, metadata:, spread:}`.
+  `accepting` is false while the node is unconfigured,
   locked or locked out. `releases` is `config :hotcode, releases: [...]`: the releases this node's
   image already contains (see `Hotcode.Cluster`).
 
@@ -197,11 +198,13 @@ defmodule Hotcode.Loader do
       %{version:, seq:,          # seq of the signed statement (nil: an unsigned in-VM deploy)
         requires: [version],     # signed: releases it needs live
         auto_rollback: nil | %{after_ms:, attempts:},   # the signed deadman policy
+        rollout: nil | map,      # the signed rollout policy (Hotcode.Spread.Policy)
         applied_at:,             # when THIS node applied it, System.monotonic_time(:millisecond)
         applied_at_wall:}        # the same, System.os_time(:millisecond)
 
   `applied_at` is only comparable on this node. `required` lists every release that a patch on
-  the stack `requires`.
+  the stack `requires`. `metadata` is `Hotcode.Spread.metadata/0`, `spread` is
+  `Hotcode.Spread.meta/0`.
   """
   @spec status() :: map()
   def status, do: GenServer.call(__MODULE__, :status)
@@ -1549,7 +1552,7 @@ defmodule Hotcode.Loader do
         {:ok, Map.put(report, :app_restart, reports), st2}
 
       {:error, app, reason, started} ->
-        undo_failed_start(entry, stashes, {app, reason}, started)
+        undo_failed_start(entry, stashes, {app, reason}, started, report.persisted)
     end
   end
 
@@ -1559,13 +1562,16 @@ defmodule Hotcode.Loader do
   end
 
   # An application did not start on the new code: the committed deploy is undone.
-  defp undo_failed_start(entry, stashes, {app, reason}, started) do
+  defp undo_failed_start(entry, stashes, {app, reason}, started, persisted) do
     Logger.error(
       "hotcode: #{app} did not start on the new code (#{inspect(reason)}); undoing the deploy"
     )
 
     Enum.each(started, &Application.stop(&1.app))
-    Store.drop_last()
+
+    # not when this patch was never stored (a replay at boot, a full disk): the last file on disk is
+    # another release's
+    if persisted, do: Store.drop_last()
 
     case undo_deploy(entry, stashes) do
       :ok ->
@@ -1992,7 +1998,7 @@ defmodule Hotcode.Loader do
   # gen_statem or gen_event server loop (or `:sys`'s own handling), `:no` when its whole stack is
   # visible and holds none, `:unknown` when part of it may not be visible (as many frames as the
   # default backtrace depth, 8: the rest is cut off; or a hibernating process, which has none).
-  # `:unknown` is read like `:yes`: as before, a process that does not answer in time is then
+  # `:unknown` is read like `:yes`: a process that does not answer in time is then
   # treated as a holder.
   defp sys_speaker(pid) do
     case Process.info(pid, :current_stacktrace) do

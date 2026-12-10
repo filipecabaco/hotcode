@@ -182,6 +182,14 @@ defmodule Hotcode.TableTest do
       assert rows(name) == [{1, "ann", %{seen: 0}}]
     end
 
+    test "a one-step downgrade leaves rows already at the target alone" do
+      name = table(Lazy, 3, [{:new, 3, %{a: 1, b: 2}}, {:lagging, 2, %{a: 1}}])
+      tables = [%{name: name, mod: Lazy, tid: name, from: 2, to: 3}]
+
+      assert :ok = Table.downgrade(tables)
+      assert rows(name) == [{:lagging, 2, %{a: 1}}, {:new, 2, %{a: 1}}]
+    end
+
     test "a downgrade that fails changes nothing" do
       defmodule BadDown do
         use Hotcode.Table, vsn: 2, name: :hc_t_baddown

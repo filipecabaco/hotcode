@@ -89,7 +89,7 @@ defmodule Hotcode.Application do
 
   defp plain_http_exposed?(ip, tls),
     do:
-      not loopback?(ip) and tls == nil and
+      not loopback?(ip) and tls in [nil, false] and
         not Application.get_env(:hotcode, :insecure_http, false)
 
   defp tls_opts(tls) when tls in [nil, false], do: []
