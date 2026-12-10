@@ -55,5 +55,5 @@ WORKDIR /app
 RUN useradd --uid 1000 --home /app demo && mkdir -p /data && chown demo /data
 COPY --from=build --chown=demo /build/app/_build/prod/rel/demo ./
 USER 1000
-EXPOSE 4000
+EXPOSE 4000 4433/udp 4001/udp
 CMD ["/app/bin/demo", "start"]

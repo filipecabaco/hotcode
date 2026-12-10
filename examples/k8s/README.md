@@ -1,7 +1,7 @@
 # Hot code upgrades on Kubernetes, and what you can see while they happen
 
 A clustered Phoenix LiveView dashboard running as a StatefulSet on a local Kubernetes
-(OrbStack), with Postgres and a swarm of client pods. Each release has its own colour. You can
+(OrbStack), with Postgres and a swarm of clients that call it from outside the cluster. Each release has its own colour. You can
 watch a deploy roll across the pods while every websocket, Postgres connection and process stays
 where it was.
 
@@ -14,6 +14,7 @@ where it was.
 | **health banner**: client errors per second over the last 10 s, and the rollout's progress | green while the release is healthy, blue mid-rollout, solid red for a regression; back to green within seconds of a fix |
 | **node-to-node traffic**: every pod pings every other pod's `Demo.Mesh` twice a second over Erlang distribution; a matrix coloured by the release that answered | the cluster kept talking through the deploy: **lost** stays 0, and mid-rollout the matrix shows old and new code answering each other |
 | **ETS** on each pod: the latest reading of every client, the mesh counters, write counts | tables live as long as their owner process, and a deploy replaces code, not processes: same **owner** pid, same creation time, **writes** keeps counting |
+| **protocols**: HTTP/1.1, HTTP/2, HTTP/3 and UDP; one dot per client, coloured by the release that answered it last; each client checks every answer | connections stay open across releases and no datagram goes unanswered: **dropped** stays 0 for all four. In v12 the UDP **process** pid changes while **socket since** does not |
 | **connected since … · never reloaded** | the dashboard itself is a LiveView process, upgraded under you |
 | **deploy activity**: Hotcode's telemetry from every pod | the rollout pod by pod, catch-ups, refusals and rollbacks |
 
@@ -23,7 +24,8 @@ Needs `docker`, `kubectl`, and OrbStack with Kubernetes enabled (the `orbstack` 
 this directory:
 
 ```
-elixir ctl.exs start      # images, Postgres, 3 pods, 4 swarm pods (64 clients), all on v1,
+elixir ctl.exs start      # images, Postgres, 3 pods, 4 client containers (64 websockets, 16 connections
+                          # each of HTTP/1.1, HTTP/2 and HTTP/3, 16 UDP devices), all on v1,
                           # and the control panel: http://localhost:4100
 open http://localhost:4000
 ```
@@ -34,7 +36,7 @@ if it dies, back after a login, logging to `~/Library/Logs/hotcode-demo-panel.lo
 is a detached process. `elixir ctl.exs panel` (re)starts it, `elixir ctl.exs panel stop` stops
 it, and `elixir ctl.exs stop` removes it along with the cluster.
 
-The control panel lists the eleven versions. Click one to move the cluster there, and watch the
+The control panel lists the twelve versions. Click one to move the cluster there, and watch the
 real `mix hotcode.*` output stream in its output window. It also has buttons for status,
 reset demo (a clean console, and every counter back to 0 in place: no pod restarts, no client
 reconnects), scale (6/12/20) and bake. Every action runs
@@ -47,7 +49,7 @@ elixir ctl.exs goto 7       # up: ONE patch straight to v7, every migration step
 elixir ctl.exs goto 3       # down: signed rollbacks to exactly what ran before, then up if needed
 elixir ctl.exs status       # mix hotcode.status: one line per pod, consistent or not
 elixir ctl.exs reset-metrics  # errors, reconnects, lost pings back to 0, in place
-elixir ctl.exs reset-clients  # restart the client pods instead (spreads them after a scale-up)
+elixir ctl.exs reset-clients  # restart the client containers instead (spreads them after a scale-up)
 elixir ctl.exs kill         # delete a random pod: it comes back from the image and heals itself
 elixir ctl.exs scale 12     # new pods boot v1 from the image and catch up before they are Ready
 elixir ctl.exs bake         # build hotcode-demo:vN with what runs, roll the StatefulSet onto it
@@ -67,6 +69,39 @@ elixir ctl.exs stop
 | v9 | its state migration raises (yellow) | **refused**: the node puts everything back, no other node is touched |
 | v10 | sequence numbers skip (red) | **caught**: the health check sees client errors on the first upgraded pod, and Hotcode rolls back every pod it upgraded. No other pod ever runs it |
 | v11 | the fix (emerald) | the **finale**: passes the health check on every pod, pod by pod |
+| v12 | how the UDP server is started (indigo) | a process **replaced** under traffic: it cannot change in place, so a new one takes its socket and its counts. Not one of the 16 devices loses a datagram, and the HTTP connections stay |
+
+### Every protocol
+
+The clients are Docker containers outside the cluster (`docker ps --filter label=hotcode-demo=swarm`).
+They know one address, the LoadBalancer's, so what they measure is what a user would: every
+connection crosses the LoadBalancer and the Service before it reaches a pod.
+
+| protocol | port | served by | what holds the connection |
+|---|---|---|---|
+| websocket | 4000/tcp | Bandit, a Phoenix channel | a process per connection; the channel's state is migrated |
+| HTTP/1.1, kept alive | 4000/tcp | Bandit, `DemoWeb.Hit` | a process per connection, in Bandit |
+| HTTP/2 | 4000/tcp | Bandit, `DemoWeb.Hit` | the same, and a process per request |
+| HTTP/3 | 4433/udp | `quic`, `Demo.H3` | a process per connection, in the library |
+| UDP | 4001/udp | `Demo.Udp` | nothing: every device shares one socket, in one process |
+
+The TCP ones need nothing from the app: a deploy touches neither the listener nor the connections,
+and each request runs the release of the moment. (HTTP/2 here is without TLS, which clients accept
+and browsers do not.) UDP takes more, because its clients share one socket on a fixed port:
+
+* `Demo.H3` (port 4433): HTTP/3 with the pure Erlang `quic` package. Its connections belong to the
+  library's processes, which no deploy touches. The handler is a module, so each request runs the
+  release of the moment.
+* `Demo.Udp` (port 4001): a GenServer with the socket and every device's count in its state. It
+  opens the socket with `Hotcode.UDP.open/2`, and `config :hotcode, retain_state: [Demo.Udp]`
+  keeps it when v12 replaces the process. With `:gen_udp.open/2` the new process would find the
+  port taken by the old one.
+
+A port is TCP unless it says `protocol: UDP`: in the pod, the Service **and** the NetworkPolicy.
+The guide is [UDP, HTTP/3 and other datagram protocols](../../docs/guides/udp.md).
+
+The counts are per pod, so a pod that dies (`kill`) does show up as dropped connections and lost
+datagrams: nothing carries a connection to another machine.
 
 ### Self-healing
 
@@ -91,9 +126,8 @@ then up to v3.
 
 ## More nodes
 
-`elixir ctl.exs scale 30` runs 30 app pods (plus 4 swarm pods holding 64 websockets, and
-Postgres) in about 2.3 GiB. Each pod is about 59 MiB, down from about 140, because of three
-settings in `k8s/demo.yaml`:
+`elixir ctl.exs scale 30` runs 30 app pods (plus the 4 client containers, and Postgres) in about
+2.3 GiB. Each pod is about 59 MiB, down from about 140, because of three settings in `k8s/demo.yaml`:
 
 * `RELEASE_MODE=interactive`: modules load on first use, 347 instead of all 1,556 at boot.
   Hotcode diffs, checks and rolls back not-yet-loaded modules from disk.
@@ -132,7 +166,10 @@ the same shape of manifest for your app. The guide "Containers and Kubernetes"
   (the image's build stage:                                   preflight on all, then one at a time,
    same OTP, Elixir, paths;                                   health-checked
    holds the private key)
-                                     swarm pods ──ws──▶ Service demo:4000 ◀── your browser
+                                     swarm, outside ──ws──▶ Service demo:4000 ◀── your browser
+                                                ──h1, h2──▶     demo:4000
+                                                ──h3──▶         demo:4433/udp
+                                                ─udp──▶         demo:4001/udp
   a new pod ──joins (dns_cluster)──▶ convergence pulls its peers' patches ──▶ /readyz 200
 ```
 

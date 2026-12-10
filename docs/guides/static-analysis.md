@@ -225,7 +225,7 @@ end
 ```
 
 `HC0006` for loops that wait in `:gen_tcp.accept`, `:ssl.transport_accept`, `:socket.accept` or
-a `recv` instead of `receive`. The loop stays on the code it started on, is not a `gen_server`
+a `recv` (`:gen_udp.recv` too) instead of `receive`. The loop stays on the code it started on, is not a `gen_server`
 so it cannot be suspended, and blocks the next deploy as lingering code. Call
 `__MODULE__.accept_loop(listen)`, or let ThousandIsland or Ranch own the loop. A recursive
 `recv` that reads one body and returns is fine: disable the check on that line.

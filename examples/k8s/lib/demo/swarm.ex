@@ -1,9 +1,13 @@
 defmodule Demo.Swarm do
   @moduledoc """
-  The client pods (ROLE=swarm). Each client holds ONE websocket to the `demo` Service, joins
+  The clients (ROLE=swarm): Docker containers outside the cluster, which come in through its
+  LoadBalancer. Each client holds ONE websocket to the `demo` Service, joins
   its own channel once and streams a random walk, four readings a second. It checks every reply
   itself: `n` must rise by exactly one. A closed socket is a reconnect, a wrong `n` is an error;
   both are sent along with the next reading so the dashboard can show them.
+
+  A few more per pod speak HTTP/1.1 and HTTP/2 (`Demo.Swarm.Http`), HTTP/3 (`Demo.Swarm.H3`)
+  and plain UDP (`Demo.Swarm.Udp`).
 
   This code is never hot-upgraded: it plays the part of users' browsers and devices.
   """
@@ -17,9 +21,20 @@ defmodule Demo.Swarm do
     pod = Application.get_env(:demo, :pod)
 
     children =
-      for i <- 1..cfg[:clients] do
+      for {kind, run, count} <- [
+            {:ws, &__MODULE__.client/2, cfg[:clients]},
+            {:h1, &Demo.Swarm.Http.client(:http1, &1, &2), cfg[:h1]},
+            {:h2, &Demo.Swarm.Http.client(:http2, &1, &2), cfg[:h2]},
+            {:h3, &Demo.Swarm.H3.client/2, cfg[:h3]},
+            {:udp, &Demo.Swarm.Udp.client/2, cfg[:udp]}
+          ],
+          i <- 1..count//1 do
         id = "#{pod |> String.split("-") |> List.last()}-#{i}"
-        Supervisor.child_spec({Task, fn -> client(cfg, id) end}, id: i, restart: :permanent)
+
+        Supervisor.child_spec({Task, fn -> run.(cfg, id) end},
+          id: {kind, i},
+          restart: :permanent
+        )
       end
 
     Supervisor.init(children, strategy: :one_for_one, max_restarts: 1_000)

@@ -629,7 +629,7 @@ defmodule HotcodeAudit do
       loop =
         cond do
           not Regex.match?(
-            ~r/\breceive\b|:gen_tcp\.(accept|recv)\(|:ssl\.(transport_accept|recv)\(|:socket\.(accept|recv)\(/,
+            ~r/\breceive\b|:gen_tcp\.(accept|recv)\(|:gen_udp\.recv\(|:ssl\.(transport_accept|recv)\(|:socket\.(accept|recv|recvfrom|recvmsg)\(/,
             body
           ) ->
             []

@@ -37,9 +37,14 @@ connections.
 | reason | why |
 |---|---|
 | `{:linked_pids, _}` | the state points at processes linked to the old one; they die with it |
-| `{:foreign_ports, _}` / `{:unsupported_ports, _}` | ports the holder cannot move (files, external programs) |
+| `{:foreign_ports, _}` / `{:unsupported_ports, _}` | ports the holder cannot move (files, external programs, SCTP), or a socket of another process |
 | `{:listening_sockets, _}` | the replacement's own `init/1` must bind the port; handing it the old state would leave it holding a closed listener |
-| `{:socket_backend_sockets, _}` | sockets of the `:socket` inet backend are not ports, so they cannot be handed over and would silently close |
+| `{:socket_backend_sockets, _}` | sockets of the `:socket` module itself: a read in progress belongs to the old process. (`:gen_tcp` and `:gen_udp` with `inet_backend: :socket` are handed over) |
+| `{:tls_sockets, _}` | a TLS or DTLS connection (`:ssl`) is a process that closes when its owner goes |
+| `{:quic_connections, _}` | so is a QUIC or HTTP/3 connection of the `quic` package |
+
+A UDP server on a fixed port must open it with `Hotcode.UDP.open/2`, or its replacement cannot
+bind it: see [UDP and HTTP/3](udp.md).
 
 The check does not prove a handoff safe: a state can still reference an ETS table or a monitor
 owned by the old process. Handoff is therefore opt-in for ordinary use (see below).

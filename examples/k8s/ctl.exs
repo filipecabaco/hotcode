@@ -2,14 +2,15 @@
 #
 # Drives the hot-upgrade demo on a local Kubernetes (OrbStack) with the real Hotcode mix tasks.
 #
-#   elixir ctl.exs start       build the images, deploy Postgres + 3 pods + the swarm (v1)
+#   elixir ctl.exs start       build the images, deploy Postgres + 3 pods (v1), start the swarm: the
+#                              clients, in Docker containers OUTSIDE the cluster
 #   elixir ctl.exs up          hot-deploy the next version to every pod
 #   elixir ctl.exs down        signed rollback of the last deploy, on every pod
 #   elixir ctl.exs goto N      up or down until the cluster runs version N
 #   elixir ctl.exs status      `mix hotcode.status`: what each pod runs, whether they agree
 #   elixir ctl.exs scale N     change the number of pods: a new one boots the image's code, then
 #                              catches up with its peers (convergence) before it is Ready
-#   elixir ctl.exs reset-clients  restart the client pods: reconnects and errors back to 0
+#   elixir ctl.exs reset-clients  restart the client containers: reconnects and errors back to 0
 #   elixir ctl.exs reset-metrics  zero the clients' errors and reconnects and the mesh's lost
 #                              pings, in place: nothing restarts, nothing reconnects
 #   elixir ctl.exs kill        delete a random pod: its replacement boots the image's release,
@@ -20,7 +21,7 @@
 #                              that outlives this terminal: a launchd agent on macOS (restarted
 #                              if it dies, back after a reboot), a detached process elsewhere
 #   elixir ctl.exs panel stop  stop it
-#   elixir ctl.exs stop        delete the namespace, the builder container and the panel
+#   elixir ctl.exs stop        delete the namespace, the swarm, the builder container and the panel
 #
 # This script only picks versions and moves files. Everything Kubernetes-specific is Hotcode's
 # own toolkit, run inside a container shaped like a CI deploy job (the image's build stage +
@@ -70,7 +71,9 @@ defmodule Ctl do
   @ns "hotcode-demo"
   @target "k8s://hotcode-demo/statefulset/demo"
   @builder "hotcode-demo-builder"
-  @last 11
+  @swarm_label "hotcode-demo=swarm"
+  @swarm_size 4
+  @last 12
   # releases the cluster is expected to stop, and what stops them; never part of another
   # version's code (v11 is built on v8)
   @bad %{
@@ -96,7 +99,10 @@ defmodule Ctl do
       "REFUSED on purpose: its state migration raises, so every node keeps what it runs (yellow)",
     10 =>
       "a REGRESSION (sequence numbers skip): the health check catches it and Hotcode rolls it back by itself (red)",
-    11 => "the FIX for v10: healthy, so it rolls out pod by pod past every health check (emerald)"
+    11 =>
+      "the FIX for v10: healthy, so it rolls out pod by pod past every health check (emerald)",
+    12 =>
+      "the UDP server's PROCESS is replaced: same socket, same counts, no datagram lost (indigo)"
   }
 
   def main(["start" | _]), do: start()
@@ -163,9 +169,7 @@ defmodule Ctl do
     exec!(["mix", "hotcode.gen_key", "operator", "--dir", "/build/keys"])
     pub = exec!(["cat", "/build/keys/operator.pub"]) |> String.trim()
 
-    step(
-      "namespace, secret (cookie + PUBLIC key + database), Postgres, the StatefulSet, the swarm"
-    )
+    step("namespace, secret (cookie + PUBLIC key + database), Postgres, the StatefulSet")
 
     sh!("kubectl", ["create", "namespace", @ns, "--dry-run=client", "-o", "yaml"])
     |> apply_stdin()
@@ -194,8 +198,10 @@ defmodule Ctl do
     sh!("kubectl", ["-n", @ns, "rollout", "status", "statefulset/demo", "--timeout=300s"])
     # the swarm connects once and stays: start it after every pod is Ready, so the clients
     # spread over all of them (long-lived connections never rebalance by themselves)
-    sh!("kubectl", ["-n", @ns, "rollout", "restart", "deploy/swarm"])
-    sh!("kubectl", ["-n", @ns, "rollout", "status", "deploy/swarm", "--timeout=120s"])
+    step("the swarm: #{@swarm_size} client containers, outside the cluster")
+    # a pod is Ready a few seconds before the LoadBalancer sends it anything
+    Process.sleep(5_000)
+    start_swarm()
 
     write_run(%{"current" => 1, "stack" => []})
     panel()
@@ -283,7 +289,8 @@ defmodule Ctl do
   end
 
   # The builder's sources = the base, then each overlay up to v, in order. `docker cp` keeps
-  # old modification times; the toolkit's compile guard recompiles whatever content changed.
+  # old modification times, and lib/demo.ex is the same size in most versions: without the touch,
+  # Mix takes it for the file it already compiled, and the patch leaves it out.
   defp install(v) do
     exec!(["rm", "-rf", "/build/app/lib"])
     sh!("docker", ["cp", Path.join(@root, "lib"), "#{@builder}:/build/app/lib"])
@@ -292,6 +299,8 @@ defmodule Ctl do
       overlay = Path.join(@root, "versions/v#{o}/lib") <> "/."
       sh!("docker", ["cp", overlay, "#{@builder}:/build/app/lib/"])
     end
+
+    exec!(~w(find /build/app/lib -name *.ex -exec touch {} +))
   end
 
   # -- status, scale, bake ----------------------------------------------------------------
@@ -318,9 +327,69 @@ defmodule Ctl do
   # zero: a clean slate before showing a regression. (This drops their sockets, on purpose.)
   defp reset_clients do
     step("restart the swarm: new clients, counters back to zero")
-    sh!("kubectl", ["-n", @ns, "rollout", "restart", "deploy/swarm"])
-    sh!("kubectl", ["-n", @ns, "rollout", "status", "deploy/swarm", "--timeout=120s"])
+    start_swarm()
     IO.puts("clients reconnected; reconnects and errors start from 0")
+  end
+
+  # The users: plain Docker containers (the same image, ROLE=swarm), not pods. They come in from
+  # outside, through the LoadBalancer, like anyone else, and share nothing with the cluster.
+  defp start_swarm do
+    stop_swarm()
+    host = load_balancer(30)
+
+    for _ <- 1..@swarm_size do
+      # new ids each time, so a client is never taken for the one it replaces
+      name = "swarm-" <> (:crypto.strong_rand_bytes(3) |> Base.encode16(case: :lower))
+
+      env = [
+        POD_NAME: name,
+        ROLE: "swarm",
+        SWARM_HOST: host,
+        SWARM_CLIENTS: 16,
+        SWARM_H1: 4,
+        SWARM_H2: 4,
+        SWARM_H3: 4,
+        SWARM_UDP: 4,
+        RELEASE_TMP: "/tmp",
+        RELEASE_MODE: "interactive",
+        ERL_FLAGS: "+S 1:1 +SDcpu 1:1 +SDio 1 +A 1 +sbwt none +sbwtdcpu none +sbwtdio none"
+      ]
+
+      sh!(
+        "docker",
+        ~w(run -d --name hotcode-demo-#{name} --label #{@swarm_label} --restart on-failure) ++
+          ~w(--memory 128m --read-only --tmpfs /tmp --cap-drop ALL) ++
+          ~w(--security-opt no-new-privileges) ++
+          Enum.flat_map(env, fn {k, v} -> ["-e", "#{k}=#{v}"] end) ++ ["hotcode-demo:v1"]
+      )
+    end
+
+    IO.puts("  #{@swarm_size} containers, calling #{host}")
+  end
+
+  defp stop_swarm do
+    {ids, 0} = sh("docker", ["ps", "-aq", "--filter", "label=#{@swarm_label}"])
+
+    case String.split(ids) do
+      [] -> :ok
+      ids -> sh!("docker", ["rm", "-f" | ids])
+    end
+  end
+
+  # the address of the `demo` Service outside the cluster
+  defp load_balancer(0), do: fail("the demo Service has no LoadBalancer address")
+
+  defp load_balancer(tries) do
+    path = "jsonpath={.status.loadBalancer.ingress[0]['ip','hostname']}"
+
+    case sh!("kubectl", ["-n", @ns, "get", "service/demo", "-o", path]) |> String.trim() do
+      "" ->
+        Process.sleep(1_000)
+        load_balancer(tries - 1)
+
+      address ->
+        address
+    end
   end
 
   # Self-healing, the part Kubernetes cannot do alone: it replaces the pod, but from the IMAGE,
@@ -512,9 +581,10 @@ defmodule Ctl do
   defp stop do
     sh("kubectl", ["delete", "namespace", @ns, "--wait=false"])
     sh("docker", ["rm", "-f", @builder])
+    stop_swarm()
     File.rm(run_file())
     panel_stop()
-    IO.puts("deleted namespace #{@ns} and the builder container (images kept)")
+    IO.puts("deleted namespace #{@ns}, the swarm and the builder container (images kept)")
   end
 
   # -- control panel ----------------------------------------------------------------------

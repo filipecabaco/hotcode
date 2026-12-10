@@ -24,7 +24,7 @@ Kubernetes, with a dashboard that shows it happening.
 ## Start from the generator
 
 ```
-mix hotcode.gen.k8s --name web --namespace shop --image web:1
+mix hotcode.gen.k8s --name web --namespace shop --image web:1    # HTTP/3 or other UDP: --udp-port 4433
 ```
 
 writes `k8s/hotcode.yaml` (a StatefulSet, a headless Service for clustering, a Service for

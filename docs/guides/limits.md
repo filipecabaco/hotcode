@@ -84,6 +84,9 @@ release does not contain. Use it to veto, for example while a long backfill is s
 * Plain ETS tables are not migrated. A `Hotcode.Table` is (see
   [state migration](state-migration.md#ets-tables)).
 * A plain `spawn` loop never leaves the code it started on.
+* A connection held by a NIF (QUIC through `quicer`) in the state of a process that is swapped: it
+  is an opaque reference, and it closes. And a closure given to an HTTP/3 server as its handler,
+  which is kept in a library process: see [UDP and HTTP/3](udp.md#http3-and-quic).
 * The assigns of a Phoenix channel or LiveView beyond its structs, unless its module has a
   `code_change/3` (see [state migration](state-migration.md#phoenix-channels-and-liveviews)), and
   the assigns of a LiveComponent.
@@ -103,8 +106,9 @@ release does not contain. Use it to veto, for example while a long backfill is s
 * Rollback needs the old binary, which the VM does not keep. If Hotcode cannot prove that the
   binary it has is what is loaded, the deploy is blocked.
 * An in-place application restart keeps statically supervised `gen_*` workers with safe state.
-  Plain processes, `Agent` and `Task` children, listening sockets and `:ssl` connections are lost
-  and reported. Between the new `start/2` and the restore, a restarted worker runs on the state
+  Plain processes, `Agent` and `Task` children, listening sockets, `:ssl` and QUIC connections are
+  lost and reported, and so is a UDP server on a fixed port that does not use
+  [`Hotcode.UDP.open/2`](udp.md). Between the new `start/2` and the restore, a restarted worker runs on the state
   its own `init/1` built, so a call answered in that moment sees fresh state
   ([what to do about it](restart-free.md#between-start-and-restore)).
 * If the old code cannot be put back after a failed migration, the processes not yet migrated are

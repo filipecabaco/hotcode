@@ -3,7 +3,7 @@ defmodule Demo.Application do
   use Application
 
   # Never changes between versions: no deploy touches the pool, the listener, the cluster or
-  # the ETS tables.
+  # the ETS tables. (v12 changes the children of Demo.Edge.)
   @impl true
   def start(_type, _args) do
     children =
@@ -23,6 +23,7 @@ defmodule Demo.Application do
             Demo.Tables,
             Demo.Mesh,
             Demo.Reporter,
+            Demo.Edge,
             DemoWeb.Endpoint
           ]
       end

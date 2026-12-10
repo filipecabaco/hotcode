@@ -140,6 +140,7 @@ defmodule Demo.Mesh do
          # what this node's clients report: the dashboard's health banner turns it into a rate
          errors: Demo.Health.client_errors(),
          ets: Demo.Tables.info(),
+         edge: Demo.Tables.edge(),
          at: System.system_time(:millisecond)
        }}
     )

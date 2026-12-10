@@ -1,9 +1,10 @@
 # Examples
 
 Two examples. [`k8s/`](k8s/README.md) runs a clustered Phoenix LiveView dashboard as a
-StatefulSet on a local Kubernetes (OrbStack): eleven versions moved forward and back with
+StatefulSet on a local Kubernetes (OrbStack): twelve versions moved forward and back with
 `k8s://` targets from a container shaped like a CI deploy job, a regression caught by the
-health-gated roll, pods that catch up before they are Ready, and a control panel to drive it.
+health-gated roll, pods that catch up before they are Ready, HTTP/1.1,
+HTTP/2, HTTP/3 and UDP traffic that a deploy does not drop, and a control panel to drive it.
 See the guide [Containers and Kubernetes](../docs/guides/containers.md).
 
 The other is the whole library at work: [`pulse/`](pulse/README.md) is a small Phoenix

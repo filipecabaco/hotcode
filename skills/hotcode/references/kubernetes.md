@@ -22,7 +22,7 @@ Ask, and write down the answers:
 ## Generate, then adapt
 
 ```
-mix hotcode.gen.k8s --name APP --namespace NS --image IMAGE:TAG [--replicas 3] [--http-port 4000]
+mix hotcode.gen.k8s --name APP --namespace NS --image IMAGE:TAG [--replicas 3] [--http-port 4000] [--udp-port 4433]
 ```
 
 It writes `k8s/hotcode.yaml` and `rel/env.sh.eex` (refuses to overwrite without `--force`) and

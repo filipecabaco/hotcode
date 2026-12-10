@@ -14,6 +14,7 @@ versions it runs on, what it does not do, and how it is tested.
 | behaviours hosted by a library (GenStage, `gen_event`) | list the host in `hosts:` | [Hosted behaviours](state-migration.md#behaviours-hosted-by-a-library) |
 | supervisor children added, removed or changed | reconciled in place after the deploy; `retain_state:` keeps a changed child's state | [Supervision](restart-free.md#supervision-reconciliation) |
 | a process that has to be replaced | `Hotcode.Swap.child/3` passes its state and sockets through `Hotcode.Holder` and re-sends its waiting mailbox; `Hotcode.Swap.swapping?/0` tells `terminate/2` not to close them | [Restart-free replacement](restart-free.md) |
+| a UDP server on a fixed port, or an HTTP/3 server | `Hotcode.UDP.open/2` gives a replacement the socket it takes over; HTTP/3 connections stay open across deploys | [UDP and HTTP/3](udp.md) |
 | `Application.start/2`, or a replaced `@on_load` or NIF module | `Hotcode.AppSwap` restarts that one application inside the VM, when the signers ask for it and the operator allows it | [In-place restart](restart-free.md#in-place-application-restart) |
 | a new NIF version | a new module beside the old one; the facade switches in the atomic load | [NIFs](restart-free.md#nifs-ship-a-new-module-beside-the-old-one) |
 | a dependency bump | shipped like your own code and classified by semver; a major bump needs the signers' `--accept-major` | [Dependency bumps](operations.md#dependency-bumps) |

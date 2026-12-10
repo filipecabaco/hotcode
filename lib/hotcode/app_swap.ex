@@ -47,7 +47,9 @@ defmodule Hotcode.AppSwap do
   running application depends on.
   """
 
+  require Logger
   alias Hotcode.{Audit, Handoff, Holder, Hook}
+  alias Hotcode.Handoff.Socket
 
   @never ~w(kernel stdlib elixir compiler crypto erts sasl public_key ssl inets asn1 logger mix iex hotcode telemetry)a
   # Entries are held for as long as the restart can plausibly take; the clock for
@@ -139,8 +141,8 @@ defmodule Hotcode.AppSwap do
   stashed worker its state and sockets back. `targets` are `Hotcode.StructMigrator`
   targets for the state. Never raises.
   """
-  def start_and_restore(%{app: app} = stash, targets) do
-    case Application.ensure_all_started(app, stash.type) do
+  def start_and_restore(stash, targets) do
+    case ensure_started(stash) do
       {:ok, _} -> {:ok, restore(stash, targets)}
       {:error, reason} -> {:error, {:start_failed, reason}}
     end
@@ -151,8 +153,8 @@ defmodule Hotcode.AppSwap do
   end
 
   @doc "Starts the app only (its NEW `start/2`, same restart type). State is restored separately."
-  def start(%{app: app, type: type}) do
-    case Application.ensure_all_started(app, type) do
+  def start(stash) do
+    case ensure_started(stash) do
       {:ok, _} -> :ok
       {:error, reason} -> {:error, {:start_failed, reason}}
     end
@@ -160,6 +162,40 @@ defmodule Hotcode.AppSwap do
     e -> {:error, {:crashed, Exception.message(e)}}
   catch
     kind, reason -> {:error, {:crashed, {kind, reason}}}
+  end
+
+  # A UDP server that does not use `Hotcode.UDP.open/2` cannot bind a port whose socket is in
+  # the holder, so neither this version of the app nor the previous one would start. Those
+  # sockets are given up (their workers are then reported as dropped) and the start retried.
+  defp ensure_started(%{app: app, type: type} = stash) do
+    case Application.ensure_all_started(app, type) do
+      {:ok, _} = ok -> ok
+      {:error, reason} = error -> retry_without_udp(Socket.address_in_use?(reason), stash, error)
+    end
+  end
+
+  defp retry_without_udp(false = _address_in_use?, _stash, error), do: error
+
+  defp retry_without_udp(true = _address_in_use?, stash, error) do
+    case udp_keys(stash) do
+      [] ->
+        error
+
+      keys ->
+        Logger.error(
+          "hotcode: #{stash.app} could not bind an address that a held UDP socket still has; " <>
+            "giving up #{length(keys)} handed-over worker(s) and starting it again. " <>
+            "Open the socket with Hotcode.UDP.open/2 to keep it."
+        )
+
+        Enum.each(keys, &Holder.drop/1)
+        Application.ensure_all_started(stash.app, stash.type)
+    end
+  end
+
+  defp udp_keys(stash) do
+    keys = Enum.map(stash.kept, & &1.key) ++ stash.dynamic
+    Enum.filter(keys, fn key -> key |> Holder.sockets() |> Enum.any?(&Socket.udp?/1) end)
   end
 
   @doc "Gives a started app's stashed workers their state and sockets back. Never raises."

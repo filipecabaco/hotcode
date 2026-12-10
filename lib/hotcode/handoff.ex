@@ -8,7 +8,9 @@ defmodule Hotcode.Handoff do
   ## What can be handed off
 
     * the process state, any term
-    * inet sockets the process owns (`:gen_tcp` / `:gen_udp`, listening or connected)
+    * sockets the process owns: TCP connections (`:gen_tcp`) and UDP sockets, bound or connected
+      (`:gen_udp`), on the default or the `:socket` inet backend. A UDP server on a fixed port
+      opens it with `Hotcode.UDP.open/2`, so that its replacement can
 
   ## What cannot, and is refused (`unsafe/2`)
 
@@ -16,69 +18,65 @@ defmodule Hotcode.Handoff do
   would not recognise:
 
     * pids **linked** to the old process (helpers that exit with it)
-    * other ports (files, external programs) and non-inet sockets (`:ssl` sockets
-      are processes, not ports: keep those in place)
+    * listening TCP sockets, other ports (files, external programs, SCTP) and sockets of the
+      `:socket` module
+    * TLS and DTLS sockets (`:ssl`) and QUIC or HTTP/3 connections (`:quic`): these are
+      processes that close the connection when their owner goes. Upgrade their owner in place
 
   The check is a safety net, not a proof: a state can still reference an ETS table
-  or a monitor owned by the old process. Handoff is opt-in for that reason (see
+  or a monitor owned by the old process, and a connection of a NIF (msquic through `:quicer`)
+  is an opaque reference nobody can recognise. Handoff is opt-in for that reason (see
   `Hotcode.Swap`).
   """
 
+  alias Hotcode.Handoff.Socket
   alias Hotcode.{Holder, StructMigrator}
 
   @doc "Why this process should NOT be handed off. `[]` means nothing found."
   def unsafe(pid, state) do
     links = pid |> Process.info(:links) |> elem(1) |> Enum.filter(&is_pid/1) |> MapSet.new()
-    owned = pid |> owned_ports() |> MapSet.new()
-    {pids, ports} = collect(state)
+    ports = Socket.ports(pid)
+    owned = Socket.owned(pid, state)
+    found = Socket.mentioned(state)
 
-    linked = pids |> Enum.filter(&MapSet.member?(links, &1)) |> Enum.uniq()
-    foreign = ports |> Enum.reject(&MapSet.member?(owned, &1)) |> Enum.uniq()
+    reasons = [
+      linked_pids: Enum.filter(found.pids, &MapSet.member?(links, &1)),
+      foreign_ports:
+        Enum.reject(found.ports, &(&1 in ports)) ++ Enum.reject(found.backend, &(&1 in owned)),
+      unsupported_ports: ports -- owned,
+      # A listening socket is never handed off: the replacement's own init must bind the
+      # port, and giving it the old state would leave it holding a closed listener.
+      listening_sockets: Enum.filter(owned, &Socket.listening?/1),
+      # sockets of the `:socket` module itself may have a read in progress that belongs to the
+      # old process, which the new one would never hear of
+      socket_backend_sockets: length(found.raw),
+      # these are processes that close the connection when their owner goes
+      tls_sockets: length(found.tls),
+      quic_connections: quic_connections(pid, found.pids)
+    ]
 
-    other =
-      Enum.filter(
-        owned,
-        &(Port.info(&1, :name) not in [{:name, ~c"tcp_inet"}, {:name, ~c"udp_inet"}])
-      )
-
-    # A listening socket is never handed off: the replacement's own init must bind the
-    # port, and giving it the old state would leave it holding a closed listener.
-    listening = Enum.filter(owned, &listening?/1)
-
-    # sockets of the `:socket` inet backend are not ports: they cannot be handed over
-    # and would silently close with the old process
-    backend = backend_sockets(state)
-
-    if(linked == [], do: [], else: [{:linked_pids, linked}]) ++
-      if(foreign == [], do: [], else: [{:foreign_ports, foreign}]) ++
-      if(other == [], do: [], else: [{:unsupported_ports, other}]) ++
-      if(listening == [], do: [], else: [{:listening_sockets, listening}]) ++
-      if backend == 0, do: [], else: [{:socket_backend_sockets, backend}]
+    for {reason, what} <- reasons,
+        what not in [[], 0],
+        do: {reason, if(is_list(what), do: Enum.uniq(what), else: what)}
   end
 
-  defp backend_sockets(term), do: count_backend(term, 0)
+  # The pure Erlang QUIC and HTTP/3 library (`:quic`): a connection is a process that monitors
+  # its owner, and stops with it.
+  defp quic_connections(owner, pids) do
+    watching =
+      case Process.info(owner, :monitored_by) do
+        {:monitored_by, list} -> list
+        nil -> []
+      end
 
-  defp count_backend({:"$inet", _mod, _}, n), do: n + 1
-  defp count_backend({:"$socket", _}, n), do: n + 1
-  defp count_backend(%{__struct__: _} = s, n), do: s |> Map.from_struct() |> count_backend(n)
+    for pid <- pids, pid in watching, node(pid) == node(), quic?(pid), do: pid
+  end
 
-  defp count_backend(map, n) when is_map(map),
-    do: Enum.reduce(map, n, fn {k, v}, a -> count_backend(v, count_backend(k, a)) end)
-
-  defp count_backend([h | t], n), do: count_backend(t, count_backend(h, n))
-
-  defp count_backend(t, n) when is_tuple(t),
-    do: t |> Tuple.to_list() |> Enum.reduce(n, &count_backend/2)
-
-  defp count_backend(_, n), do: n
-
-  defp listening?(port) do
-    case :prim_inet.getstatus(port) do
-      {:ok, status} -> :listen in status
+  defp quic?(pid) do
+    case :proc_lib.translate_initial_call(pid) do
+      {mod, _, _} -> mod in [:quic_connection, :quic_h3_connection]
       _ -> false
     end
-  catch
-    _, _ -> false
   end
 
   @doc """
@@ -92,12 +90,13 @@ defmodule Hotcode.Handoff do
       pid,
       fn state ->
         sockets =
-          for port <- owned_ports(self()),
-              Port.info(port, :name) in [{:name, ~c"tcp_inet"}, {:name, ~c"udp_inet"}] do
-            {:ok, [active: active]} = :inet.getopts(port, [:active])
-            :ok = :inet.setopts(port, active: false)
-            :ok = transfer(port, holder)
-            {port, active}
+          for socket <- Socket.owned(self(), state) do
+            {:ok, [active: active]} = :inet.getopts(socket, [:active])
+            :ok = :inet.setopts(socket, active: false)
+            # before the transfer: nothing can arrive any more, so the order is kept
+            Socket.flush(socket, &send(holder, &1))
+            :ok = Socket.transfer(socket, holder)
+            {socket, active}
           end
 
         :ok = Holder.deposit(key, state, sockets, ttl)
@@ -117,7 +116,16 @@ defmodule Hotcode.Handoff do
   """
   def restore(pid, key, targets \\ %{}) do
     with {:ok, held} <- Holder.state(key) |> ok_or(:no_such_handoff) do
-      :sys.replace_state(pid, fn _fresh -> StructMigrator.migrate(held, targets) end, 10_000)
+      :sys.replace_state(
+        pid,
+        fn fresh ->
+          restored = StructMigrator.migrate(held, targets)
+          close_orphans(fresh, restored)
+          restored
+        end,
+        10_000
+      )
+
       Holder.attach(key, pid)
     end
   catch
@@ -127,26 +135,21 @@ defmodule Hotcode.Handoff do
   defp ok_or({:ok, _} = ok, _), do: ok
   defp ok_or(_, reason), do: {:error, reason}
 
-  def owned_ports(pid),
-    do: for(p <- Port.list(), Port.info(p, :connected) == {:connected, pid}, do: p)
+  # Runs inside the new process. A UDP socket its init/1 opened is named only in the state that
+  # is being replaced. Left open it would leak and, on a shared port (`reuseport`), take a share
+  # of the datagrams and answer none of them.
+  defp close_orphans(fresh, restored) do
+    opened = Socket.mentioned(fresh)
+    kept = Socket.mentioned(restored)
 
-  defp transfer(port, holder) do
-    case Port.info(port, :name) do
-      {:name, ~c"udp_inet"} -> :gen_udp.controlling_process(port, holder)
-      _ -> :gen_tcp.controlling_process(port, holder)
+    for socket <- Socket.owned(self(), fresh),
+        Socket.udp?(socket),
+        socket in opened.ports or socket in opened.backend,
+        socket not in kept.ports and socket not in kept.backend do
+      Socket.close(socket)
+      Socket.flush(socket, fn _ -> :ok end)
     end
   end
 
-  # pids and ports mentioned anywhere in a term
-  defp collect(term), do: collect(term, {[], []})
-  defp collect(pid, {p, o}) when is_pid(pid), do: {[pid | p], o}
-  defp collect(port, {p, o}) when is_port(port), do: {p, [port | o]}
-  defp collect(%{__struct__: _} = s, acc), do: s |> Map.from_struct() |> collect(acc)
-
-  defp collect(map, acc) when is_map(map),
-    do: Enum.reduce(map, acc, fn {k, v}, a -> collect(v, collect(k, a)) end)
-
-  defp collect([h | t], acc), do: collect(t, collect(h, acc))
-  defp collect(t, acc) when is_tuple(t), do: t |> Tuple.to_list() |> Enum.reduce(acc, &collect/2)
-  defp collect(_, acc), do: acc
+  def owned_ports(pid), do: Socket.ports(pid)
 end

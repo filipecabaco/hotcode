@@ -97,6 +97,7 @@ defmodule Hotcode.MixProject do
           title: "Restart-free replacement",
           filename: "restart-free"
         ],
+        "docs/guides/udp.md": [title: "UDP and HTTP/3", filename: "udp"],
         "docs/guides/clusters.md": [title: "Clusters and mixed versions", filename: "clusters"],
         "docs/guides/epidemic-rollout.md": [
           title: "Rolling out to a large cluster",
@@ -196,6 +197,7 @@ defmodule Hotcode.MixProject do
         "Restart-free replacement": [
           Hotcode.Holder,
           Hotcode.Handoff,
+          Hotcode.UDP,
           Hotcode.Swap,
           Hotcode.Supervision,
           Hotcode.AppSwap

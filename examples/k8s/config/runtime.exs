@@ -1,7 +1,7 @@
 import Config
 
-# ROLE=server: the clustered web app (the StatefulSet). ROLE=swarm: the client pods that hold
-# websockets open against it (same image, nothing else started).
+# ROLE=server: the clustered web app (the StatefulSet). ROLE=swarm: the client containers,
+# outside the cluster, that hold connections to it open (same image, nothing else started).
 role = System.get_env("ROLE", "server")
 pod = System.get_env("POD_NAME", "local")
 
@@ -21,7 +21,12 @@ config :demo, DemoWeb.Endpoint,
 config :demo, Demo.Swarm,
   host: System.get_env("SWARM_HOST", "demo"),
   port: String.to_integer(System.get_env("SWARM_PORT", "4000")),
-  clients: String.to_integer(System.get_env("SWARM_CLIENTS", "12"))
+  clients: String.to_integer(System.get_env("SWARM_CLIENTS", "12")),
+  # connections of each HTTP version, and devices sending UDP datagrams
+  h1: String.to_integer(System.get_env("SWARM_H1", "4")),
+  h2: String.to_integer(System.get_env("SWARM_H2", "4")),
+  h3: String.to_integer(System.get_env("SWARM_H3", "4")),
+  udp: String.to_integer(System.get_env("SWARM_UDP", "4"))
 
 # Only the server pods get a public key. The machine that builds and signs patches never sets
 # it, so this configures nothing there.
@@ -30,6 +35,8 @@ if public_key = System.get_env("HOTCODE_PUBKEY") do
     trusted_keys: [%{name: "operator", public: public_key}],
     audience: System.get_env("HOTCODE_AUDIENCE", "demo-k8s"),
     allowed_prefixes: ["Demo", "DemoWeb"],
+    # v12 changes this child's spec, so the process is replaced: keep its state and UDP socket
+    retain_state: [Demo.Udp],
     # one PersistentVolume per pod (volumeClaimTemplates): patches survive a pod restart
     store_dir: System.get_env("HOTCODE_STORE"),
     # loopback only (the default): reached with `kubectl port-forward pod/...`, never a Service

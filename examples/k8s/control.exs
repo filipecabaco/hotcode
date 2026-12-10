@@ -308,7 +308,7 @@ defmodule Control.Page do
         const s = document.createElement("span"); s.className = cls(t); s.textContent = t + "\\n"; log.appendChild(s);
         if (stick) log.scrollTop = log.scrollHeight;
       }
-      function tag(v) { return v.n === 9 ? "refused" : v.n === 10 ? "caught" : v.n === 11 ? "the fix" : v.current ? "running" : ""; }
+      function tag(v) { return v.n === 9 ? "refused" : v.n === 10 ? "caught" : v.n === 11 ? "the fix" : v.n === 12 ? "udp" : v.current ? "running" : ""; }
       function render() {
         const cur = state.versions.find(v => v.current);
         now.innerHTML = "";

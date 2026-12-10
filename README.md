@@ -86,7 +86,7 @@ command-line tools. Details in [examples/README.md](examples/README.md).
 
 A good fit:
 
-* long-lived connections (websockets, raw TCP, Phoenix Channels) that you do not want to drop;
+* long-lived connections (websockets, raw TCP, Phoenix Channels, HTTP/3) that you do not want to drop;
 * state in GenServers or ETS that is slow or costly to rebuild;
 * a team that can require two signatures for a deploy and keep the keys off servers.
 
@@ -140,6 +140,7 @@ To have a coding agent do the adoption, give it the skill in `skills/hotcode/` (
 | [How it works](docs/guides/how-it-works.md) | each step of a deploy, and what happens when one fails |
 | [State migration](docs/guides/state-migration.md) | structs, `Hotcode.Versioned`, `code_change/3`, ETS tables |
 | [Restart-free replacement](docs/guides/restart-free.md) | swap, supervision changes, in-place application restart, NIFs |
+| [UDP and HTTP/3](docs/guides/udp.md) | UDP servers, QUIC, and which other datagram protocols it matters for |
 | [Clusters and mixed versions](docs/guides/clusters.md) | rolls, message format changes, convergence, deadman rollback |
 | [Rolling out to a large cluster](docs/guides/epidemic-rollout.md) | canaries, then the nodes spread a release among themselves; the policy, the rails, Realtime |
 | [Security](docs/guides/security.md) | threat model, what a signature binds, key management |

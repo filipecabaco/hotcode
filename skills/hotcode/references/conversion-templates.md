@@ -236,7 +236,21 @@ end
 ```
 
 Swap does not work for `DynamicSupervisor` or `:temporary` children, or for a state that holds
-linked pids, foreign ports, listening sockets or `:socket`-backend sockets.
+linked pids, foreign ports, listening sockets, TLS or DTLS sockets, QUIC connections or raw `:socket`
+sockets.
+
+A UDP server on a fixed port binds it with `Hotcode.UDP.open/2`, or its replacement fails with
+`:eaddrinuse` and starts fresh:
+
+```elixir
+# before
+{:ok, socket} = :gen_udp.open(port, [:binary, active: true])
+
+# after
+{:ok, socket} = Hotcode.UDP.open(port, [:binary, active: true])
+```
+
+HTTP/3: pass the server a module or an external capture as its handler, never a closure.
 
 ## Closures to external captures
 

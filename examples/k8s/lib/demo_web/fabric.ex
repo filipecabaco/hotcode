@@ -1,12 +1,14 @@
 defmodule DemoWeb.Fabric do
   @moduledoc """
-  The dashboard's view of `Demo.Mesh` (node-to-node traffic) and `Demo.Tables` (ETS). Every
+  The dashboard's view of `Demo.Mesh` (node-to-node traffic), `Demo.Tables` (ETS) and
+  `Demo.Edge` (HTTP/1.1, HTTP/2, HTTP/3 and UDP clients). Every
   release's `DemoWeb.DashboardLive` subscribes with `subscribe/0`, folds reports in with
   `put/2` and renders `mesh/1` (the sidebar) and `node_panel/1` (inside each node's card).
   """
   use Phoenix.Component
 
   @stale_ms 4_000
+  @protocols [h1: "HTTP/1.1", h2: "HTTP/2", h3: "HTTP/3", udp: "UDP"]
   @red_for_ms 10_000
   @window_ms 10_000
 
@@ -109,6 +111,7 @@ defmodule DemoWeb.Fabric do
         rows: rows,
         size: max(length(names), 1),
         links: length(links),
+        reports: reports,
         rate: reports |> Enum.map(& &1.rate) |> Enum.sum(),
         lost: reports |> Enum.map(& &1.lost) |> Enum.sum(),
         p50: if(rtts == [], do: nil, else: Enum.at(rtts, div(length(rtts), 2)))
@@ -132,8 +135,41 @@ defmodule DemoWeb.Fabric do
       </div>
       <div class="mesh-foot">row pings column · colour = release that answered · red = a lost ping</div>
     </section>
+    <.edge reports={@reports} />
     """
   end
+
+  attr(:reports, :list, required: true)
+
+  defp edge(assigns) do
+    protocols =
+      for {key, name} <- @protocols do
+        rows = Enum.flat_map(assigns.reports, & &1.edge[key])
+        bad = total(rows, :drops) + total(rows, :errors) + total(rows, :lost)
+        {name, length(rows), bad}
+      end
+
+    assigns = assign(assigns, protocols: protocols)
+
+    ~H"""
+    <section class="panel mesh">
+      <header class="panel-head">
+        Protocols <span class="faint mono">clients held open</span>
+      </header>
+      <div class="mesh-kv">
+        <div :for={{name, count, _} <- @protocols}>{name}<b>{count}</b></div>
+      </div>
+      <div class="mesh-kv" style="border-bottom: 0">
+        <div :for={{_, _, bad} <- @protocols} class={if bad == 0, do: "good", else: "bad"}>Dropped<b>{bad}</b></div>
+      </div>
+      <div class="mesh-foot">one connection per client, held across releases · a UDP datagram is never resent: one without an answer is dropped</div>
+    </section>
+    """
+  end
+
+  defp protocols, do: @protocols
+
+  defp total(rows, key), do: rows |> Enum.map(&Map.get(&1, key, 0)) |> Enum.sum()
 
   attr(:f, :map, default: nil)
 
@@ -149,11 +185,32 @@ defmodule DemoWeb.Fabric do
           title={"#{l.peer} · v#{l.version} · #{ms(l.rtt_us)} · sent #{l.sent} · lost #{l.lost}"}
         >{ms(l.rtt_us)}</span>
       </div>
+      <%= for {key, name} <- protocols(), key != :udp do %>
+        <div class="label">{name} <span>{length(@f.edge[key])} connections · colour = release</span></div>
+        <.edge_dots rows={@f.edge[key]} />
+      <% end %>
+      <div class="label">UDP <span>process {@f.edge.udp_owner || "–"} · socket since {clock(@f.edge.udp_opened_at)}</span></div>
+      <.edge_dots rows={@f.edge.udp} />
       <div class="label">ETS <span>owner {@f.ets.owner} · since {clock(@f.ets.created_at)}</span></div>
       <table class="ets">
         <tr :for={t <- @f.ets.tables}><td><code>:{t.name}</code></td><td>{t.size} rows</td><td>{t.kb} KB</td></tr>
         <tr class="writes"><td>writes since boot</td><td colspan="2">{@f.ets.writes}</td></tr>
       </table>
+    </div>
+    """
+  end
+
+  attr(:rows, :list, required: true)
+
+  defp edge_dots(assigns) do
+    ~H"""
+    <div class="dots">
+      <span
+        :for={r <- @rows}
+        class={["dot", r.drops + r.errors + Map.get(r, :lost, 0) > 0 && "err"]}
+        style={"--d: #{r.accent}; border-radius: 50%"}
+        title={"#{r.id} · n=#{r.n} · v#{r.v} · drops #{r.drops} · errors #{r.errors} · lost #{Map.get(r, :lost, 0)}"}
+      ></span>
     </div>
     """
   end
@@ -164,6 +221,8 @@ defmodule DemoWeb.Fabric do
   defp ms(nil), do: "–"
   defp ms(us) when us < 10_000, do: "#{Float.round(us / 1000, 1)}ms"
   defp ms(us), do: "#{div(us, 1000)}ms"
+
+  defp clock(nil), do: "–"
 
   defp clock(ms),
     do:

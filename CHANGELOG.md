@@ -11,6 +11,15 @@ and not yet run against a production fleet.
 
 ### Added
 
+- **UDP and HTTP/3.** `Hotcode.UDP.open/2`: a UDP server on a fixed port keeps its socket, state and
+  datagrams when it is swapped or its application restarts in place. Before, the replacement failed
+  with `:eaddrinuse` and stayed down; a server that does not use it now comes back with a fresh
+  state, reported. `:gen_tcp` and `:gen_udp` sockets on the `:socket` inet backend are handed over.
+  UDP sockets that a replacement's `init/1` opened are closed instead of leaking. Datagrams with
+  ancillary data keep their order. A process holding a TLS, DTLS or `quic` connection is refused
+  for handoff instead of silently losing it. HTTP/3 connections are tested across deploys.
+  `mix hotcode.gen.k8s --udp-port`. The guide "UDP, HTTP/3 and other datagram protocols", and
+  HTTP/1.1, HTTP/2, HTTP/3 and UDP traffic in the example `examples/k8s`.
 - **Containers and Kubernetes.** `Hotcode.ready?/0` (`Hotcode.Readiness`) and
   `plug Hotcode.Probes` (`/healthz`, `/readyz`): with convergence that catches up, a pod started
   from its image is not Ready until it runs its cluster's release; once Ready it stays Ready;
