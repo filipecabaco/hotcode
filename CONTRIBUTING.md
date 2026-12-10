@@ -1,22 +1,21 @@
 # Contributing
 
-Thanks for looking. Hotcode is security-sensitive, so the bar for changes is: *a change to
-behaviour needs a test that fails without it.*
+Hotcode is security-sensitive, so a change to behaviour needs a test that fails without it.
 
 ## Setup
 
 ```
 mix deps.get
-mix test                  # about a minute; includes real :peer nodes, TLS, live sockets and end-to-end tests
-mix test --exclude e2e    # about 20 seconds: skips the tests that start real OS processes
+mix test                  # includes real :peer nodes, TLS, live sockets and end-to-end tests
+mix test --exclude e2e    # skips the tests that start real OS processes
 mix format --check-formatted
 mix compile --force --warnings-as-errors
 mix docs          # the guides, built with ExDoc
 ```
 
-Requirements: Elixir 1.17+, OTP 26+, `openssl` on the `PATH` (for the TLS
-tests), and `epmd` reachable (the cluster tests start distributed nodes; they are skipped
-automatically if distribution cannot start).
+Requirements: Elixir 1.17+, OTP 26+, `openssl` on the `PATH` (for the TLS tests), `lsof` (for the
+end-to-end tests), and `epmd` reachable (the cluster tests start distributed nodes; they are skipped
+automatically if distribution cannot start, unless `HOTCODE_REQUIRE_CLUSTER=1` is set, as in CI).
 
 ### Git hooks
 
@@ -26,17 +25,19 @@ Install the hooks once per clone:
 elixir scripts/install_hooks.exs
 ```
 
-`pre-commit` runs formatting, correctness, lint and security checks, and no tests (the tests run in
-CI): the staged Elixir files must be formatted; when `lib/`, `test/support/` or `mix.exs` changed,
-the project must compile without warnings, `mix credo --strict` (Credo plus the Hotcode rules, see
-`.credo.exs`) must pass on the staged `lib/` files, `mix hotcode.check --strict` on the tree, and
-`mix sobelow` must report no high-confidence finding (a reviewed one is marked with
-`# sobelow_skip ["Type"]` above its function and a comment saying why). It also refuses a staged
-private key, `.env` file or crash dump. `pre-push` runs
-`mix format --check-formatted` on the committed tree with Elixir 1.17 in docker, because the
-formatter's output differs between Elixir versions and CI runs 1.17 (it is skipped with a
-warning when docker is not running). Skip either once with `--no-verify` or
-`HOTCODE_SKIP_HOOKS=1`.
+`pre-commit` runs no tests (CI does). It checks that:
+
+* the staged Elixir files are formatted;
+* no private key, `.env` file or crash dump is staged;
+* when `lib/`, `test/support/` or `mix.exs` changed, the project compiles without warnings, and
+  `mix hotcode.check --strict` passes on the tree;
+* when a `lib/` file is staged, `mix credo --strict` passes on it (Credo plus the Hotcode rules, see
+  `.credo.exs`), and `mix sobelow` has no high-confidence finding. Mark a reviewed one with
+  `# sobelow_skip ["Type"]` above its function and a comment saying why.
+
+`pre-push` runs `mix format --check-formatted` on the committed tree with Elixir 1.17 in docker,
+because the formatter output differs between Elixir versions. It is skipped with a warning when docker
+is not running. Skip either hook once with `--no-verify` or `HOTCODE_SKIP_HOOKS=1`.
 
 The CI matrix (Elixir 1.17 / OTP 26 up to Elixir 1.20 / OTP 29, `.github/workflows/ci.yml`) runs
 locally in docker with `elixir scripts/matrix.exs` (all pairs) or `elixir scripts/matrix.exs
@@ -53,7 +54,7 @@ locally in docker with `elixir scripts/matrix.exs` (all pairs) or `elixir script
 | `test/credo/` | the Credo rules (`lib/hotcode/credo`): `checks_test.exs` runs each on source text with `Credo.Test.Case` (what it flags, the near misses it must leave alone); `mix_credo_test.exs` runs the real `mix credo` and reads its JSON and exit code; `install_test.exs` covers the `.credo.exs` editing; `test/e2e/credo_e2e_test.exs` runs `mix hotcode.check` and `mix hotcode.credo.install` in a real project that depends on Hotcode and Credo |
 | `test/cli_test.exs` | the contract a pipeline relies on: exit codes, `--json`, keys from the environment, the stand-alone `hotcode` command |
 | `test/cluster_e2e_test.exs`, `test/cluster_wire_test.exs` | real multi-node clusters (`:peer`): rolls, refusals, partitions, restarts, messages between mixed versions; helper in `test/support/test_cluster.ex`. Tagged `:cluster` |
-| `test/robustness_test.exs`, `test/transport_test.exs`, `test/requires_test.exs` | bad input and unkind environments (garbage envelopes, every health-check shape, UDP and failed swaps), the client over HTTP and distribution, `requires` and preflight |
+| `test/robustness_test.exs`, `test/transport_test.exs`, `test/requires_test.exs` | bad input and failing environments (garbage envelopes, every health-check shape, UDP and failed swaps), the client over HTTP and distribution, `requires` and preflight |
 | `test/fixtures/` | small applications compiled on demand by the tests (see `test/support/fixtures.ex`) |
 | `examples/` | runnable examples for users |
 | `docs/guides/` | the guides published with the docs |
@@ -61,10 +62,9 @@ locally in docker with `elixir scripts/matrix.exs` (all pairs) or `elixir script
 
 ## Writing tests here
 
-* Fixtures are compiled in a **separate OS process** (`elixirc`), because compiling in the test
+* Fixtures are compiled in a separate OS process (`elixirc`), because compiling in the test
   VM would load the new code before the loader could orchestrate it.
-* The legacy suites run with `unsafe_allow_unsigned: true`. Anything about authorization
-  must turn it off with `Hotcode.Fixtures.trust!/0` and use real signatures.
+* The test helper sets `unsafe_allow_unsigned: true` for every suite. Anything about authorization must turn it off with `Hotcode.Fixtures.trust!/0` and use real signatures.
 * `Hotcode.Fixtures.signed/3` builds a signed envelope; `trust!(threshold: 2)` sets up the
   two-person rule.
 * End-to-end tests (`test/e2e/`) need network for `mix deps.get`, use free ports they pick
@@ -75,9 +75,25 @@ locally in docker with `elixir scripts/matrix.exs` (all pairs) or `elixir script
 * The struct scan benchmark (`:bench`) is off by default and prints timings:
   `mix test --only bench test/struct_scan_bench_test.exs`. Update the table in the operations
   guide when its numbers move.
-* **Check that your test can fail.** A mutation check (remove the fix, see the test fail) has
-  caught tests here that passed for the wrong reason more than once.
+* Check that your test can fail: remove the fix and run it.
 * Never compare `System.monotonic_time/0` with zero: it can be negative.
+
+## Releasing
+
+1. Set `@version` in `mix.exs`, and rename `## [Unreleased]` in `CHANGELOG.md` to
+   `## [X.Y.Z] - date`, with a new empty `## [Unreleased]` above it.
+2. Merge that to `main`.
+3. Tag the commit: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+
+The tag starts `.github/workflows/release.yml`. It checks that the tag matches the version, the
+changelog and `main`, runs the whole test matrix, then publishes to Hex (with docs) and the CI image
+to ghcr.io, and creates a GitHub release from the changelog section. If a step fails, fix the cause
+and re-run the failed jobs.
+
+It needs one secret, once. Make a key with write access to the API at
+<https://hex.pm/dashboard/keys>, and save it as `HEX_API_KEY` in a GitHub environment called `hex`.
+Restrict that environment to tags `v*`. To approve each release by hand, add yourself to it as a
+required reviewer.
 
 ## License
 

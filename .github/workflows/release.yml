@@ -1,0 +1,100 @@
+name: Release
+
+# Pushing a tag vX.Y.Z releases that version: the whole CI matrix, then Hex (package and docs) and
+# the CI image, then a GitHub release. Nothing is published unless every check passes. How to make
+# a release is in CONTRIBUTING.md.
+#
+# This has the Hex key, so it runs from release tags only (never from a branch), and the actions
+# are pinned by commit.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: the tag matches the version and the changelog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          fail() { echo "::error::$1"; exit 1; }
+          grep -qF "@version \"$version\"" mix.exs ||
+            fail "mix.exs does not say @version \"$version\""
+          grep -qF "## [$version]" CHANGELOG.md ||
+            fail "CHANGELOG.md has no section for $version"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            fail "$TAG is not on main"
+
+  test:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  hex:
+    name: Hex
+    needs: test
+    runs-on: ubuntu-latest
+    environment:
+      name: hex
+      url: https://hex.pm/packages/hotcode
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: "28"
+          elixir-version: "1.19"
+          version-type: loose
+      - run: mix deps.get
+      # everything that runs other people's code happens before the step that has the key
+      - run: mix hex.build && mix docs
+      - name: Publish
+        env:
+          HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          [ -n "$HEX_API_KEY" ] || { echo "::error::the secret HEX_API_KEY is not set"; exit 1; }
+          # a re-run after a later job failed: Hex versions cannot be published twice
+          if curl -fsS -o /dev/null "https://hex.pm/api/packages/hotcode/releases/${TAG#v}" 2>/dev/null; then
+            echo "hotcode ${TAG#v} is already on Hex"
+          else
+            mix hex.publish --yes
+          fi
+
+  image:
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+
+  github:
+    name: GitHub release
+    needs: [hex, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # the version's section of the changelog, without its heading
+          awk -v heading="## [${TAG#v}]" '
+            index($0, "## [") == 1 { on = (index($0, heading) == 1); next }
+            on
+          ' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "::error::no release notes for $TAG"; exit 1; }
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md

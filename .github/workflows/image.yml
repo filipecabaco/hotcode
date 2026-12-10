@@ -5,10 +5,10 @@ name: CI image
 # release. See docs/guides/ci.md.
 #
 # This image runs in the jobs that hold the signing key, so it is published from release tags
-# only (never from a branch), and the actions are pinned by commit.
+# only (never from a branch), and the actions are pinned by commit. release.yml calls this once the
+# tests pass.
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
 
 permissions:
   contents: read
