@@ -16,6 +16,8 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
   Everything follows the guide "Containers and Kubernetes"; adapt the resources,
   the image and anything app-specific (database, ingress) to your app.
 
+  `--force` overwrites both files; without it an existing `hotcode.yaml` is an error.
+
   Defaults: `--name` is the Mix app name (`_` becomes `-`), `--namespace` the name,
   `--image NAME:REPLACE-ME`.
 

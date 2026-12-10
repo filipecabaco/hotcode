@@ -1,10 +1,9 @@
 # Testing your hot deploys
 
-A hot deploy can be wrong in ways a normal test suite never sees: the new code is fine, the
-old code was fine, and the *switch* between them loses a process, a state field, a table row or
-a message. `Hotcode.Test` runs that switch in your test suite: it builds the next version of a
-module, deploys it into the test VM while your processes run, and checks what a hot deploy must
-keep.
+The old code and the new code can both be correct, and the *switch* between them can still lose a
+process, a state field, a table row or a message. `Hotcode.Test` runs that switch in your test suite:
+it builds the next version of a module, deploys it into the test VM while your processes run, and
+checks what a hot deploy must keep.
 
 ```elixir
 defmodule MyApp.CounterUpgradeTest do
@@ -22,8 +21,7 @@ defmodule MyApp.CounterUpgradeTest do
 end
 ```
 
-The helpers ship with Hotcode itself; nothing to add to your deps except, for the property form
-of `assert_roundtrip/3`, StreamData:
+The helpers ship with Hotcode. The property form of `assert_roundtrip/3` also needs StreamData:
 
 ```elixir
 # mix.exs (optional: only for property-based round trips)
@@ -167,6 +165,5 @@ not a module of a test file: the nodes load your project's code paths, not your 
   diffs it) is not covered: build only the modules a test is about.
 * Writers that are not suspended by the deploy (another process writing a table) make
   `assert_table_deploy/3` fail; that is a real hazard, see `Hotcode.Table`.
-* The helpers run the loader of the test VM: what production adds (signatures, the analyzer's
-  view of your release, the cluster) is checked by `mix hotcode.check`
-  ([Credo rules](static-analysis.md)) and by `mix hotcode.deploy --dry-run`.
+* The helpers run the loader of the test VM, without signatures or your real release.
+  `mix hotcode.deploy --dry-run` checks a patch against a live node.

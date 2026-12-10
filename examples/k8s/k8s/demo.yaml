@@ -213,7 +213,7 @@ spec:
             # the release writes its runtime config and crash dumps here: the root is read-only
             - {name: RELEASE_TMP, value: /tmp}
             - {name: ERL_CRASH_DUMP, value: /tmp/erl_crash.dump}
-            # Density (measured: 126 MiB -> about 55 MiB per pod). Interactive mode loads a module
+            # Density: less than half the memory per pod. Interactive mode loads a module
             # on first use instead of all 1,556 at boot; Hotcode diffs, checks and rolls back
             # not-yet-loaded modules from disk. One scheduler (and one dirty CPU/IO scheduler)
             # per pod, no busy-waiting: many small nodes, not a few big ones.

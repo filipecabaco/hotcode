@@ -1,14 +1,14 @@
 defmodule Hotcode.Health do
   @moduledoc """
   Health gate used between nodes of a rollout. By default a node is healthy when
-  its loader answers. Add your own check with
+  it can be reached. Add your own check with
 
       config :hotcode, health_check: {MyApp.Health, :ready?, []}   # returns :ok | true | {:error, _} | false
 
   It runs ON the node that was just upgraded.
   """
 
-  @doc "`:ok` if the node is healthy, else `{:error, reason}`. Never raises."
+  @doc "`:ok` if the node is healthy, else `{:error, reason}`. A check that raises is an error."
   @spec check() :: :ok | {:error, term()}
   def check do
     case Application.get_env(:hotcode, :health_check) do

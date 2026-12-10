@@ -13,15 +13,16 @@ defmodule Hotcode.Drain do
     * **per deploy, from the caller**: `hotcode push ... --wait-for-old-code 60s` (and the fleet
       push). Before its preflight, each node re-checks the modules the patch replaces every
       `interval` until no process runs their old code, or the time is up. Then the deploy goes
-      on as usual, and refuses as before if something still lingers, naming the modules and pids.
+      on as usual, and refuses if something still lingers, naming the modules and pids.
     * **per node**: `config :hotcode, wait_for_old_code: 30_000` (ms) is the default for every
       deploy that arrives at that node and does not ask for a time itself.
     * **in a hook**: `c:Hotcode.Hook.before_deploy/1` can drain the work first (stop taking new
       jobs, wait for the running ones), then call `wait_for_old_code/2`. See "Draining long-running
       work" in the operations guide for a `Task.Supervisor` and an Oban recipe.
 
-  The wait happens outside the loader: status calls and other requests are answered while a
-  node waits. It purges only a version that no process uses any more (`:code.soft_purge/1`), so
+  The first two wait outside the loader: status calls and other requests are answered while a
+  node waits. A hook runs inside the loader, which answers nothing else until it returns. A wait
+  purges only a version that no process uses any more (`:code.soft_purge/1`), so
   it never kills anything.
   """
 

@@ -13,6 +13,8 @@ defmodule Mix.Tasks.Hotcode.Status do
   fleet that is not an Erlang cluster is asked on its own: one line per node with its version
   and history (`targets` in the JSON). Exit 3 when any of them could not be reached.
 
+  `--cacert FILE` is the CA that signed the node's TLS certificate (or `HOTCODE_CACERT`).
+
   Exit codes: 0 ok, 2 usage, 3 node unreachable, 4 refused. See the CI guide.
   """
   use Mix.Task

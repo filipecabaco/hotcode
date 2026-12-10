@@ -13,20 +13,22 @@ defmodule Hotcode.Trust do
         allowed_prefixes: ["MyApp"],       # which modules a patch may touch (required)
         locked: false                      # kill switch; see Hotcode.lock/0
 
-  With no `trusted_keys`, or no `allowed_prefixes`, every deploy is refused.
+  With no `trusted_keys`, no `audience` or no `allowed_prefixes`, every deploy is refused.
 
   ## What `verify/2` checks, in order
 
-    1. the node is not locked and not in failure lockout (`Hotcode.Guard`)
-    2. `threshold` distinct trusted keys signed the statement (Ed25519)
-    3. the statement is a deploy for this `audience`, inside its time window, with
+  `Hotcode.Loader` first refuses when the node is locked or in failure lockout
+  (`Hotcode.Guard`). Then:
+
+    1. `threshold` distinct trusted keys signed the statement (Ed25519)
+    2. the statement is a deploy for this `audience`, inside its time window, with
        `seq` greater than the last accepted one
-    4. the patch's SHA-256 equals `bundle_sha256` (the signature covers the patch)
-    5. the patch unpacks, and its manifest matches its beams
-    6. **policy**: every module touched must match `allowed_prefixes`, and none may
+    3. the patch's SHA-256 equals `bundle_sha256` (the signature covers the patch)
+    4. the patch unpacks, and its manifest matches its beams
+    5. **policy**: every module touched must match `allowed_prefixes`, and none may
        be part of Hotcode, Erlang/OTP or the Elixir standard library
 
-  Step 6 is blast-radius control, not isolation: code you are allowed to deploy can
+  Step 5 is blast-radius control, not isolation: code you are allowed to deploy can
   still do anything your application can. What it prevents is a stolen signing key
   being used to replace `:crypto`, `:ssl`, `:code` or Hotcode's own checks.
 
@@ -488,7 +490,7 @@ defmodule Hotcode.Trust do
       auto_rollback_ok?(st["auto_rollback"]) and Hotcode.Spread.Policy.valid?(st["rollout"])
   end
 
-  # absent: today's statement, byte for byte. Present: exactly these keys, sane integers.
+  # optional. When present: exactly these keys, sane integers.
   defp auto_rollback_ok?(nil), do: true
 
   defp auto_rollback_ok?(%{"after_ms" => ms} = policy) do

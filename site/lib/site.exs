@@ -138,7 +138,7 @@ defmodule Site.Build do
       src: "CHANGELOG.md",
       label: "Changelog",
       group: "Reference",
-      desc: "what changed, release by release"
+      desc: "what each release contains"
     }
   ]
 

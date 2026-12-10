@@ -1,14 +1,11 @@
 # Getting started
 
-This guide takes an application from nothing to a first hot deploy, then to a two-person
-rule. It assumes you ship with `mix release` (or run `mix run` in development) and have
-Elixir 1.17+ (on 1.17, add `{:jason, "~> 1.4"}` to your deps: the `JSON` module arrived in 1.18).
+This guide takes an application to a first hot deploy, then to a two-person rule. It assumes Elixir
+1.17 or later, and that you ship with `mix release` (or run `mix run` in development).
 
-If you would rather watch it work first, run the [examples](../../examples/README.md):
-`elixir examples/pulse/demo.exs` moves a three-node cluster through eleven new versions and back
-and restarts it, while a checker proves nothing broke (about 4 minutes warm; longer the first
-time: it builds Rust and fetches dependencies). For one change followed from code to deploy to
-rollback, read [A change, step by step](walkthrough.md).
+To watch it work first, run the three-node demo, `elixir examples/pulse/demo.exs` (about 4 minutes,
+longer the first time; see the [examples](../../examples/README.md)). To follow one change from
+code to rollback, read [A change, step by step](walkthrough.md).
 
 ## How the pieces fit
 
@@ -20,38 +17,18 @@ rollback, read [A change, step by step](walkthrough.md).
                                                             verifies, then loads
 ```
 
-Two roles, two sets of secrets:
-
-* **Signers** hold private keys. They decide what runs.
-* **The node** holds public keys and a policy (`allowed_prefixes`, `audience`). It decides
-  whether it will *accept* a signed patch at all. It cannot create one.
+Signers hold private keys and decide what runs. The node holds public keys and a policy
+(`allowed_prefixes`, `audience`): it can accept or refuse a signed patch, but cannot create one.
 
 ## 1. Add the dependency
 
-Hotcode is not on Hex yet. Until it is, use a path or git dependency, for example
-`{:hotcode, path: "../hotcode"}` or `{:hotcode, github: "filipecabaco/hotcode"}`, in place of
-`{:hotcode, "~> 0.1"}` below; `mix igniter.install hotcode` applies once it is published.
-
-**With [Igniter](https://hex.pm/packages/igniter):** one command adds the dependency and writes the
-node's configuration (`audience`, `allowed_prefixes`, `store_dir`, `threshold`) to
-`config/runtime.exs`, steps 1 and 3 below. `allowed_prefixes` gets your module prefix, `MyAppWeb`
-for a Phoenix application (`lib/my_app_web.ex` or a `:phoenix` dependency), and every other
-top-level namespace defined under `lib/`; the installer prints the list. Check it:
-
-```
-mix igniter.install hotcode --audience production
-```
-
-It adds Credo and the [Hotcode rules](static-analysis.md) too (`--no-credo` to skip), and it does
-not choose a signing key for you: a node with none refuses every deploy, so go on to step 2.
-
-**By hand:**
+Add Hotcode to your deps:
 
 ```elixir
 # mix.exs
 defp deps do
   [
-    {:hotcode, "~> 0.1"},
+    {:hotcode, "~> 0.1.0"},
     # only needed if you want the HTTP deploy endpoint
     {:plug, "~> 1.20"},
     {:bandit, "~> 1.12"}
@@ -59,8 +36,27 @@ defp deps do
 end
 ```
 
-Without `:plug` and `:bandit` you can still deploy over Erlang distribution (see
-[Transports](#transports)), but the HTTP endpoint is the recommended transport.
+On Elixir 1.17, also add `{:jason, "~> 1.4"}`: the built-in `JSON` module arrived in 1.18. Without
+`:plug` and `:bandit` you can still deploy over Erlang distribution (see [Transports](#transports)),
+but HTTP is the recommended transport. To try unreleased code, use
+`{:hotcode, github: "filipecabaco/hotcode"}`.
+
+### With Igniter
+
+[Igniter](https://hex.pm/packages/igniter) can add the dependency and the node's `audience`,
+`allowed_prefixes`, `store_dir` and `threshold` to `config/runtime.exs`:
+
+```
+mix archive.install hex igniter_new     # once, if you do not have it
+mix igniter.install hotcode --audience prod
+```
+
+`allowed_prefixes` gets your module prefix, `MyAppWeb` for a Phoenix application, and every other
+top-level namespace defined under `lib/`. The installer prints the list: check it. It also adds Credo
+and the [Hotcode rules](static-analysis.md) (`--no-credo` to skip).
+
+You still have to add `plug` and `bandit`, make a key (step 2), and add `trusted_keys` and `server` to
+the configuration (step 3).
 
 ## 2. Create a signing key
 
@@ -76,8 +72,8 @@ config :hotcode, trusted_keys: [%{name: "alice", public: "QwsIC7hunlG7OYwKtkI7..
 
 `alice.key` is created with mode `0600` and the task refuses to overwrite an existing key, or an
 existing `alice.pub` unless you pass `--force`.
-**Keep it off servers.** The line starting `config` contains only the public half, and is
-what you give to the node.
+**Keep it off servers.** The line starting with `config` contains only the public half, and
+goes on the node.
 
 ## 3. Configure the node
 
@@ -101,24 +97,19 @@ config :hotcode,
 | key | what it does |
 |---|---|
 | `trusted_keys` | the public keys that may sign. **Required.** |
-| `audience` | the environment's name; every signed patch must carry it, so a patch signed for staging is useless against production. **Required.** |
+| `audience` | the environment's name; every signed patch must carry it, so production refuses a patch signed for staging. **Required.** |
 | `allowed_prefixes` | which modules a patch may touch. `"MyApp"` matches `MyApp` and `MyApp.*`, not `MyAppWeb`: list every top-level namespace you ship (`MyAppWeb` for Phoenix controllers, LiveViews and channels). A changed module that no prefix matches is left out of the patch (*not shipped*). OTP, the Elixir standard library and Hotcode are always refused. **Required.** |
 | `store_dir` | where applied patches, the replay counter and the audit log live. Without it a restart loses patches. Recommended. |
 | `server` | the HTTP endpoint. Plain HTTP is refused off loopback, so use `tls:` for anything reachable. |
+| `public_urls` | the URLs you use to reach this node, for example `["https://host:4747"]`. The node then refuses a request signed for another address, so nobody can relay one to it. Recommended ([Security](security.md#the-http-endpoint)). |
 
-Until the three required keys are set, every deploy is refused, so a freshly installed node
-accepts code from no one.
+Until the three required keys are set, every deploy is refused.
 
 The full list is in the [Operations guide](operations.md#configuration-reference).
 
 ## 4. Ship one normal release
 
-Hotcode upgrades a node that is already running. The first version still ships the way
-you ship today. Make sure the release you build is the one your later deploys compare
-against.
-
-If you use `mix release`, nothing special is needed: releases load every module at boot,
-which is what the node reports when it is asked what it runs.
+Hotcode upgrades a node that is already running, so ship the first version the way you ship today.
 
 ## 5. Deploy a change
 
@@ -140,6 +131,9 @@ Remove it to deploy:
 ```
 $ mix hotcode.deploy https://host:4747 --key alice.key
 patch 8f2c1d0: 2 changed, 0 new, 0 removed (8185 bytes)
+  ~ Elixir.MyApp.Session
+  ~ Elixir.MyApp.Session.State
+1 process(es) will be suspended and migrated
 deployed: ...  "migrated" => 1, "ms" => 8, "ok" => true
 ```
 
@@ -150,8 +144,8 @@ What the deploy did:
 3. the node verified the signature, audience, expiry, replay counter, the code the patch
    was built against and the module policy;
 4. it suspended the processes of changed modules, loaded the new code atomically, migrated
-   their state and resumed them. Open connections were never touched;
-5. it persisted the patch (so a restart re-applies it) and wrote an audit entry.
+   their state and resumed them, leaving open connections alone;
+5. it saved the patch in `store_dir`, so a restart re-applies it, and wrote an audit entry.
 
 To undo it, with the same authority a deploy needs:
 
@@ -161,8 +155,8 @@ $ mix hotcode.rollback https://host:4747 --key alice.key
 
 ## 6. Require two people
 
-Set `threshold: 2` in the node config and add the second key to `trusted_keys`. Now one
-signature is not enough, so split the flow so each person reviews and signs for themselves:
+Set `threshold: 2` in the node config and add the second key to `trusted_keys`. Then each person
+reviews and signs:
 
 ```
 alice$ mix hotcode.build https://host:4747 --key alice.key --out patch.hcp
@@ -174,8 +168,8 @@ bob$   mix hotcode.push  patch.hcp https://host:4747 --key bob.key
 
 `mix hotcode.sign` prints the audience, version, expiry, whether it overrides safety
 checks, which applications it may restart and every module it replaces or removes, then
-asks. It also refuses to sign an envelope whose statement does not match the code inside
-it, so a first signer cannot trick a second one. The patch expires after 15 minutes
+asks. It refuses to sign an envelope whose statement does not match the code inside it, so a first
+signer cannot trick a second one. The patch expires after 15 minutes
 (`--ttl-minutes` on `build`), so review it promptly.
 
 ## Transports
@@ -224,8 +218,7 @@ Ways to reach it from the machine that deploys:
   [Deploying from CI](ci.md#tailscale).
 
 **IPv6.** The server listens on an IPv6 address given as an 8-tuple (`{0, 0, 0, 0, 0, 0, 0, 1}`,
-`{0, 0, 0, 0, 0, 0, 0, 0}`), without an `:inet6` option: checked on OTP 27, 28 and 29 (not on
-26). The `hotcode` client and `mix hotcode.*` tasks try IPv6 first, then IPv4 (their own `:httpc`
+`{0, 0, 0, 0, 0, 0, 0, 0}`), without an `:inet6` option. The `hotcode` client and `mix hotcode.*` tasks try IPv6 first, then IPv4 (their own `:httpc`
 profile with `ipfamily: :inet6fb4`), so an IPv6 literal such as `http://[::1]:4747`, or a name
 that resolves only to IPv6, works as well as an IPv4 address.
 
@@ -242,8 +235,7 @@ that resolves only to IPv6, works as well as an IPv4 address.
 
 ## Where next
 
-* [How it works](how-it-works.md): what happens inside a deploy, and what happens when
-  something goes wrong in the middle of one.
+* [How it works](how-it-works.md): what happens inside a deploy, and when a step fails.
 * [State migration](state-migration.md): structs, `Hotcode.Versioned`, `code_change/3`.
 * [Testing your hot deploys](testing.md): deploy the next version under your processes in a
   test, before a node sees it.

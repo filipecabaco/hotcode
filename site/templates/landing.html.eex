@@ -7,7 +7,7 @@
         <a class="btn" href="<%= @base %>docs/getting-started/">Get started</a>
         <a class="btn btn-quiet" href="<%= @base %>docs/walkthrough/">See one change, step by step</a>
       </p>
-      <p class="fine">Experimental. MIT licensed. Not on Hex yet.</p>
+      <p class="fine">Experimental. MIT licensed. Version 0.1.0 is <a href="https://hex.pm/packages/hotcode">on Hex</a>.</p>
     </div>
   </section>
 
@@ -26,7 +26,7 @@
     <div class="wrap split">
       <h2>Change the code while the app keeps running</h2>
       <div class="copy">
-        <p>Think of a shop with a queue at the till. A restart closes the shop, sends everyone home and opens again with the new price list. A hot upgrade hands the cashier the new price list while the queue keeps moving.</p>
+        <p>A restart is like closing a shop to change the price list: everyone in the queue is sent home. A hot upgrade hands the cashier the new list while the queue keeps moving.</p>
       </div>
       <figure class="diagram">
         <svg viewBox="0 0 400 190" role="img" aria-labelledby="d1-title d1-desc">
@@ -103,11 +103,11 @@
       <dl class="facts">
         <div>
           <dt>Signed patches only</dt>
-          <dd>A server holds public keys and never a private one. It loads a patch only if the patch carries enough signatures, was made for that environment, has not been used before and is less than 15 minutes old. You can require two people to sign. <a href="<%= @base %>docs/security/">Security</a></dd>
+          <dd>A server holds public keys and never a private one. It loads a patch only if the patch carries enough signatures, was made for that environment, has not been used before and has not expired (15 minutes by default). You can require two people to sign. <a href="<%= @base %>docs/security/">Security</a></dd>
         </div>
         <div>
           <dt>Undo</dt>
-          <dd>Every deploy can be rolled back. If something fails halfway, the server puts the old code back. If it cannot, it refuses further deploys rather than carry on in a state nobody can describe.</dd>
+          <dd>Every deploy can be rolled back. If something fails halfway, the server puts the old code back. If it cannot, it refuses further deploys until someone has looked at it.</dd>
         </div>
         <div>
           <dt>Health checks</dt>
@@ -118,16 +118,16 @@
           <dd><%= @rule_count %> code rules for your editor and CI find the patterns that break a hot deploy. A dry run lists what would change and what is risky. On the server, new code is tried on copies of live data before it is loaded. Test helpers run a hot deploy inside your own test suite. <a href="<%= @base %>docs/checks/">Checks we run</a></dd>
         </div>
         <div>
-          <dt>One node up to 200 or more</dt>
-          <dd>Start with a single node. For a cluster, roll node by node. For a large fleet, deploy to a few canary nodes and the rest pull the release from each other, with a cap on how many nodes upgrade at once. This is designed for 200 nodes and more. So far it has been tested in a 200-node simulation, not on a real fleet. <a href="<%= @base %>docs/epidemic-rollout/">Large clusters</a></dd>
+          <dt>Large clusters</dt>
+          <dd>Deploy to a few canary nodes, and the rest pull the release from each other, with a cap on how many nodes upgrade at once. It has been tested in a simulation of 200 nodes, and not yet on a real fleet. <a href="<%= @base %>docs/epidemic-rollout/">Large clusters</a></dd>
         </div>
         <div>
           <dt>Runs from CI</dt>
-          <dd>Every command takes <code>--json</code> and exits with a code that says what happened, so a pipeline can tell &ldquo;refused, nothing ran&rdquo; from &ldquo;rolled back&rdquo;. <a href="<%= @base %>docs/ci/">Deploying from CI</a></dd>
+          <dd>The commands take <code>--json</code> and exit with a code that says what happened, so a pipeline can tell &ldquo;refused, nothing ran&rdquo; from &ldquo;rolled back&rdquo;. <a href="<%= @base %>docs/ci/">Deploying from CI</a></dd>
         </div>
         <div>
           <dt>Containers and Kubernetes</dt>
-          <dd>Deploy through <code>kubectl port-forward</code> with a <code>k8s://</code> target; the server's endpoint never leaves the pod. A pod started from the image takes the patches its peers run, and stays out of the load balancer until it has. Bake each patch into the next image, and the image says what it contains. <a href="<%= @base %>docs/containers/">Containers and Kubernetes</a></dd>
+          <dd>Deploy through <code>kubectl port-forward</code> with a <code>k8s://</code> target; the deploy port stays on the pod's loopback interface. A pod started from the image takes the patches its peers run, and stays out of the load balancer until it has. Bake each patch into the next image, and the image says what it contains. <a href="<%= @base %>docs/containers/">Containers and Kubernetes</a></dd>
         </div>
       </dl>
     </div>
@@ -166,7 +166,7 @@
     <div class="wrap split">
       <h2>Helpers for development</h2>
       <div class="copy">
-        <p>A hot deploy can fail in ways a normal test suite never sees. The old code works, the new code works, and the switch between them loses a process, a state field or a message. Hotcode ships tools to catch that while you write the code, long before a patch reaches a server.</p>
+        <p>The old code can work and the new code can work, and the switch between them can still lose a process, a state field or a message. A normal test suite does not see that. These tools catch that while you write the code.</p>
       </div>
       <dl class="facts">
         <div>
@@ -202,8 +202,8 @@
       <div class="copy">
         <p><strong>Hotcode is experimental.</strong> Please read this before you rely on it.</p>
         <ul>
-          <li>It is not on Hex yet. Use a git or path dependency.</li>
-          <li>It has not been run on a production fleet. It has been tested on a three-node demo app (Phoenix Channels, Postgres, a Rust NIF and a raw TCP feed) that moves through eleven versions and back while clients stay connected, and in simulation with 200 nodes.</li>
+          <li>0.1.0 is the first release, and it has not been run on a production fleet.</li>
+          <li>Besides its test suite, it has been tested on a three-node demo app (Phoenix Channels, Postgres, a Rust NIF and a raw TCP feed) that tries eleven versions and rolls back while clients stay connected.</li>
           <li>It needs Elixir 1.17 or later and OTP 26 to 29.</li>
           <li>It does not protect against someone who holds the Erlang cookie, or a signer whose machine is compromised.</li>
           <li>It is MIT licensed.</li>

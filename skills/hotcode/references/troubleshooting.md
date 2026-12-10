@@ -1,14 +1,14 @@
 # Refusals and failures: what the agent does
 
-Every refusal names its reason. Find it in the command's output (`error.message`,
-`error.detail` with `--json`), in `{:error, reason}` from the API, or in `store_dir/audit.log`.
-The full list is in Hotcode's `docs/guides/troubleshooting.md`. This page says what you, the
-agent, do about each, and what you must not do.
+Find the reason of a refusal in the command's output (`error.message`, `error.detail` with
+`--json`), in `{:error, reason}` from the API, or in `store_dir/audit.log`. This page says what
+you, the agent, do about each. The full list is in Hotcode's `docs/guides/troubleshooting.md`.
 
 Never respond to a refusal by weakening trust: no `--force`, no `unsafe_allow_unsigned`, no
 `insecure_http`, no lower `threshold`, no wider `allowed_prefixes` than the code needs, no
 `allow_app_restart` for the main application. If the only way forward is one of those, stop and
-ask the human.
+ask the human. Do not retry refused envelopes in a loop: five in a minute lock the node out of
+deploys for five minutes.
 
 ## First checks
 
@@ -29,14 +29,15 @@ mix hotcode.deploy TARGET --key K --dry-run
 | `{:base_mismatch, modules}` | the node runs other code than the patch was built against: someone deployed, or nodes differ. Rebuild against the node as it is now; on a fleet, find the odd node |
 | `{:policy_denied, modules}` | the patch touches modules outside `allowed_prefixes`. If they are yours (a missed `MyAppWeb`), propose adding the prefix to the human; if they are a dependency's or OTP's, do not widen the policy: ship with a release |
 | `{:requires_not_applied, names}` | a required release is not live on some node: deploy it first |
-| `:locked`, `{:locked_out, ms}` | a kill switch or the failure lockout: report to the human, do not unlock yourself |
-| HTTP 401 with no detail | key not trusted, wrong URL, or no `--key`: check, do not retry in a loop (each refusal counts toward the lockout) |
+| `:locked`, `{:locked_out, ms}` | the kill switch or the failure lockout: report to the human, do not unlock it yourself |
+| HTTP 401 with no detail | key not in `trusted_keys`, or the URL is not in the node's `public_urls` (a `k8s://`/`ssh://`/`cmd:` tunnel never is), or a load balancer sent the challenge and the request to two nodes |
+| HTTP 423 | the node is locked (`Hotcode.lock/0`, or it locked itself): report to the human, do not unlock it yourself |
 
 ## Analyzer blocks (`{:blocked, findings}`)
 
 | code | do |
 |---|---|
-| `:otp_mismatch` | rebuild with the node's exact OTP (read `hotcode describe` and `mix hotcode.status`) |
+| `:otp_mismatch` | rebuild with the node's OTP. The finding names both; `hotcode describe` shows the patch's |
 | `:application_callback` | the patch changes a module with the `Application` behaviour: move that change to a normal release, or move the logic out of the Application module first (in a release) |
 | `:nif`, `:on_load` (replacing) | NIF and `@on_load` changes go out as a release, or as a new module beside the old one |
 | `:major_bump` | a dependency's major, `0.x` minor, downgrade or non-semver change: show the human the changelog; only they decide `--accept-major APP` |
@@ -54,7 +55,7 @@ after the next deploy of that module; fix the storing code before then), `:cross
 (a function the patch removes or adds is called on other nodes: during a roll that call gets
 `:undef`; plan three releases), `:closure_scan_sampled` (only part of the processes were read).
 
-A signed `--force` overrides any block. Never add it. Only the human may, after reading why.
+A signed `--force` overrides blocks. Only the human may add it, after reading why.
 
 ## Deploy-time failures
 
@@ -69,7 +70,7 @@ A signed `--force` overrides any block. Never add it. Only the human may, after 
 | `{:suspend_failed, pid, _}` | a process did not answer `:sys.suspend` in time (blocked in a call, or two processes calling each other). Nothing changed. Retry at a quieter time; check that `carriers` does not list request-handling processes |
 | `{:vetoed_by_hook, hook, reason}` | your `before_deploy/1` said no: report the reason, retry when it clears |
 | `{:app_restart_refused, app, _}` | the signers or the operator did not allow the restart: that is the intended state; ship with a release |
-| `{:crashed, %{code_restored: false}}` or `node_locked` | the node locked itself. Stop. Tell the human to follow the runbook (`docs/guides/operations.md#runbook`) |
+| `{:crashed, %{code_restored: false}}`, or a `node_locked` event in the audit log | the node locked itself. Stop. Tell the human to follow the runbook (`docs/guides/operations.md#runbook`) |
 | exit 5 on a roll | read `rolled_back` and `needs_attention`. A node under `needs_attention` may still finish: look at it (`hotcode status`) before any further action |
 
 ## After the deploy
@@ -89,12 +90,11 @@ A signed `--force` overrides any block. Never add it. Only the human may, after 
 ## Kubernetes and containers
 
 * A pod stays not Ready: read the `/readyz` body. `not ready: settling` clears after
-  `readiness: [settle_ms: ...]`. `not ready: behind`: convergence has not caught it up; read
-  `Hotcode.Cluster.Members.report().converge` on the pod (`bin/APP rpc`, never `pods/exec` as
-  a deploy path): `:no_stored_envelope` (give every pod a `store_dir`), `:expired` (redeploy or
-  bake). A pod on an image baked with the head release must declare it (`releases:`). Do not force
-  readiness.
-* `k8s://` exits 3 at once: the tunnel did not open; the message is kubectl's (wrong
-  name or context, missing `pods/portforward`). Report it; do not widen RBAC to `pods/exec`.
+  `readiness: [settle_ms: ...]` (15 s by default). `not ready: behind` means convergence has not
+  caught it up. Ask someone who may exec into the pod to run
+  `bin/APP rpc 'IO.inspect(Hotcode.Cluster.Members.report().converge)'` and read `last_error`:
+  `:no_stored_envelope` (give every pod a `store_dir`), `:expired` (redeploy or bake). A pod on an
+  image baked with the head release must declare it (`releases:`). Do not force readiness.
+* `k8s://` exits 3 at once: the tunnel did not open. The message is kubectl's (wrong name or
+  context, missing `pods/portforward`). Report it; do not give deployers `pods/exec`.
 * `superseded` at boot is expected after a bake: the image contains those patches.
-

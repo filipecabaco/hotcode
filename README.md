@@ -1,42 +1,38 @@
 # Hotcode
 
-Hot code upgrades for a running Elixir application: deploy changed modules, keep the processes,
-their state and their open sockets.
+Hotcode is an Elixir library for hot code upgrades. It deploys the modules you changed to a running
+application and keeps its processes, their state and their open sockets.
 
 [![CI](https://github.com/filipecabaco/hotcode/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/filipecabaco/hotcode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> **Status: experimental.** Not published to Hex and not yet run against a production fleet.
+> **Status: experimental.** 0.1.0 is the first release. It has not run against a production fleet.
 
 ## The problem
 
-A rolling restart drops every websocket and TCP connection, and every client has to reconnect.
-It throws away the state held in processes and ETS, so caches start cold. Teams schedule deploy
-windows to keep that pain small. OTP's own hot upgrades avoid it, but their appup and relup files
-are written by hand, and Mix releases do not generate them.
+A rolling restart drops every websocket and TCP connection, and throws away the state held in
+processes and ETS. Clients reconnect all at once and caches start cold, so teams schedule deploy
+windows. OTP's own hot upgrades avoid this, but their appup and relup files are written by hand, and
+Mix releases do not generate them.
 
 ## What Hotcode does
 
-Hotcode diffs your build against the running node, ships only the modules that changed, and
-loads them atomically.
+Hotcode compares your build with the running node, ships only the modules that changed, and loads
+them atomically.
 
-* **State migrates in place.** A struct that gains a field is rebuilt in every live process. A
-  field that changes meaning gets one `upgrade/2` step, so a session counting units moves to
-  cents without a reconnect.
-* **ETS rows migrate too.** A table made with `Hotcode.Table` is rewritten row by row on deploy
-  and survives its owner process being replaced.
-* **Sockets stay open.** When a process must be replaced, `Hotcode.Swap` hands its state and
-  sockets to the new one, so a client mid-conversation sees no disconnect.
-* **No standing way in.** The node holds public keys only. It loads a patch only when it carries
-  enough Ed25519 signatures, for its environment, once, within 15 minutes.
-* **Cluster rollouts undo themselves.** A roll goes node by node with a health check after each.
-  When one fails, the nodes already done go back to the previous release.
-* **Large clusters spread a release themselves.** With a rollout policy in the signed statement,
-  you deploy to a few canaries; once they have been healthy long enough the nodes pull the
-  release from each other, a capped share of nodes at a time, and halt (and undo, if
-  the signers allowed it) when too many fail. No node coordinates the others.
-* **CI can drive it.** Every command takes `--json` and exits with a code that says what changed
-  on the nodes, so a pipeline can tell "refused, nothing ran" from "rolled back".
+* A struct that gains a field is rebuilt in every live process. State that changes meaning takes one
+  `upgrade/2` step, and so do the rows of an ETS table made with `Hotcode.Table`.
+* Connections stay open. When a process has to be replaced, `Hotcode.Swap` hands its state and
+  its TCP and UDP sockets to the new one.
+* A node loads only signed patches. It holds public keys, and checks that a patch has enough Ed25519
+  signatures, was made for its environment, has not expired (15 minutes by default) and was not used
+  before.
+* A cluster is upgraded node by node, with a health check after each. If one fails, the nodes already
+  done go back to the previous release.
+* In a large cluster you can deploy to a few canaries and let the other nodes pull the release from
+  each other, with a cap on how many upgrade at once.
+* The commands have `--json` output and exit codes that tell a pipeline whether a deploy was refused
+  with nothing changed or was rolled back.
 
 ## What it looks like
 
@@ -76,30 +72,47 @@ back, with the client connected the whole time.
 
 ## See it run
 
-`examples/pulse` is a Phoenix Channels app with Postgres, a Rust NIF and a raw TCP feed, running
-on three nodes. A separate checker holds websockets and TCP connections open while the cluster
-moves through eleven new versions and back, and verifies every answer.
-Run `elixir examples/pulse/demo.exs` (about 4 minutes warm). It needs `cargo` and the PostgreSQL
-command-line tools. Details in [examples/README.md](examples/README.md).
+`examples/pulse` is a Phoenix Channels app with Postgres, a Rust NIF and a raw TCP feed, running on
+three nodes. The demo tries eleven new versions on the cluster, including some built to be refused,
+and rolls back. Meanwhile a separate process holds websockets and TCP connections open and verifies
+every answer.
+
+```
+git clone https://github.com/filipecabaco/hotcode && cd hotcode
+elixir examples/pulse/demo.exs
+```
+
+It takes about 4 minutes, longer the first time, and needs `cargo` and the PostgreSQL command-line
+tools. [examples/README.md](examples/README.md) has the details, and a second example that runs on
+local Kubernetes.
 
 ## Is it for you
 
-A good fit:
+It fits if you have:
 
 * long-lived connections (websockets, raw TCP, Phoenix Channels, HTTP/3) that you do not want to drop;
 * state in GenServers or ETS that is slow or costly to rebuild;
 * a team that can require two signatures for a deploy and keep the keys off servers.
 
-Not a fit, or not yet:
+It does not fit if you need a production track record today, or if your application has nothing to
+keep across a restart.
 
-* anything that needs a production track record today;
-* a change that upgrades OTP, Elixir or Hotcode itself, or replaces a loaded NIF without
-  restarting its application.
+### How far to trust it
+
+CI runs more than 800 tests on eight pairs of Elixir and OTP, from 1.17 / 26 to 1.20 / 29. They
+include real multi-node clusters, TLS, live sockets, hostile input and end-to-end deploys. The
+large-cluster mode has been tested in a simulation of 200 nodes, and not on a real cluster of that
+size. [SECURITY.md](SECURITY.md#what-has-been-reviewed) says what has been reviewed.
+
+Start on staging with `threshold: 2`, and test your own upgrades with
+[`Hotcode.Test`](docs/guides/testing.md).
 
 ### Limits
 
 The ones that matter most:
 
+* Upgrading OTP, Elixir or Hotcode itself, or replacing a loaded NIF, needs a restart. For a NIF,
+  restarting its application inside the VM can be enough.
 * An `fn` kept in state, ETS or a message fails with `:badfun` after the second deploy that
   replaces its module. The dry run reports those in the states of the processes a deploy
   touches.
@@ -113,10 +126,10 @@ The full list is in [Limits](docs/guides/limits.md).
 
 ## Install and first deploy
 
-Elixir 1.17 or later, OTP 26 to 29. Not on Hex yet, so use a path or git dependency:
+Hotcode needs Elixir 1.17 or later and OTP 26 to 29. On Elixir 1.17, also add `{:jason, "~> 1.4"}`.
 
 ```elixir
-{:hotcode, github: "filipecabaco/hotcode"},
+{:hotcode, "~> 0.1.0"},
 {:plug, "~> 1.20"}, {:bandit, "~> 1.12"}      # only for the HTTP endpoint
 ```
 
@@ -142,10 +155,10 @@ To have a coding agent do the adoption, give it the skill in `skills/hotcode/` (
 | [Restart-free replacement](docs/guides/restart-free.md) | swap, supervision changes, in-place application restart, NIFs |
 | [UDP and HTTP/3](docs/guides/udp.md) | UDP servers, QUIC, and which other datagram protocols it matters for |
 | [Clusters and mixed versions](docs/guides/clusters.md) | rolls, message format changes, convergence, deadman rollback |
-| [Rolling out to a large cluster](docs/guides/epidemic-rollout.md) | canaries, then the nodes spread a release among themselves; the policy, the rails, Realtime |
+| [Rolling out to a large cluster](docs/guides/epidemic-rollout.md) | canaries, then the nodes spread a release among themselves |
 | [Security](docs/guides/security.md) | threat model, what a signature binds, key management |
 | [Deploying from CI](docs/guides/ci.md) | the toolchain image, exit codes, GitHub Actions, Argo |
-| [Containers and Kubernetes](docs/guides/containers.md) | `k8s://` targets, catch-up and readiness probes, health-gated rolls, baking, `mix hotcode.gen.k8s` |
+| [Containers and Kubernetes](docs/guides/containers.md) | `k8s://` targets, readiness probes, baking patches into images, `mix hotcode.gen.k8s` |
 | [Testing your hot deploys](docs/guides/testing.md) | `use Hotcode.Test` and its assertions |
 | [Credo rules](docs/guides/static-analysis.md) | `mix hotcode.check` and the seventeen rules |
 | [Operations](docs/guides/operations.md) | configuration, commands, audit, telemetry, hooks, runbook |

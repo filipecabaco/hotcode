@@ -1,11 +1,10 @@
 # Hazard catalogue
 
-Each section matches a hazard id printed by `scripts/audit.exs`. For each: how to find it, why a
-hot deploy trips on it, the fix, and whether the code stays restart-only after the fix.
+Each section matches a hazard id printed by `scripts/audit.exs`.
 
-Searches below are `grep -rnE` patterns. Run them from the project root over `lib/` (and
-`apps/*/lib` in an umbrella, and every path dependency's `lib/`). Exclude `deps/`, `_build/`,
-`test/`. A match is a lead: read the code before you change it.
+The Find lines are what to search for, over `lib/` (and `apps/*/lib` in an umbrella, and every
+path dependency's `lib/`). Exclude `deps/`, `_build/`, `test/`. A match is a lead: read the code
+before you change it.
 
 Terms used here:
 
@@ -18,9 +17,8 @@ Terms used here:
 ## application_callback
 
 * Find: `use Application|@behaviour Application`.
-* Why: the analyzer blocks any changed module that has the `Application` behaviour
-  (`:application_callback`, a block), because `start/2` never runs again. This is per module:
-  a change to any function in that module is blocked, not only a change to `start/2`.
+* Why: `start/2` never runs again, so the analyzer blocks any changed module that has the
+  `Application` behaviour (`:application_callback`). A change to any function in it is blocked.
 * Fix: keep the Application module tiny. Move helpers, config parsing and the child list into
   other modules. The child list belongs in a `Supervisor` module with `init/1` (see
   `inline_root_supervisor`).
@@ -91,7 +89,7 @@ Terms used here:
 
 * Find: `:telemetry.attach(` or `:telemetry.attach_many(` with `fn` or `&local/4`.
 * Why: telemetry detaches a handler that raises. After the second deploy of its module the
-  handler raises `:badfun` and is detached silently: metrics stop.
+  handler raises `:badfun`, is detached, and the metrics stop.
 * Fix: `:telemetry.attach("id", event, &__MODULE__.handle_event/4, config)` and make
   `handle_event/4` public. Credo `HC0005` finds it.
 
@@ -120,7 +118,8 @@ Terms used here:
 ## local_loop
 
 * Find: a function that contains `receive` (or `:gen_tcp.accept`, `:ssl.transport_accept`,
-  `:socket.accept`, `recv`) and calls itself without the module name: `loop(state)`.
+  `:socket.accept`, or a `recv` of `:gen_tcp`, `:gen_udp`, `:ssl` or `:socket`) and calls itself
+  without the module name: `loop(state)`.
 * Why: a local call stays in the module version the process started on. After a deploy the
   process runs displaced code; the next deploy of that module is refused
   (`:lingering_old_code`) until the process exits. A `receive ... after 0` drain helper is not a
@@ -133,8 +132,8 @@ Terms used here:
 ## plain_process
 
 * Find: `spawn(fn`, `spawn_link(fn`, `Task.start(fn`, `Task.Supervisor.start_child(`.
-* Why: Hotcode migrates `gen_server`, `gen_statem` and supervisor processes. `Task`, `Agent` and
-  plain processes are skipped. A short task is harmless. A long one (minutes to hours) runs
+* Why: Hotcode migrates `gen_server`, `gen_statem` and supervisor processes, and skips `Task`,
+  `Agent` and plain processes. A short task is harmless. A long one (minutes to hours) runs
   displaced code and blocks the next deploy of its module (`:lingering_old_code`).
 * Fix: keep long work in a `GenServer`, or veto deploys while it runs
   (`Hotcode.Hook.before_deploy/1` returning `{:error, :tasks_running}` when
@@ -167,8 +166,9 @@ Terms used here:
 * Why: replacing a loaded NIF or `@on_load` module is blocked (`:nif`, `:on_load`). Rustler NIFs
   cannot be upgraded in place at all. A NIF module that does not change is simply not shipped.
 * Fix: ship a new version as a new module (`MyApp.Native.V2`) beside the old one, and change
-  only a facade module that callers use. The shared library must be embedded in the beam and
-  built reproducibly (see `docs/guides/restart-free.md`). Or ship NIF changes with a release.
+  only a facade module that callers use
+  (`docs/guides/restart-free.md#nifs-ship-a-new-module-beside-the-old-one`). Or ship NIF changes
+  with a release.
 
 ## port_or_os_process
 
@@ -272,10 +272,10 @@ Terms used here:
   Hosts are matched on the initial call `{Host, :init, 1}`.
 * `gen_statem` hosts (Postgrex replication connections, protocol libraries) are listed the same
   way: `{Host, mod_key, state_key}` reads the keys from `data` of the `{state_name, data}` state,
-  a `{Host, {M, F}}` reader receives the whole tuple. The processes are suspended and their
-  structs migrated; your code change runs only if the host's `code_change/4` calls it
-  (Hotcode's test uses such a forwarding host). `Postgrex.ReplicationConnection` has no
-  `code_change/4`: no code change of yours runs there. Say so to the human.
+  and a `{Host, {M, F}}` reader receives the whole tuple. The processes are suspended and their
+  structs migrated. Your code change runs only if the host's `code_change/4` calls it.
+  `Postgrex.ReplicationConnection` has no `code_change/4`, so no code change of yours runs there.
+  Say so to the human.
 * Limits: Broadway has no built-in entry and runs no `code_change/3` of yours.
 
 ## gen_statem
@@ -301,9 +301,8 @@ Terms used here:
   `upgrade/2` and `downgrade/2` taking and returning the socket
   (`%{socket | assigns: Map.put(socket.assigns, :theme, :light)}`); adopt it at `vsn: 1` first.
   Or read new assigns with a default (`Map.get(socket.assigns, :new_key, default)`). A LiveView
-  `code_change/3` must return `{:ok, socket}`: `Phoenix.LiveView.Channel` matches on it, so an
-  `{:error, _}` shows as a crash of the change (the deploy is still reverted). HEEx template
-  changes apply on the next render.
+  `code_change/3` must return `{:ok, socket}`: anything else crashes the change, and the deploy is
+  undone. HEEx template changes apply on the next render.
 * Cowboy: the transport process of a Cowboy websocket reports
   `{:cowboy_clear, :connection_process, 4}`; `carriers` match `{Module, :init, 1}` only, so state
   held at the transport level (UserSocket assigns, raw WebSock handlers) is not migrated on Cowboy.

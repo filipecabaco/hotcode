@@ -1,8 +1,7 @@
 # Kubernetes: what the agent sets up, and checks
 
-The human-facing guide is `docs/guides/containers.md` ("Containers and Kubernetes") in Hotcode's
-repository; `examples/k8s` runs all of it on a local cluster. This file is the agent's
-procedure.
+This is the agent's procedure. The guide for humans is `docs/guides/containers.md` in Hotcode's
+repository, and `examples/k8s` there runs all of it on a local cluster.
 
 ## Decide first
 
@@ -10,14 +9,14 @@ Ask, and write down the answers:
 
 * **Is the app clustered** (`dns_cluster`, libcluster, `RELEASE_NODE` set per pod)? Hotcode rolls a
   patch over an Erlang cluster from one pod. Not clustered: treat the pods as independent nodes
-  (`hotcode push --targets-cmd`, see `ci-recipes.md`) and stop reading here.
+  (`hotcode push --targets-cmd`, see `ci-recipes.md`) and stop reading here. A fleet push needs an
+  `http(s)://` URL per pod, so each pod needs an endpoint with TLS on its own address.
 * **StatefulSet or Deployment?** A StatefulSet gives each pod a PersistentVolumeClaim for
   `store_dir`. A Deployment can use an `emptyDir`: with convergence, peers re-supply the patches.
-  Without `store_dir` at all, a restarted pod runs the image until the next deploy.
-* **Does the team allow code to change outside the image?** Some write "hot upgrades are not
-  supported" into their policy. If not allowed: stop.
+  Without `store_dir` no peer can supply them.
+* **Does the team allow code to change outside the image?** If not, stop.
 * **Who deploys, from where?** A CI job (or a person) with `kubectl` access to the namespace and
-  the release's build toolchain. The private key lives there, never in the cluster.
+  the release's build toolchain. The private key lives there. The pods get the public key only.
 
 ## Generate, then adapt
 
@@ -25,9 +24,10 @@ Ask, and write down the answers:
 mix hotcode.gen.k8s --name APP --namespace NS --image IMAGE:TAG [--replicas 3] [--http-port 4000] [--udp-port 4433]
 ```
 
-It writes `k8s/hotcode.yaml` and `rel/env.sh.eex` (refuses to overwrite without `--force`) and
-prints the config, the plug and the Secret. Merge with the project's existing manifests rather
-than replacing them: keep their image, resources, database and ingress. Check, in the result:
+It writes `k8s/hotcode.yaml` (a StatefulSet) and `rel/env.sh.eex`, and prints the config, the plug
+and the Secret. Without `--force` it stops if the manifest exists, and prints what an existing
+`rel/env.sh.eex` must contain instead of writing it. Merge with the project's manifests rather than
+replacing them: keep their image, resources, database and ingress. Check, in the result:
 
 | item | must be |
 |---|---|
@@ -36,7 +36,7 @@ than replacing them: keep their image, resources, database and ingress. Check, i
 | headless Service | `publishNotReadyAddresses: true` (a pod joins the cluster before it is Ready) |
 | node name | `RELEASE_NODE=app@$POD_IP`; distribution port pinned for `start`/`daemon` only |
 | NetworkPolicy | EPMD and the pinned port between the app's own pods only |
-| Secret | cookie, the PUBLIC key; nothing private |
+| Secret | the cookie and the PUBLIC key, never a private key |
 | `store_dir` | a PVC or an `emptyDir` on every pod (peers can only hand out what they kept) |
 | probes | startup and liveness on `/healthz`, readiness on `/readyz` |
 | resources | a memory limit, no CPU limit |
@@ -62,9 +62,9 @@ and in the endpoint, before the router and before anything that touches app proc
 plug Hotcode.Probes
 ```
 
-`convergence: [mode: :converge]` is what makes a pod started from the image pull its peers'
-patches, and what makes `/readyz` hold it out of the Service until then (`Hotcode.Readiness`).
-Without a catching-up mode, readiness is always true.
+With `convergence: [mode: :converge]` a pod started from the image pulls its peers' patches, and
+`/readyz` keeps it out of the Service until it has (`Hotcode.Readiness`). In mode `:report` (the
+default) or `:off`, `/readyz` always answers 200.
 
 `health_check`: write one that sees what users see since the pod was upgraded (error counters,
 failed requests), not only "the database answers". It runs on each pod after `settle` ms; a
@@ -85,15 +85,17 @@ mix hotcode.rollback k8s://NS/statefulset/APP --key deployer.key
 * Each deploy and rollback annotates the workload (`hotcode.dev/version`, `hotcode.dev/at`); tell
   the human that Argo CD and Flux otherwise see only the image tag. `--no-record` skips it.
 * Exit 3 at once with kubectl's message: the tunnel did not open (name, context, RBAC).
+* Do not set `public_urls` on the pods: the tunnel's requests are signed for `127.0.0.1` and a
+  random port, and the node would answer 401.
 
 ## Bake
 
 After a hot deploy, the change must reach the next image. Tell the human, and set it up:
 
 1. merge the change to the branch the image is built from; build and roll out the image as usual;
-2. declare in the image the hot releases it now contains, so its pods are not taken for pods
-   behind peers that still run them as hot patches (they would try to pull them, be refused by
-   their own replay counter, and never turn Ready):
+2. declare in the image the hot releases it now contains. Otherwise its pods count as behind the
+   peers that still run those releases as hot patches: they try to pull them, their own replay
+   counter refuses them, and they never turn Ready:
 
    ```dockerfile
    ARG HOTCODE_RELEASES=""
@@ -111,8 +113,8 @@ After a hot deploy, the change must reach the next image. Tell the human, and se
    with the names the pods report (`mix hotcode.status`, the `history`);
 3. a new image tag per build: the same tag does not change the workload and restarts nothing.
 
-Stored patches the new image contains are dropped as `superseded` at boot (info level). Not an
-error.
+Stored patches the new image contains are dropped as `superseded` at boot, at info level. That is
+not an error.
 
 ## Verify before handing over
 

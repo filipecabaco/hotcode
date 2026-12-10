@@ -3,12 +3,13 @@ defmodule Hotcode.Patch do
   Builds the smallest patch that turns what a node runs (`Hotcode.Manifest`) into
   your local build.
 
-  Because it diffs the *whole* build by beam MD5, anything the compiler rebuilt is
-  included automatically: callers that inlined a changed macro or module
+  It diffs the *whole* build by code digest (`Hotcode.Hash.code/1`, or the beam MD5 when the
+  manifest has no digest), so anything the compiler rebuilt differently is included: callers that
+  inlined a changed macro or module
   attribute, modules affected by a changed dependency, and re-consolidated
   protocols. Nothing has to be listed by hand.
 
-  A module is shipped when its MD5 differs from the node's, or when the node does
+  A module is shipped when it differs from the node's, or when the node does
   not have it but a running app owns it. A node module is removed when its app is
   part of your build but the module is gone. Hotcode itself, and apps the node is
   not running (dev tooling), are never shipped.

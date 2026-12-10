@@ -1,9 +1,8 @@
 # Conversion templates
 
 Before and after code for each conversion. Ship every conversion that changes how a process is
-built (a new owner process, a new supervisor module) as a **normal release** first. Hot deploys
-come after. `use Hotcode.Versioned, vsn: 1` on a running module is the exception: it can be a hot
-deploy, as long as it does not change the state.
+built (a new owner process, a new supervisor module) as a **normal release** first, before any hot
+deploy that relies on it. Adopting `use Hotcode.Versioned, vsn: 1` can itself be a hot deploy.
 
 ## Choose the level for a state change
 
@@ -315,6 +314,10 @@ defmodule MyApp.Supervisor do
 end
 
 # lib/my_app/rate_limit.ex: the table now has a replaceable owner
+defmodule MyApp.RateLimit.Table do
+  use Hotcode.Table, vsn: 1, name: :rate_limit
+end
+
 defmodule MyApp.RateLimit do
   use GenServer
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
@@ -368,7 +371,8 @@ config :hotcode,
   settle: 2_000
 ```
 
-`before_deploy/1` vetoes with `{:error, reason}` (a raise vetoes too). `after_deploy/1`,
-`after_rollback/1` and `after_app_restart/1` are notifications. Hooks also run when stored
-patches are re-applied at boot, before your application has started: check that what a hook uses
-is running. The health check must prove the node serves, not only that it is alive.
+`before_deploy/1` must return `:ok` or `{:error, reason}`. An error vetoes the deploy, and so does
+a raise. `after_deploy/1`, `after_rollback/1` and `after_app_restart/1` are notifications. When
+stored patches are re-applied at boot, before your application has started, `before_deploy/1` is
+skipped and `after_deploy/1` runs: check there that what it uses is running. The health check must
+prove that the node serves requests.

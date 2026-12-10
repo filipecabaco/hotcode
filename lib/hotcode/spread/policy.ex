@@ -22,8 +22,10 @@ defmodule Hotcode.Spread.Policy do
         "halt_failures": 3           # or "5%": the epidemic stops when this many nodes failed
       }
 
-  `soak_ms` and `success` are required; everything else has the default shown, except
-  `group_by`, which is absent by default: the cap is then cluster-wide and there is one group.
+  `soak_ms` and `success` are required. The defaults of the rest: `canary`, `min_canaries` and
+  `halt_failures` 1, `deadline_ms` twice `soak_ms`, `require_promote` false, `fanout` 4,
+  `push_after_attempts` 3, `max_unavailable_pct` 10, no `group_by` (the cap is then cluster-wide
+  and there is one group), `order` `"group_by_group"`. `order` needs `group_by`.
 
   Nodes describe themselves with free-form metadata (`config :hotcode, metadata: %{"region" =>
   "eu-west-1", "tier" => "edge"}`, see `Hotcode.Spread.metadata/0`). Hotcode gives no key a
@@ -32,10 +34,8 @@ defmodule Hotcode.Spread.Policy do
   a list of strings (any of them); a node matches when every key matches. Without `count`,
   every matching node is a canary.
 
-  The shape is
-  checked by `Hotcode.Trust` before a node accepts the statement (`:bad_statement` otherwise), so
-  nothing downstream meets a field of the wrong type. A statement without the field is exactly
-  the statement Hotcode wrote before the field existed.
+  `Hotcode.Trust` checks the shape before a node accepts the statement (`:bad_statement`
+  otherwise).
   """
 
   @keys ~w(canary min_canaries soak_ms deadline_ms success require_promote spread halt_failures)

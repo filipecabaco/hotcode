@@ -17,7 +17,7 @@ defmodule Hotcode.Archive do
     * file contents are returned as sub-binaries of the inflated tar (no copies)
 
   `pack/1` writes exactly this subset, so everything it packs reads back. Archives written by
-  `:erl_tar.create/3` with such names (what earlier versions produced) read too.
+  `:erl_tar.create/3` with such names read too.
   """
 
   @max_bytes 128 * 1024 * 1024

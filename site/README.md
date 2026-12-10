@@ -1,7 +1,7 @@
 # Hotcode site
 
-A small static site: a landing page for people new to hot code upgrades, and the documentation.
-No framework, no node, no external requests. One stylesheet, no JavaScript.
+A static site: a landing page for people new to hot code upgrades, and the documentation. It is plain
+HTML and one stylesheet, with no JavaScript and no external requests.
 
 ## Build and look at it
 
@@ -16,7 +16,7 @@ code highlighting) on the first run and reuses them after that.
 
 ## Where content comes from
 
-Nothing is copied into `site/`. The build reads the repository:
+The build reads the repository:
 
 | page | source |
 |---|---|
@@ -46,7 +46,7 @@ The tags need absolute URLs: they are `HOTCODE_SITE_ORIGIN` (default
 
 It stops with a message when a source file is missing, when a guide links to a repository file
 that does not exist, or when a built page has an internal link, image or `#anchor` that does not
-resolve, or a duplicate id. External links are not checked.
+resolve or a duplicate id. External links are not checked.
 
 Relative links between guides become site links. Links to other repository files go to
 `https://github.com/filipecabaco/hotcode/blob/main/...` (`tree/main` for directories).

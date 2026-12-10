@@ -3,7 +3,7 @@ defmodule Hotcode.Envelope do
   The signed unit that is actually uploaded: a patch plus a statement about it plus
   signatures over the statement.
 
-      envelope.hcp (tar)
+      envelope.hcp (tar, gzip)
         bundle.tgz        the patch (Hotcode.Bundle)
         statement.json    exact bytes that get signed
         signatures.json   [{"fp": key fingerprint, "sig": base64}, ...]
@@ -20,6 +20,8 @@ defmodule Hotcode.Envelope do
   | `base` (md5 of every module it replaces) | applying a patch built for a different release |
   | `force` | overriding analyzer blocks without the signers saying so |
   | `requires` | applying a release before the one it depends on (see `Hotcode.Cluster`) |
+  | `restart_apps` | restarting an application in place without the signers saying so (see `Hotcode.AppSwap`) |
+  | `accept_major` | a major version bump the signers did not accept (see `Hotcode.Semver`) |
   | `auto_rollback` (optional) | an automatic cluster-wide undo the signers did not authorize (see "Deadman rollback" in `Hotcode.Cluster.Members`) |
   | `rollout` (optional) | nodes spreading a release among themselves without the signers saying so, or outside the limits they set (see `Hotcode.Spread.Policy`) |
 
@@ -34,8 +36,9 @@ defmodule Hotcode.Envelope do
   Builds an unsigned envelope. Options: `:audience` (required), `:base`
   (`%{module_name => md5 | nil}`), `:ttl_ms`, `:force`, `:requires` (bundle versions that must
   already be live on EVERY node, see `Hotcode.Cluster`), `:auto_rollback`
-  (`[after_ms: ms, attempts: n]`, the signed deadman policy; absent: no `"auto_rollback"` field at
-  all), `:now`.
+  (`[after_ms: ms, attempts: n]`, the signed deadman policy), `:rollout` (the signed rollout
+  policy, see `Hotcode.Spread.Policy.field/1`), `:restart_apps`, `:accept_major` (application
+  names), `:now`. Without `:auto_rollback` or `:rollout` the statement has no such field.
   """
   def build(bundle_binary, opts) do
     {:ok, bundle} = Hotcode.Bundle.unpack(bundle_binary)
@@ -57,7 +60,7 @@ defmodule Hotcode.Envelope do
       "requires" => opts |> Keyword.get(:requires, []) |> Enum.map(&to_string/1)
     }
 
-    # only when asked for: a statement without a policy stays exactly what it was before
+    # only when asked for: a statement without a policy has no such field
     statement =
       case auto_rollback_field(Keyword.get(opts, :auto_rollback)) do
         nil -> statement
@@ -211,7 +214,8 @@ defmodule Hotcode.Envelope do
 
   @doc """
   The largest envelope `unpack/1` reads, in bytes: `config :hotcode, max_envelope_bytes:`
-  (default 64 MB).
+  (default 64 MB). A deploy is also capped at a fixed 64 MB, so a larger value has no effect
+  on one.
   """
   def max_bytes, do: Application.get_env(:hotcode, :max_envelope_bytes, @default_max_bytes)
 

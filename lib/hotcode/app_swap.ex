@@ -10,8 +10,7 @@ defmodule Hotcode.AppSwap do
 
   All three need every process that uses the old code gone before the new code
   loads. So the application is stopped, the code is swapped, and it is started again.
-  What makes this a deploy and not an outage:
-
+  The sequence:
       stash:    for every static worker in the app's tree, hand state and sockets
                 to the Hotcode.Holder (keyed by the worker's path in the tree)
       stop:     Application.stop(app); the tree dies, the held sockets do not
@@ -43,8 +42,8 @@ defmodule Hotcode.AppSwap do
     * the signers: the signed statement lists the app in `restart_apps`
     * the node's operator: `config :hotcode, allow_app_restart: [:my_app]`
 
-  Core apps and Hotcode itself are never restartable, and neither is an app another
-  running application depends on.
+  Core apps, `:telemetry` and Hotcode itself are never restartable. Neither is an app another
+  running application depends on, nor one that has or is an included application.
   """
 
   require Logger

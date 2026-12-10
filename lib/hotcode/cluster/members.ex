@@ -18,7 +18,7 @@ defmodule Hotcode.Cluster.Members do
   (`Hotcode.Spread`, and the guide "Rolling out to a large cluster"): this module only keeps the
   table it is decided from, and does not report the cluster as diverged while it runs. A release
   without a policy converges forward as in `:converge`. The deadman of `:auto` does not run;
-  the undo of a halted release follows the same rails (`undo_locked/1`).
+  the undo of a halted release follows the same rules.
 
   ## Convergence, in report mode
 
@@ -93,7 +93,7 @@ defmodule Hotcode.Cluster.Members do
   was applied on each node (`Hotcode.Loader.status/0`, `head`). Without it nothing is ever undone.
 
   The coordinator is the lowest node name among the nodes that run the head release; every
-  other node only watches. It acts when all of this holds, in this order (`deadman_plan/3`):
+  other node only watches. It acts when all of this holds, in this order:
 
   * the reachable nodes form one line (`lineage/0` is `:behind`), never a fork;
   * the head's entry on this node carries the policy, was applied after the last automatic
@@ -163,7 +163,7 @@ defmodule Hotcode.Cluster.Members do
 
   @doc """
   What the convergence check concluded: `%{mode:, diverged?:, versions:, majority:, rolling?:,
-  down:, converge: %{state:, attempts:, last_error:}}`.
+  down:, converge: %{state:, attempts:, last_error:, auto_rollback:}}`.
   """
   def report, do: GenServer.call(__MODULE__, :report)
 

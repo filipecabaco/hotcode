@@ -92,7 +92,7 @@ defmodule Ctl do
       "the Reporter's state changes MEANING (Hotcode.Versioned upgrade/downgrade); bar charts (blue)",
     4 => "a NEW module, Demo.Insights, and a panel that uses it (pink)",
     5 => "the channel struct gains `recent`; every client becomes a live sparkline (orange)",
-    6 => "the Reporter's state gains a memory history: a 3-step migration chain (cyan)",
+    6 => "the Reporter's state gains a memory history: a two-step migration chain (cyan)",
     7 => "a per-version node legend, to watch a rollout move (lime)",
     8 => "a light theme, swapped in under open pages (violet)",
     9 =>
@@ -126,7 +126,7 @@ defmodule Ctl do
 
   def main(_) do
     IO.puts(
-      "usage: elixir ctl.exs start | up | down | goto N | status | versions | scale N | reset-clients | bake | panel [stop] | stop"
+      "usage: elixir ctl.exs start | up | down | goto N | status | versions | scale N | kill | reset-clients | reset-metrics | bake | panel [stop] | stop"
     )
 
     System.halt(2)

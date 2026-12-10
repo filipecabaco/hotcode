@@ -62,8 +62,7 @@ defmodule Hotcode.Hash do
   # threshold), so decoding it must create no atom and inflate nothing:
   #
   #   1. a chunk of at most 1 MB that is not a compressed term is decoded with `:safe` (no new
-  #      atoms), the entries dropped, the rest encoded again. This is the digest of every
-  #      earlier version.
+  #      atoms), the entries dropped, the rest encoded again.
   #   2. when that is refused (the chunk names an atom this VM does not have yet, which a
   #      legitimate attribute may do) or the chunk is larger, the top-level list is split into its
   #      elements by walking the external term format without decoding anything, and the

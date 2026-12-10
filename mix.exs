@@ -3,7 +3,7 @@ defmodule Hotcode.MixProject do
 
   @version "0.1.0"
   @source_url "https://github.com/filipecabaco/hotcode"
-  @description "Hot code upgrades for any Elixir application: no restart, open sockets kept, state migrated, and no standing way in for anyone without a signing key."
+  @description "Hot code upgrades for running Elixir applications: signed patches, state migration, cluster rollouts and rollback."
 
   def project do
     [
@@ -83,7 +83,7 @@ defmodule Hotcode.MixProject do
   defp docs do
     [
       main: "readme",
-      source_ref: "main",
+      source_ref: "v#{@version}",
       extras: [
         "README.md": [title: "Overview", filename: "readme"],
         "docs/guides/features.md": [title: "Features and support", filename: "features"],

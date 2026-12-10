@@ -1,15 +1,15 @@
 # Using Hotcode with a coding agent
 
 Hotcode ships an agent skill in `skills/hotcode/`: instructions that a coding agent (Claude Code
-and similar) loads when you ask it to adopt Hotcode in your project. With it, the agent works
-through the same steps a careful person would, in order, and stops where a human has to decide.
+and similar) loads when you ask it to adopt Hotcode in your project. The agent follows the
+adoption steps in order and stops where a human has to decide.
 
 ## What it contains
 
 | file | what it is |
 |---|---|
 | `SKILL.md` | the procedure: when not to use Hotcode, the deployment-shape triage, the audit, classification, install and configuration, code conversions, tests, CI, first deploy, rollout, and a final report |
-| `references/hazards.md` | every hot-deploy hazard: how to find it, why it breaks, the fix, whether it stays restart-only |
+| `references/hazards.md` | each hazard the audit reports: how to find it, why it breaks, the fix |
 | `references/deploy-shapes.md` | systemd, Docker on ECS, Kubernetes, Fly.io, independent nodes, Erlang clusters, desktop and CLI: what works and what is missing |
 | `references/kubernetes.md` | clustered pods on Kubernetes: `mix hotcode.gen.k8s`, `k8s://` targets, catch-up and readiness, health-gated rolls, baking, what to verify |
 | `references/conversion-templates.md` | before and after code: `Hotcode.Versioned`, `Hotcode.Table`, `Hotcode.Swap`, closures, supervisors, hooks |
@@ -28,14 +28,16 @@ elixir skills/hotcode/scripts/audit.exs PATH/TO/PROJECT --json
 elixir skills/hotcode/scripts/audit.exs PATH/TO/PROJECT --all --exclude some_dir
 ```
 
-It prints how the project is deployed (release, toolchain pins and whether they agree, Docker,
-Fly, Kubernetes, ECS and systemd hints, distribution, clustering libraries, web server, CI
-actions), the module prefixes to put in `allowed_prefixes`, and findings grouped by hazard with
-`file:line` and a fix. It reads `.ex` and `.exs` files under every `lib/` directory and skips
-`deps/`, `_build/`, `test/`, comments and documentation. It is a text scan: each finding is a lead
-to read, not a verdict. It complements `mix hotcode.check`, whose Credo rules parse the code but
-do not see closures built in another module, accept loops, `@derive`, Application callback modules
-or registries built from the `.app` module list.
+It prints how the project is deployed (release, toolchain pins, Docker, Fly, Kubernetes, ECS and
+systemd hints, clustering libraries, web server, CI actions), the module prefixes to put in
+`allowed_prefixes`, and findings grouped by hazard with `file:line` and a fix. It reads `.ex` and
+`.exs` files under every `lib/` directory and skips `lib/mix/`, `deps/`, `_build/`, `test/`,
+comments and documentation. The report shows 8 findings per hazard: `--max N` changes that and
+`--all` shows them all.
+
+It is a text scan, so read the code behind a finding before you change it. Run `mix hotcode.check`
+as well: its Credo rules parse the code and are more precise, but they do not report Application
+callback modules, registries built from the `.app` module list or `:protected` ETS tables.
 
 ## Installing it for Claude Code
 
@@ -43,18 +45,18 @@ Claude Code reads skills from `.claude/skills/<name>/SKILL.md` in a project, or 
 `~/.claude/skills/<name>/` for every project. Copy or link the directory:
 
 ```
-# one project
+# one project that already has Hotcode in its deps
 mkdir -p .claude/skills
 cp -R deps/hotcode/skills/hotcode .claude/skills/hotcode
 
 # every project, from a clone of Hotcode
+mkdir -p ~/.claude/skills
 ln -s /path/to/hotcode/skills/hotcode ~/.claude/skills/hotcode
 ```
 
-The layout (`skills/<name>/SKILL.md` in a GitHub repository) is the one the `skills` command
-line tool reads (`npx skills add OWNER/REPO@SKILL`), so `npx skills add filipecabaco/hotcode@hotcode`
-should install it; that command has not been tried against this repository. Other agents that
-read `SKILL.md` files take the same directory.
+Other agents that read `SKILL.md` files take the same directory. The `skills` command line tool
+reads this layout too, so `npx skills add filipecabaco/hotcode@hotcode` should install it, but
+that has not been tried.
 
 ## Prompting the agent
 
@@ -88,6 +90,3 @@ It will not:
   `allowed_prefixes`, and no `allow_app_restart` or `--accept-major` decision on your behalf;
 * deploy, restart or roll back a node, commit, branch or push, unless you ask for that action;
 * claim a hot deploy works without tests and a `--dry-run` against a real node.
-
-The skill states Hotcode's limits as they are, including where Hotcode has no feature yet (a
-client-side pull flow for desktop apps, shipping files in `priv/`).

@@ -1,17 +1,13 @@
 # State migration
 
-Replacing a module's code is the easy half of a hot upgrade. The hard half is that
-processes already running it hold **state shaped by the old code**. This guide covers the
-three levels at which Hotcode deals with that, from "do nothing" to "write the migration
-yourself", and when to use each.
+Processes that already run a module hold **state shaped by its old code**. Hotcode deals with that
+at three levels. Use the lowest one that is enough.
 
 | level | you write | handles |
 |---|---|---|
 | 1. automatic struct migration | nothing | a `defstruct` gained or lost fields |
 | 2. `Hotcode.Versioned` | one function per version step | state that changed *meaning* |
-| 3. `code_change/3` | the callback by hand | anything, and anything `Versioned` does not fit |
-
-Use the lowest level that is enough.
+| 3. `code_change/3` | the callback by hand | anything `Versioned` does not fit |
 
 ## Level 1: structs migrate by themselves
 
@@ -44,22 +40,20 @@ iex> Hotcode.StructMigrator.migrate(%{acct: old}, %{Acct => defaults})
 %{acct: %{__struct__: Acct, balance: 10, currency: "EUR"}}
 ```
 
-**What it does not do:** it cannot reach into ETS (see [`Hotcode.Table`](#ets-tables)),
-`:persistent_term` or the process dictionary, and it cannot guess the *meaning* of a changed field. If `balance` used to hold
-euros and now holds cents, that is level 2.
+It cannot reach into ETS (see [`Hotcode.Table`](#ets-tables)), `:persistent_term` or the process
+dictionary, and it cannot guess the *meaning* of a changed field. If `balance` held euros in one
+release and holds cents in the next, use level 2.
 
-**Which processes:**
+It reaches these processes:
 
 * those whose callback module changed;
 * when a struct changes shape, **any process running code under `allowed_prefixes` that holds
   it in its state**, even though its own module did not change. A LiveView is the typical case:
-  it runs `Phoenix.LiveView.Channel` but reports `{MyAppWeb.PageLive, :mount, 3}`, holds your
-  structs in its assigns, and is found by inspecting its state. A Phoenix channel is the same:
-  it runs `Phoenix.Channel.Server` but reports `{MyAppWeb.RoomChannel, :join, 3}` (checked on a
-  running node by `examples/pulse`). Nothing is suspended unless the
-  state really holds the struct, so processes that call each other are not frozen together. A
-  channel or LiveView whose *own* module changed also gets its `code_change/3`, see
-  [Phoenix channels and LiveViews](#phoenix-channels-and-liveviews);
+  it runs `Phoenix.LiveView.Channel` but reports `{MyAppWeb.PageLive, :mount, 3}` and holds your
+  structs in its assigns. A Phoenix channel runs `Phoenix.Channel.Server` but reports
+  `{MyAppWeb.RoomChannel, :join, 3}`. These are found by reading their state, and only those that
+  hold the struct are suspended. A channel or LiveView whose *own* module changed also gets its
+  `code_change/3` (see [Phoenix channels and LiveViews](#phoenix-channels-and-liveviews));
 * processes of modules you list in `config :hotcode, carriers: [...]`: for code **outside**
   `allowed_prefixes` that holds your structs, for example Bandit.DelegatingHandler holding a
   WebSocket handler's state;
@@ -103,11 +97,10 @@ Rules the macro enforces:
   new `upgrade/2` chain and then the `downgrade/2` chain on a copy of the process's state (with
   its structs already in the new shape, exactly what a rollback would see), from a copy of the
   new module loaded under another name. If an upgrade or downgrade step is missing or raises,
-  the deploy is refused before the release is loaded (`loaded: false` in the error),
-  with `{:cannot_roll_back, {:no_step, :downgrade, 3}}` and a message such as
+  the deploy is refused (`loaded: false` in the error), with
+  `{:cannot_roll_back, {:no_step, :downgrade, 3}}` and a message such as
   *"MyApp.Cart has no downgrade(3, _) clause: add one so this deploy can be rolled back"*.
-  Without this check you would find out at rollback time, when the process would have to be
-  killed. This means **`upgrade/2` and `downgrade/2` must be pure functions of the state**: the
+  So **`upgrade/2` and `downgrade/2` must be pure functions of the state**: the
   loader calls them once more on a copy, outside the process, and throws the result away.
 * **Only forward jumps and explicit downgrades.** Deploying an older version over a newer one
   by plain deploy is refused; use rollback.
@@ -146,11 +139,10 @@ refusals: v4 (`upgrade/2` raises on the live state) and v5 (no `downgrade(2, _)`
 
 ### Why `downgrade` lives in the *newer* module
 
-On rollback the processes hold new-shaped state while the new code is still loaded. Only the
-new code knows how to reshape its own state back. So Hotcode downgrades first, *then* reloads
-the old code. A `downgrade` also cannot invent information the old shape has no room for:
-in the example above, rolling back drops the prices. A downgrade can only keep what the old
-shape can hold, so be deliberate about what you promise.
+On rollback the processes hold new-shaped state while the new code is still loaded, and only the
+new code knows how to reshape it back. So Hotcode downgrades first, *then* reloads the old code.
+A `downgrade` keeps only what the old shape can hold: in the example above, rolling back drops the
+prices.
 
 ## Level 3: write `code_change/3`
 
@@ -163,10 +155,10 @@ def code_change(old_vsn, state, _extra) do
 end
 ```
 
-`old_vsn` is the module's `@vsn` (an integer if you set one, otherwise a list with the
-module's MD5). On rollback it is `{:down, vsn}` where `vsn` is the version being returned to.
-Struct migration has already run by the time `code_change/3` is called, so it sees structs in
-the new shape.
+`old_vsn` is the module's `@vsn`: the value you set, or the module's MD5 as an integer (`nil` if
+the beam was stripped of its attributes). On rollback it is `{:down, vsn}` where `vsn` is the
+version being returned to. Struct migration has already run by the time `code_change/3` is called,
+so it sees structs in the new shape.
 
 ## Behaviours hosted by a library
 
@@ -234,16 +226,19 @@ switch and the structs in their state are migrated, but no code change of yours 
 state a replication handler carries across a deploy in structs, or read new keys with defaults.
 The test with a forwarding host is `test/hosted_statem_test.exs`.
 
-Not covered: **Broadway** is not built in. Its stages are GenStage processes whose GenStage
-callback is Broadway's own (`Broadway.Topology.ProcessorStage`, ...), which defines no
-`code_change/3`; your module sits in that stage's state. A `{GenStage, {M, F}}` entry (it
-replaces the built-in `GenStage` one: one entry per host, the last wins) whose function returns
-`state.mod` or, for a Broadway stage, `state.state.module`, gets such processes suspended and
-their structs migrated, but no
-`code_change/3` of yours runs (a Broadway module keeps no state of its own besides `context`).
-`Supervisor.start_link(children, opts)` reports `{:supervisor, Supervisor.Default, 1}`: there is
-no module of yours to migrate. A host process busy for more than 5 seconds is only
-struct-migrated (its user module is unknown), with a warning.
+Not covered:
+
+* **Broadway** is not built in. Its stages are GenStage processes whose GenStage
+  callback is Broadway's own (`Broadway.Topology.ProcessorStage`, ...), which defines no
+  `code_change/3`; your module sits in that stage's state. You can list `{GenStage, {M, F}}`, with
+  a function that returns `state.mod` or, for a Broadway stage, `state.state.module`. It replaces
+  the built-in `GenStage` entry (one per host, the last wins). Such processes are then suspended
+  and their structs migrated, but no `code_change/3` of yours runs (a Broadway module keeps no
+  state of its own besides `context`).
+* `Supervisor.start_link(children, opts)` reports `{:supervisor, Supervisor.Default, 1}`: there is
+  no module of yours to migrate.
+* A host process busy for more than 5 seconds is only struct-migrated (its user module is
+  unknown), with a warning.
 
 ## Phoenix channels and LiveViews
 
@@ -288,17 +283,14 @@ Limits:
   migrated; read new component assigns with defaults.
 * A channel or LiveView whose own module did not change, but that holds a changed struct, gets
   struct migration only.
-* The transport process of a websocket (where `UserSocket` assigns live) is not a channel: on
-  Bandit list Bandit.DelegatingHandler in `carriers`; on Cowboy it is not reached. A Cowboy
-  connection process reports the initial call `{:cowboy_clear, :connection_process, 4}` (or
-  `:cowboy_tls`), and `carriers` only match `{Module, :init, 1}`, so listing a Cowboy module
-  there does nothing. Whether `:sys.replace_state/2` on a `cowboy_websocket` process would reach
-  the handler state was not tested. On Cowboy, keep the transport-level state free of structs
-  whose fields change (or read new fields with defaults), and put per-connection state that must
-  follow the code in the channel processes.
-* Checked against the Phoenix 1.8 and LiveView 1.2 sources (`Phoenix.Channel.Server.code_change/3`,
-  `Phoenix.LiveView.Channel.code_change/3`). Hotcode's tests run stand-ins with the same initial
-  call, state shape and forwarding, not Phoenix itself.
+* The transport process of a websocket (where `UserSocket` assigns live) is not a channel. On
+  Bandit, list Bandit.DelegatingHandler in `carriers`. On Cowboy it is not reached: its
+  connection processes report `{:cowboy_clear, :connection_process, 4}` (or `:cowboy_tls`), and
+  `carriers` only match `{Module, :init, 1}`. There, keep the transport-level state free of
+  structs whose fields change (or read new fields with defaults), and put per-connection state
+  that must follow the code in the channel processes.
+* This was checked against the Phoenix 1.8 and LiveView 1.2 sources. Hotcode's tests run stand-ins
+  with the same initial call, state shape and forwarding; only the examples run Phoenix itself.
 
 ## Habits that make upgrades safe
 
@@ -308,21 +300,18 @@ Limits:
 * **Keep messages compatible across two versions.** Hotcode migrates *state*; it cannot
   rewrite messages already in flight or arriving from nodes still on the old version.
 * **Do not store anonymous functions in state, ETS or timers.** A fun is bound to the module
-  version that created it and goes stale after the second deploy that replaces that module (Hotcode keeps one displaced
-  version until the next deploy). Store `{module, function, args}` or an exported capture
-  (`&Mod.fun/1`). Hotcode does not see them: *lingering* code means a process still **running**
-  the old version (a loop that never made a remote call), not a fun that points at it. The
+  version that created it and goes stale after the second deploy that replaces that module. Store
+  `{module, function, args}` or an exported capture (`&Mod.fun/1`). The
   [Credo rules](static-analysis.md) find the common cases in your source.
 * **Test your migrations.** An `upgrade/2` is a pure function. Test each step and the chain,
   including `downgrade`, with ordinary unit tests or property tests.
 
 ## ETS tables
 
-Process state is migrated; the rows of an ETS table are not. When a deploy changes what a table
-stores, the new code reads rows the old code wrote, and every read crashes or returns nonsense
-until something rewrites them. `Hotcode.Table` does for rows what `Hotcode.Versioned` does for
-state: one step per version, a downgrade for rollback, and a deploy that cannot be undone is
-refused.
+Process state is migrated; the rows of a plain ETS table are not. When a deploy changes what a
+table stores, the new code reads rows the old code wrote. `Hotcode.Table` does for rows what
+`Hotcode.Versioned` does for state: one step per version, a downgrade for rollback, and a deploy
+that cannot be undone is refused.
 
 ```elixir
 defmodule MyApp.Sessions do
@@ -343,16 +332,15 @@ A step returns the new row, `:delete`, or a list of rows (a key may change, a ro
 several). Deploying a release whose `vsn` is higher than the one the rows are in runs the chain
 over every row *before* processes are migrated; a rollback runs the **newer** module's
 `downgrade/2` steps before the old code is loaded. If any step is missing or raises, or the
-chain cannot be walked back (checked on a sample of the rewritten rows), the deploy is refused
-and the table is exactly as it was: the rows go through a copy, and the copy is the undo. The
-same chain runs once before the release is loaded, on a copy of the rows, so a release refused
-for its table is never loaded (see
+chain cannot be walked back (checked on a sample of up to 200 rewritten rows), the deploy is refused
+and the table keeps its rows. The same chain runs once before the release is loaded, on a copy of
+the rows, so a release refused for its table is normally never loaded (see
 [refused before or after loading](how-it-works.md#refused-before-or-after-loading)).
 
-Three things to know:
+Before you use it:
 
-* **The table is `:public`**, because the loader rewrites it from its own process. A `:protected`
-  or `:private` table is refused when the module is compiled.
+* **The table must be `:public`**, because the loader rewrites it from its own process. `:protected`
+  or `:private` in `options:` is refused when the module is compiled.
 * **Writers.** The rows are replaced from a copy. A row written by a process the deploy does not
   suspend, while it runs, can be lost. Write the table from one process the deploy suspends, or
   give rows their version and define `row_vsn/1`: rows already at the target are left alone, and
@@ -373,8 +361,9 @@ rows. A table you already have is registered with `Hotcode.Table.adopt(table, My
 * State of processes that are not `gen_server`, `gen_statem` or supervisors started through
   `proc_lib`. A plain `spawn` loop never leaves the code version it started in; it shows up as
   *lingering* and blocks the next deploy until it exits.
-* `Agent` and `Task` processes, which overwrite their initial call with the user's function
-  and are skipped on purpose.
+* The state of `Agent` and `Task` processes, beyond structs. They overwrite their initial call with
+  the user's function, so no `code_change/3` runs for them. An `Agent` whose function comes from a
+  module under `allowed_prefixes` still has its structs migrated; a `Task` never does.
 * The assigns of a LiveComponent, and the assigns of a channel or LiveView without a
   `code_change/3` beyond their structs (see
   [Phoenix channels and LiveViews](#phoenix-channels-and-liveviews)).

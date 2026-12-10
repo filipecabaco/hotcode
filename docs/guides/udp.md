@@ -1,8 +1,8 @@
 # UDP, HTTP/3 and other datagram protocols
 
-TCP gives each client its own socket. UDP usually gives *all* clients one: a server binds a port
-and everything arrives there. So replacing the process that owns it concerns every client at
-once. This guide covers that process, then HTTP/3, then which other protocols it matters for.
+TCP gives each client its own socket. A UDP server usually binds one port and receives every
+client's datagrams there, so replacing the process that owns it affects every client at once. This
+guide covers that process, HTTP/3, and which other protocols it matters for.
 
 ## Deploying: nothing to do
 
@@ -27,8 +27,8 @@ were waiting all reach the new process.
 
 * Read in `handle_info/2`, not in `init/1`: the socket becomes the process's when `init/1` is over.
 * The socket keeps the options it was first opened with. Set new ones with `:inet.setopts/2`.
-* The port does not change: the old state comes with the old socket. To move a server to another port,
-  let it start fresh (leave it out of `retain_state`).
+* The port does not change: the old state comes with the old socket. To move a server to
+  another port, let it start fresh (leave it out of `retain_state`).
 * Port 0 (a client) does not need it.
 * A `reuseport` pool works: each process gets its own socket back.
 
@@ -50,7 +50,7 @@ Three rules:
 
 1. **Give the server a module or `&MyApp.Web.handle/5`, never a closure.** The library keeps the
    handler for as long as a connection lives, and a closure fails with `badfun` after the second
-   deploy. The dry run does not find it: it is in the process dictionary of a library process.
+   deploy. The dry run does not find it, because it does not read the library's processes.
 
    ```elixir
    :quic_h3.start_server(:web, 4433, %{cert: cert, key: key, handler: MyApp.Web})
@@ -81,8 +81,7 @@ and has to connect again. A load balancer that routes by connection ID avoids it
 
 ## Which other protocols it matters for
 
-What decides is where the state is: the more a server remembers about a client between datagrams,
-the more a restart costs.
+The more a server remembers about a client between datagrams, the more a restart costs.
 
 | protocol | state lost on a restart | what to do |
 |---|---|---|
@@ -91,10 +90,10 @@ the more a restart costs.
 | **RTP, SRTP** | sequence numbers, jitter buffer, keys | `Hotcode.UDP.open/2`, and swap. The gap is inaudible if the jitter buffer is longer than it |
 | **SIP** | dialogs and transactions: the calls in progress | `Hotcode.UDP.open/2` on 5060, and swap. Clients retransmit after 500 ms, so a gap costs nothing |
 | **STUN, TURN** | STUN none; TURN one relay socket per client | TURN: one process per allocation, upgraded in place |
-| **game servers** (custom, ENet) | the session: position, acks, sequence numbers | `Hotcode.UDP.open/2`, and swap. The strongest case after HTTP/3 |
+| **game servers** (custom, ENet) | the session: position, acks, sequence numbers | `Hotcode.UDP.open/2`, and swap |
 | **CoAP, LwM2M, MQTT-SN** | observe subscriptions, block transfers, sleeping clients | `Hotcode.UDP.open/2`, and swap. A battery device may not come back for hours |
 | **WireGuard and other tunnels** | session keys, peer endpoints | `Hotcode.UDP.open/2`, and swap. Rekeying hides a loss |
-| **DNS** | the cache and the queries in flight | `Hotcode.UDP.open/2` on 53, and swap. The point is the warm cache |
+| **DNS** | the cache and the queries in flight | `Hotcode.UDP.open/2` on 53, and swap, to keep the cache warm |
 | **RADIUS, DHCP, SNMP** | leases, accounting, request ids | `Hotcode.UDP.open/2`. Clients retry |
 | **StatsD, syslog, NetFlow** | counters not yet flushed; what arrives while the port is closed is gone | `Hotcode.UDP.open/2`, and swap. Nobody retries, so a closed port loses data silently |
 | **DTLS** (`:ssl`, `protocol: :dtls`) | the handshake and its keys | in place only. A swap is refused: `{:tls_sockets, n}` |
@@ -108,5 +107,5 @@ protocol works.
 
 Between the two processes the kernel keeps receiving, into the socket's buffer. Those that had
 reached the old mailbox are replayed first, in order, ancillary data (`recvtos`, `recvttl`)
-included. A long gap under load can fill the buffer and then the kernel drops datagrams without a
-word: raise `recbuf` for a busy server. Linux caps what you ask for at `net.core.rmem_max`.
+included. A long gap under load can fill the buffer, and then the kernel drops datagrams silently:
+raise `recbuf` for a busy server. Linux caps what you ask for at `net.core.rmem_max`.

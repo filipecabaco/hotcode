@@ -83,7 +83,8 @@ defmodule Hotcode.Cluster do
 
   @doc """
   Every node of the cluster as this node last saw it: `%{node:, status: :up | :down | :unreachable,
-  version:, releases:, seen_ms_ago:, on_version_ms:, diverged_ms:}`. Kept fresh by
+  version:, releases:, seen_ms_ago:, on_version_ms:, diverged_ms:, metadata:, spread:}`. Kept
+  fresh by
   `Hotcode.Cluster.Members`, see there for how and for the convergence report.
   """
   defdelegate members, to: Hotcode.Cluster.Members

@@ -216,11 +216,12 @@ defmodule Hotcode.Test do
       assert_roundtrip(MyApp.Counter, %{count: 3}, from: 1)
 
   Given a [StreamData](https://hexdocs.pm/stream_data) generator instead of a state, checks
-  every generated state (`max_runs:`, default 100) and reports the smallest failing one:
+  every generated state (`max_runs:`, default 100), reports the smallest failing one, and
+  returns `:ok`:
 
       assert_roundtrip(MyApp.Counter, StreamData.fixed_map(%{count: StreamData.integer()}), from: 1)
 
-  Options: `:from` (required), `:to`, `:max_runs`.
+  Options: `:from` (required), `:to`, `:max_runs`, `:seed` (default: ExUnit's).
   """
   @spec assert_roundtrip(module(), term(), keyword()) :: term()
   def assert_roundtrip(module, %{__struct__: StreamData} = generator, opts) do
@@ -366,7 +367,8 @@ defmodule Hotcode.Test do
     * with `rollback: true`, a rollback keeps the same pid again and gives back exactly the
       state it had before the deploy.
 
-  Returns `%{pid:, before:, after:, report:}`. Other options go to `deploy!/2`.
+  `allow_lingering: true` skips the second check. Returns
+  `%{pid:, before:, after:, report:}`. Other options go to `deploy!/2`.
 
       assert_survives_deploy(MyApp.Counter, v2, state: &match?(%{history: []}, &1), rollback: true)
   """

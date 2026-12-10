@@ -1,20 +1,9 @@
 # Deployment shapes
 
-How Hotcode fits each way an Elixir release is run, what config it needs, and where it stops.
-The examples are drawn from real projects that were assessed for adoption, described generically.
-
-Four questions decide every shape. Ask the human each one; do not guess.
-
-1. **Transport.** How will the deploy command reach the node? HTTPS to `server:` (port 4747 by
-   default, TLS required off loopback), loopback HTTP through an SSH tunnel or a tunnel sidecar
-   on the same host (Cloudflare Tunnel), HTTPS through `fly proxy`, or Erlang distribution (needs
-   the cookie: full trust). Guide: `docs/guides/getting-started.md#reaching-the-node`.
-2. **Keys.** Who signs, where private keys live (laptops, the CI secret store; never a server), and
-   where the nodes read the public keys from (env or secret read in `config/runtime.exs`).
-3. **store_dir.** Is there a disk that survives a restart of this node? Without one, a restarted
-   node boots the image's code and silently drops every hot patch.
-4. **Fleet.** One node, independent nodes, or nodes connected by Erlang distribution? Hotcode's
-   roll, convergence, deadman and spread need distribution between the nodes.
+How Hotcode fits each way an Elixir release is run, what config it needs, and where it stops. Ask
+the human the four questions of SKILL.md STEP 0 (transport, keys, `store_dir`, fleet) before you
+use any of this; do not guess. Ways to reach a node:
+`docs/guides/getting-started.md#reaching-the-node`.
 
 ## Fit table
 
@@ -22,7 +11,7 @@ Four questions decide every shape. Ask the human each one; do not guess.
 |---|---|---|---|
 | Mix release on a VM, systemd (tarball + symlink) | good | everything per node; roll and spread if the nodes are clustered | `store_dir` outside the release dir (systemd `StateDirectory=`); a symlink rollback onto an older tarball leaves stored patches built against another base: wipe `store_dir` on a full redeploy or declare `releases:` |
 | Mix release in Docker on ECS/Fargate | fair | HTTPS deploys per task; `hotcode push --targets-cmd` over the running tasks (canary, health checks, undo) | Fargate disks are ephemeral (EFS, `store_fetch` from a bucket, or accept losing patches on task restart); a network path from CI to the task (VPN, Tailscale, a tunnel) |
-| Mix release on Kubernetes | good when clustered | `k8s://NS/statefulset/APP` targets (`kubectl port-forward` to a loopback endpoint, no Service for 4747); roll and spread when pods are clustered (`dns_cluster`, libcluster); convergence and `plug Hotcode.Probes` keep a new pod out of the Service until it caught up | `store_dir` on a PVC or an `emptyDir`; bake soon and declare `releases:`; immutable-image policy may forbid it: ask. See `kubernetes.md` |
+| Mix release on Kubernetes | good when clustered | `k8s://NS/statefulset/APP` targets (`kubectl port-forward` to a loopback endpoint); roll and spread; new pods catch up before they are Ready | `store_dir` on a PVC or an `emptyDir`; baking; immutable-image policy may forbid it: ask. See `kubernetes.md` |
 | Mix release on Fly.io, always on, with a volume | good | HTTPS on 4747 over the private network (`fly proxy`, WireGuard) or Tailscale; `store_dir` on the volume | a second port means a `[[services]]` entry or private-only access; Fly's private network is IPv6 (`server: [ip: {0, 0, 0, 0, 0, 0, 0, 0}]`, not covered by Hotcode's tests) |
 | Fly.io or any platform that scales to zero (`auto_stop_machines`, `min_machines_running = 0`) | poor | patches apply while the machine runs | a stopped machine restarts from the image: patches are lost unless `store_dir` is on a volume or `store_fetch` hands them back at boot; usually not worth it |
 | Serverless, ephemeral disk, immutable image as policy | not a fit | nothing durable | say so and stop, unless the human accepts "a patch lives until the next image" |
@@ -35,15 +24,12 @@ Four questions decide every shape. Ask the human each one; do not guess.
 
 ## Mix release + systemd on VMs
 
-A browser-automation control plane and a script-runner service were both shaped like this:
-tarballs built in Docker, shipped over SSH, `bin/app start` under systemd, `Restart=always`.
-
 * `store_dir: "/var/lib/my_app/hotcode"`, created by `StateDirectory=my_app` (owner = service
   user, mode `0700`). Never inside `/opt/my_app/current`: a redeploy replaces it.
 * Transport options:
-  * `server: [port: 4747]` on loopback (the default `ip`), reached with
-    `ssh -L 4747:127.0.0.1:4747 host` from the machine that deploys. Plain HTTP is allowed on
-    loopback, so no certificate is needed. No firewall change.
+  * `server: [port: 4747]` on loopback (the default `ip`), with `ssh://USER@HOST` as the deploy
+    target: the command opens its own `ssh -L`. It runs in batch mode, so key authentication must
+    work without a prompt. No certificate and no firewall change.
   * `server: [port: 4747, ip: {10, 0, 0, 5}, tls: [certfile: ..., keyfile: ...]]` on a private
     interface, reached over a VPN or Tailscale, with `--cacert ca.pem` on the client.
 * Distribution may be off on standalone boxes (`RELEASE_DISTRIBUTION=none`). Then each box is
@@ -57,9 +43,6 @@ tarballs built in Docker, shipped over SSH, `bin/app start` under systemd, `Rest
 
 ## Mix release in Docker on ECS/Fargate
 
-An internal Phoenix LiveView tool ran as one Fargate task per region behind a Cloudflare tunnel,
-with no distribution between regions.
-
 * The node needs a second listener for Hotcode. The app may stay on Cowboy; Hotcode's endpoint
   needs `{:plug, "~> 1.20"}` and `{:bandit, "~> 1.12"}` in the deps.
 * Reachability is the hard part. Options: bind loopback and add an ingress rule to an existing
@@ -72,45 +55,29 @@ with no distribution between regions.
   image (`releases:`). Guide: `docs/guides/operations.md#ephemeral-disks-and-immutable-images`.
 * Fan-out over the tasks: `hotcode push patch.hcp --targets-cmd "<aws ecs list-tasks ...>"`
   from a runner inside the VPC (recipe in `docs/guides/ci.md#ecs-tasks`).
-* Several `MIX_ENV` images (staging and prod built separately): a patch must be built with the
-  target's `MIX_ENV` and config, against that environment's manifest, and signed for its
-  `audience` (a node refuses another audience). Build one patch per environment; the manifest
-  records `MIX_ENV` and audience (`hotcode describe manifest.json`). A staging node built with
-  `MIX_ENV=staging` reports `:build_env` on every patch: expected there. "Tested on staging"
-  means the same source, not the same beams. Recipe: `docs/guides/ci.md#several-environments-several-images`.
+* Several `MIX_ENV` images (staging and prod built separately): build one patch per environment,
+  with that environment's `MIX_ENV`, config, manifest and `audience`. The manifest records
+  `MIX_ENV` and audience (`hotcode describe manifest.json`). A patch built with
+  `MIX_ENV=staging` always gets a `:build_env` warning, which is expected there. A patch tested
+  on staging has the same source as the production one but different beams. Recipe:
+  `docs/guides/ci.md#several-environments-several-images`.
 
 ## Kubernetes
 
-The full procedure is `kubernetes.md`. In short:
-
-* `mix hotcode.gen.k8s` writes the StatefulSet, the headless Service (`publishNotReadyAddresses`),
-  the NetworkPolicy, the PodDisruptionBudget, a deployer Role (`pods/portforward`, never
-  `pods/exec`) and `rel/env.sh.eex` (node name from the pod IP, pinned distribution port).
-* Transport: the endpoint stays on loopback; `mix hotcode.deploy k8s://NS/statefulset/APP`
-  opens `kubectl port-forward` for the command, and annotates the workload with what runs.
-* `store_dir` on a PersistentVolumeClaim, or an `emptyDir`: with
-  `convergence: [mode: :converge]` a pod started from the image pulls its peers' patches, and
-  `plug Hotcode.Probes` (`/readyz`) keeps it out of the Service until then. `store_fetch` from a
-  bucket covers pods that are not clustered.
-* Bake each hot patch into the next image soon, declare its `releases:` in the image, and tag
-  every build. Argo CD can run the deploy as a PostSync hook Job (`ci-recipes.md`).
-* Ask whether the team's policy allows code to change outside the image at all.
-* A NIF module that does not change is never shipped. Changing it is restart-only.
+Clustered pods: follow `kubernetes.md`. Pods that are not clustered are independent nodes (below):
+each needs an endpoint with TLS on its own address for the fleet push, and `store_fetch` from a
+bucket if a replaced pod must come back with its patches.
 
 ## Fly.io
 
-A Bandit SaaS ran two process groups from one image on Fly, no volume, no clustering. A blog and
-a small LiveView app ran with `auto_stop_machines` and `min_machines_running = 0`.
-
-* Always-on machines with a volume: `store_dir: "/data/hotcode"` on the mount, `server` on
-  4747. Reach it with `fly proxy 4747:4747 -a APP` (WireGuard) or Tailscale. Do not publish it as a
-  public service unless the human asks.
-* Fly's private network is IPv6. `server: [ip: {0, 0, 0, 0, 0, 0, 0, 0}, tls: ...]` binds the IPv6
-  wildcard (an 8-tuple needs no extra flag on OTP 27 to 29). The `hotcode` client tries IPv6
-  first, then IPv4, so a runner on the private network (WireGuard) can use
-  `https://MACHINE_ID.vm.APP.internal:4747` with a certificate valid for that name (a private CA
-  and `--cacert`); `fly proxy 4747:4747 -a APP` to `https://localhost:4747` works too. Check it
-  once with `--dry-run`.
+* Always-on machines with a volume: `store_dir: "/data/hotcode"` on the mount. Do not publish
+  4747 as a public service unless the human asks.
+* Fly's private network is IPv6: bind `server: [ip: {0, 0, 0, 0, 0, 0, 0, 0}, port: 4747, tls: ...]`.
+  A loopback listener is not reachable there, and off loopback Hotcode needs TLS. From a runner on
+  the private network (WireGuard) use `https://MACHINE_ID.vm.APP.internal:4747` with a certificate
+  valid for that name (a private CA and `--cacert`). Or run `fly proxy 4747:4747 -a APP` and use
+  `https://localhost:4747` with a certificate valid for `localhost`. Check it once with
+  `--dry-run`.
 * Process groups with different secrets (an admin group without an encryption key): give each its
   own `audience`, or do not run the Hotcode server on the group that must not change. Machines
   started later boot the image, not the patched code.
@@ -131,13 +98,14 @@ a small LiveView app ran with `auto_stop_machines` and `min_machines_running = 0
    the code it replaces). `hotcode sign` (twice for `threshold: 2`).
 2. `hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY --canary 1 --soak 5m
    --max-parallel 4 --health-url "https://{host}/healthz" --json`. `targets.txt` has one
-   `https://host:4747 [key=value ...]` per line (free-form metadata); `--targets-cmd CMD` reads it from a command (ECS tasks,
-   Fly machines), `--target URL` from the command line.
-3. It surveys every node (status and dry run; a node already on the release is skipped, so a
-   rerun resumes), deploys the canaries, soaks, then the rest (group by group with `--group-by`), checks each
-   node's status and the health URL, and on more than `--max-failures` failures halts and rolls
-   back the nodes it changed with a rollback signed by the same keys (or `--rollback-file` for a
-   pre-signed one when one key is below the threshold).
+   `https://host:4747 [key=value ...]` per line (free-form metadata). `--targets-cmd CMD` reads it
+   from a command (ECS tasks, Fly machines), `--target URL` from the command line.
+3. It surveys every node (status and dry run). A node already on the release is skipped, so a
+   rerun resumes. It deploys the canaries, soaks, then does the rest (group by group with
+   `--group-by`), and checks each node's status and the health URL. A canary failure, or more
+   than `--max-failures` failures, halts the push and rolls back the nodes it changed with a
+   rollback signed by the same keys (or `--rollback-file` for a pre-signed one when one key is
+   below the threshold).
 4. Exit 0: every node is on the release. 3 or 4: nothing changed anywhere. 5: read `targets` and
    `needs_attention` in the JSON.
 
@@ -161,13 +129,11 @@ capability your nodes already exchange. Details: `docs/guides/ci.md#a-fleet-that
   operator pushes to the canaries only (`hotcode push r.hcp TARGET --canary 2`) and waits
   (`hotcode wait`). Size `--ttl-minutes` to the canary deadline plus the spread. Verify that every
   module named in your config exists (`metadata:` and `canary_check:` MFAs).
-* A multi-region Phoenix service with libcluster, `:syn` and `gen_rpc` is the target shape for
-  spread. Its data plane (`gen_rpc`, `:erpc`) carries MFA calls between releases: list them and
-  plan expand/contract.
+* `gen_rpc` and `:erpc` carry MFA calls between releases: list those calls and plan three releases
+  (`hazards.md#cross_node`).
 
 ## Desktop, CLI and libraries
 
 Desktop sidecars (Tauri, Burrito, ampoule) update by replacing the bundle. There is no operator
-endpoint on a user's machine, and Hotcode has no client-side pull flow. `Hotcode.Loader.deploy_binary/2`
-exists, but an app that fetches and applies its own patches is not documented or tested. Say "not
-a fit" and stop. The same for escripts, CLIs that halt in `start/2`, Mix tasks and libraries.
+endpoint on a user's machine, and Hotcode has no client-side pull flow. Say "not a fit" and stop.
+The same goes for escripts, CLIs that halt in `start/2`, Mix tasks and libraries.

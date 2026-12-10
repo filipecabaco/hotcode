@@ -1,9 +1,9 @@
 # Catching hot-deploy mistakes while you write the code
 
-`Hotcode.Analyzer` inspects a patch at deploy time and refuses or warns about what hot loading
-cannot handle. That is the last line of defence, and it is late: the code is written, reviewed
-and built. Hotcode also ships [Credo](https://hex.pm/packages/credo) rules that find the same
-mistakes in the source, in your editor and in CI, plus one that nothing finds at deploy time.
+`Hotcode.Analyzer` inspects a patch at deploy time and refuses or warns about what hot loading cannot
+handle. By then the code is written, reviewed and built. Hotcode also ships
+[Credo](https://hex.pm/packages/credo) rules that find such mistakes in the source, in your editor
+and in CI.
 
 ## Set up
 
@@ -12,7 +12,7 @@ Credo is an optional dependency, so list it in your own project next to Hotcode:
 ```elixir
 # mix.exs
 {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
-{:hotcode, "~> 0.1"}
+{:hotcode, "~> 0.1.0"}
 ```
 
 **Run the rules once, with no configuration:**
@@ -22,10 +22,10 @@ mix hotcode.check
 mix hotcode.check --strict --format json lib/
 ```
 
-`mix hotcode.check` runs the seventeen rules and nothing else, with your own `.credo.exs` (files,
-`--strict`, `--format`, paths and every other Credo option apply). Add `--all` to run your own
-Credo checks too. Exit status is Credo's: 0 when clean, 16 when a rule found something, so a CI
-step fails by itself.
+`mix hotcode.check` runs the seventeen rules and nothing else. It takes the list of files and the
+disabled rules from your `.credo.exs`, and Credo's options and paths on the command line. Add `--all`
+to run your whole Credo configuration too. The exit status is Credo's: 0 when clean, 16 when a rule
+found something. It is 2 when Credo is not installed.
 
 **Or install them for every `mix credo` run:**
 
@@ -33,9 +33,9 @@ step fails by itself.
 mix hotcode.credo.install
 ```
 
-This adds `{Hotcode.Credo.Plugin, []}` to the `plugins` of your `.credo.exs` (creating the file
-if there is none, extending an existing `plugins: [...]` list, and printing the line to add
-instead of touching a configuration it does not recognise). By hand:
+This adds `{Hotcode.Credo.Plugin, []}` to the `plugins` of your `.credo.exs`, creating the file if
+there is none. If it does not recognise your configuration, it prints the line to add and fails. By
+hand:
 
 ```elixir
 # .credo.exs
@@ -49,8 +49,9 @@ instead of touching a configuration it does not recognise). By hand:
 }
 ```
 
-The plugin registers the rules, so new ones arrive with a Hotcode upgrade and there is no list
-of checks to maintain. Turn one off the way you would any Credo check:
+The plugin registers the rules, so new ones arrive with a Hotcode upgrade. If your configuration has
+a `checks: %{enabled: [...]}` list, it replaces the plugin's: add `extra: Hotcode.Credo.checks()`
+next to it. Turn a rule off as you would any Credo check:
 
 ```elixir
 checks: %{disabled: [{Hotcode.Credo.Check.NoNif, []}]}
@@ -83,7 +84,8 @@ hot deploys, and let the code that changes call them.
 
 ### `HC0003` `Hotcode.Credo.Check.ClosureInState`
 
-The one that no deploy-time check can see, because the code is correct on the day it ships:
+The code is correct on the day it ships and breaks two deploys later. The analyzer can only report it
+(`:closure_in_state`) once a running process holds the closure:
 
 ```elixir
 def init(_), do: {:ok, %{on_done: fn r -> notify(r) end}}   # flagged
@@ -91,11 +93,11 @@ def handle_cast({:watch, f}, s), do: {:noreply, %{s | cb: &helper/1}}   # flagge
 def a, do: :ets.insert(:jobs, {id, fn -> run() end})   # flagged
 ```
 
-An `fn`, and a capture of a *local* function, points at the version of the module that built
-it. Hotcode keeps the displaced version of a module until the next deploy, so the function
-works for one more deploy and then fails with `:badfun`, in a process that was fine for weeks. It is flagged when it is kept: in the state a
-GenServer callback returns, and in `:ets.insert`, `:persistent_term.put`, `Process.put`, or a
-`GenServer.cast`/`call` message. A closure used on the spot (`Enum.map(xs, fn ... end)`) is not.
+An `fn`, and a capture of a *local* function, points at the version of the module that built it.
+Hotcode keeps the displaced version of a module until the next deploy, so the function works for one
+more deploy and then fails with `:badfun`. It is flagged when it is kept: in the state a GenServer
+callback returns, in `:ets.insert`, `:persistent_term.put` or `Process.put`, or in a message (`send`,
+`GenServer.cast`, `GenServer.call`). A closure used on the spot (`Enum.map(xs, fn ... end)`) is not.
 
 ```elixir
 {:ok, %{on_done: &MyApp.Notifier.notify/1}}      # external capture: always the current code
@@ -113,9 +115,8 @@ end
 ```
 
 Deploying v1 to v3 runs `upgrade(1)` then `upgrade(2)`; a rollback runs `downgrade(3)` then
-`downgrade(2)`. A missing step makes the deploy, or the rollback, abort at the moment a process
-has to migrate. Literal integer clauses are checked; a clause with a variable first argument is
-taken to cover every version.
+`downgrade(2)`. The node refuses a deploy with a missing step. Literal integer clauses are checked; a
+clause with a variable first argument is taken to cover every version.
 
 ### `HC0006` `Hotcode.Credo.Check.LocalReceiveLoop`
 
@@ -224,9 +225,9 @@ defp accept_loop(listen) do
 end
 ```
 
-`HC0006` for loops that wait in `:gen_tcp.accept`, `:ssl.transport_accept`, `:socket.accept` or
-a `recv` (`:gen_udp.recv` too) instead of `receive`. The loop stays on the code it started on, is not a `gen_server`
-so it cannot be suspended, and blocks the next deploy as lingering code. Call
+`HC0006` for loops that wait in `:gen_tcp.accept`, `:ssl.transport_accept`, `:socket.accept` or a
+`recv` (`:gen_udp.recv` too) instead of `receive`. The loop stays on the code it started on. It is
+not a `gen_server`, so it cannot be suspended, and it blocks the next deploy as lingering code. Call
 `__MODULE__.accept_loop(listen)`, or let ThousandIsland or Ranch own the loop. A recursive
 `recv` that reads one body and returns is fine: disable the check on that line.
 
@@ -281,17 +282,13 @@ without a node:
 ```
 $ mix credo --checks Hotcode.Credo examples/pulse/versions/v5/lib/pulse/ticker.ex
 [W] vsn 2 has no downgrade/2 step from v2: rolling back through v2 aborts
-    examples/pulse/versions/v5/lib/pulse/ticker.ex:6 #(Pulse.Ticker)
+    examples/pulse/versions/v5/lib/pulse/ticker.ex:7 #(Pulse.Ticker)
 ```
-
-(and the two NIF modules of the example are flagged by `HC0001` and `HC0002`: they are there to
-show a forced NIF swap.)
 
 ## In CI
 
-Run `mix compile && mix hotcode.check --strict` in the job that compiles the project, before
-the deploy job: the rules need no node and no key, and a failure costs seconds, where the
-analyzer's refusal costs a pipeline run. See [Deploying from CI](ci.md).
+Run `mix compile && mix hotcode.check --strict` in the job that compiles the project, before the
+deploy job. The rules need no node and no key. See [Deploying from CI](ci.md).
 
 The rules read the code; they cannot see what a deploy does to a running process. For that, run
 the deploy itself in a test: `assert_survives_redeploy/3` turns `HC0003` (a closure kept in

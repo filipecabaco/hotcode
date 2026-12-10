@@ -22,20 +22,22 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `allow_app_restart` | `[]` | applications that may be restarted in place (the signers must also ask) |
 | `retain_state` | `[]` | supervisor child ids whose state survives a spec change |
 | `supervision` | `:auto` | `:report` reports child changes instead of applying them |
-| `carriers` | `[]` | modules **outside** `allowed_prefixes` whose processes hold *your* structs and should be struct-migrated too (processes running your own code are found automatically) |
+| `carriers` | `[]` | modules **outside** `allowed_prefixes` whose processes hold *your* structs and should be struct-migrated too |
 | `hosts` | `[]` | libraries that host your behaviour, so a deploy changing your module reaches their processes: `GenStage` and `:gen_event` (built in), `{Host, mod_key}`, `{Host, mod_key, state_key}` or `{Host, {M, F}}`. See [State migration](state-migration.md#behaviours-hosted-by-a-library) |
 | `hooks` | `[]` | modules implementing `Hotcode.Hook` |
 | `block_on_closure_in_state` | `false` | `true`: a closure of a patched module found in the state of a process the deploy touches is a block (`:closure_in_state`), not a warning. See [Troubleshooting](troubleshooting.md#analyzer-findings) |
-| `struct_scan` | `[concurrency: 16, suspend_concurrency: 1, timeout_ms: 300, max_processes: 50_000]` | how a deploy reads states and suspends processes: states read at the same time, suspensions at the same time (1: one after the other), the `:sys.get_state` timeout per process (a process slower than that counts as a holder and is suspended); `max_processes: n` refuses in the plan a struct scan that would read more states (`:struct_scan_limit`) and caps the states read for closures (`:infinity` removes the cap); `only: [MyApp.Session, "MyAppWeb.*"]` reads, for a changed struct, only processes whose initial-call module matches. Only processes that answer `:sys` are read. See [Struct scan at scale](#struct-scan-at-scale) |
+| `struct_scan` | `[concurrency: 16, suspend_concurrency: 1, timeout_ms: 300, max_processes: 50_000]` | how a deploy reads process states and suspends processes; also takes `only: [...]`. See [Struct scan at scale](#struct-scan-at-scale) |
 | `plan_new_atoms` | `[per_plan: 20_000, per_boot: 100_000]` | a plan signed by fewer than `threshold` keys may create at most `per_plan` atoms this node does not have yet, and all such plans together at most `per_boot` until the node restarts; over either, `{:too_many_atoms, count, limit}`. See [Security](security.md#what-the-node-checks-in-order) |
-| `table_check` | `[timeout_ms: 60_000, max_rows: 10_000_000]` | the check of a `Hotcode.Table`'s rows on a copy before loading: a check that does not finish in `timeout_ms` (an `upgrade/2` step that loops) refuses the release, and so does a table with more than `max_rows` rows, before any row is copied |
+| `table_check` | `[timeout_ms: 60_000, max_rows: 10_000_000]` | limits of the check of a `Hotcode.Table`'s rows on a copy before loading. A check that takes longer, or a table with more rows, refuses the release |
+| `max_envelope_bytes` | 64 MB | the largest envelope a node reads. It can only be lowered: the signature check and the HTTP endpoint also stop at 64 MB |
 | `health_check` | none | `{module, function, args}` returning `:ok`/`true` or `{:error, _}`, run on each upgraded node |
 | `settle` | `0` | ms to wait before the health check |
 | `node_timeout` | `600_000` | ms to wait for one node during a rollout |
 | `releases` | `[]` | releases this node's image already contains (built in, not hot-patched). They count as live for `--requires` and `Hotcode.Cluster.applied?/2`, next to the live hot patches. See [Clusters](clusters.md) |
 | `expected_nodes` | `[]` | nodes the `applied?` gate must hear from; one that does not answer closes it |
 | `cluster_cache_ms` | `1_000` | how long `Hotcode.Cluster.applied?/2` keeps an answer |
-| `convergence` | `[mode: :report, after_ms: 60_000, interval_ms: 10_000, attempts: 3, backoff_ms: 5_000]` | the cluster-wide version table and its report: `mode: :off` disables it, `:report` reports and changes nothing, `:converge` also lets a reachable node that is behind pull the signed envelopes it lacks from a peer's `store_dir` and verify and deploy them itself ([Converging forward](clusters.md#converging-forward)); `after_ms` is how long a cluster may stay on two releases after a roll before it is reported (and before a lagging node pulls), `interval_ms` how often every node probes the others, `attempts` the pulls a node makes before it gives up and alerts, `backoff_ms` the wait between them (doubling). `:auto` does all of `:converge` and also runs the deadman: a release whose SIGNED statement carries `auto_rollback` (`--auto-rollback-after`) is undone on every node that has it when a reachable node has not caught up by the signed deadline, decided by one coordinator under the roll lock with a majority of the cluster visible ([Deadman rollback](clusters.md#deadman-rollback)); every node that should take part must run `:auto`, a node in another mode refuses the undo. `:spread` spreads a release whose signed statement carries a rollout policy from its canaries to every node ([Rolling out to a large cluster](epidemic-rollout.md)), and converges forward the others as `:converge` does |
+| `convergence` | `[mode: :report, after_ms: 60_000, interval_ms: 10_000, attempts: 3, backoff_ms: 5_000]` | what nodes do about a cluster on more than one release; see [Convergence modes](#convergence-modes) |
+| `readiness` | `[settle_ms: 15_000]` | how long after boot `Hotcode.ready?/0` waits before it judges whether the node is behind. See [Containers and Kubernetes](containers.md#catch-up-and-only-then-take-traffic) |
 | `members_backend` | `:local` | how the version table is kept: `:local` (announcements and a probe of every node) or `:syn` (a `:syn` scope; needs the `:syn` dependency). Every node of a cluster must use the same. See `Hotcode.Cluster.Members.Backend` |
 | `syn_scope` | `:hotcode` | the `:syn` scope of `members_backend: :syn` |
 | `metadata` | `%{}` | this node's free-form labels, a map or `{m, f, a}` returning one (`%{"region" => "eu-west-1", "tier" => "edge"}`). Hotcode gives no key a meaning: a rollout policy picks canaries by a `match` on it and may group the spread by one key (`group_by`). See "Node metadata" in [Rolling out to a large cluster](epidemic-rollout.md#node-metadata) |
@@ -48,6 +50,20 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `insecure_http` | `false` | allow plain HTTP off loopback. Do not |
 | `unsafe_allow_unsigned` | `false` | tests only. Logs an error at boot |
 
+### Convergence modes
+
+| `mode` | what a node does |
+|---|---|
+| `:off` | nothing |
+| `:report` | keeps the cluster-wide version table and reports a cluster that stays on more than one release |
+| `:converge` | also pulls, when it is behind, the signed envelopes it lacks from a peer's `store_dir`, and verifies and deploys them itself ([Converging forward](clusters.md#converging-forward)) |
+| `:auto` | also undoes a release signed with `--auto-rollback-after` when a reachable node has not caught up by the signed deadline ([Deadman rollback](clusters.md#deadman-rollback)). Set it on every node: a node in `:report` or `:converge` refuses the undo |
+| `:spread` | like `:converge`, and spreads a release signed with a rollout policy from its canaries to every node ([Rolling out to a large cluster](epidemic-rollout.md)). The deadman does not run |
+
+`after_ms` is how long a cluster may stay on two releases after a roll before it is reported, and
+before a lagging node pulls. `interval_ms` is how often each node probes the others. A node gives up
+and alerts after `attempts` pulls, `backoff_ms` apart and doubling.
+
 ## Commands
 
 | task | purpose |
@@ -59,7 +75,7 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `mix hotcode.sign FILE --key K` | show what it authorizes, ask, add a signature. `--yes` skips the question |
 | `mix hotcode.push FILE TARGET` | upload. `--dry-run` plans only; `--local` limits to the node that answers; `--canary N` / `--canary-match KEY=VALUE` to the canaries of a release with a rollout policy; `--wait-for-old-code 60s` waits for processes on displaced code before refusing |
 | `mix hotcode.push FILE --targets LIST` | the same envelope to each node of a fleet that is not an Erlang cluster: canary, soak, bounded parallelism, health checks, undo on failure ([Fleets without distribution](ci.md#a-fleet-that-is-not-an-erlang-cluster)) |
-| `mix hotcode.deploy TARGET --key K` | build, sign and push in one step, for single-signer setups |
+| `mix hotcode.deploy TARGET --key K` | build, sign and push in one step, when all the signing keys are on one machine |
 | `mix hotcode.rollback TARGET --key K` | signed rollback. For a two-person rollback use `--out FILE`, `mix hotcode.sign`, then `--file FILE` |
 | `mix hotcode.status TARGET --key K` | version, history and whether the node is accepting deploys. `--spread`: the spread of a release as that node sees the cluster. `--targets LIST`: each node of a fleet, one line each |
 | `mix hotcode.wait TARGET` | wait for a spread to finish (`--done`, default) or halt (`--halted`), `--timeout 30m`, `--interval 5s`: exit 0, 5 halted, 6 still going |
@@ -69,27 +85,30 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `mix hotcode.check` | the Hotcode Credo rules on your code, no configuration needed ([Credo rules](static-analysis.md)) |
 | `mix hotcode.credo.install` | add the rules to your `.credo.exs` |
 | `mix hotcode.install` | with Igniter (`mix igniter.install hotcode`): the node's configuration, Credo, the rules |
+| `mix hotcode.gen.k8s` | Kubernetes manifests and `rel/env.sh.eex` ([Containers and Kubernetes](containers.md#start-from-the-generator)) |
 
 Every task that talks to a node takes `--json`, `--cacert PEM`, `--key FILE` or `env:NAME`, and
 exits with a code that says what happened: see [Deploying from CI](ci.md). A stand-alone `hotcode`
 command does `describe`, `sign`, `push`, `rollback`, `status`, `wait`, `promote`, `resume` and `gen-key`
 without your project.
 
-`TARGET` is `https://host:4747` (needs `--key` to sign the request) or a node name with
-`--cookie`.
+`TARGET` is `https://host:4747` (needs `--key` to sign the request), a node name with `--cookie`, or
+a tunnel: `k8s://NAMESPACE/KIND/NAME`, `ssh://USER@HOST` or `cmd:COMMAND` (`Hotcode.Target`).
 
 ## Observability
 
 ### Audit log
 
 `store_dir/audit.log` is append-only JSON lines. Each entry has `event`, `node`, `at` and
-event-specific fields.
+event-specific fields. These are the events of a deploy; `Hotcode.Audit` lists the `cluster_*` and
+`spread_*` ones.
 
 | event | meaning | alert? |
 |---|---|---|
 | `deployed` | a patch was applied; includes `signers` and the version | info |
 | `rolled_back` | a patch was undone | info |
 | `rollback_requested` | a rollback request arrived over HTTP | info |
+| `superseded` | at boot, the release already contained the stored patches | info |
 | `rejected` | an envelope or stored patch was refused; `reason` says why | **yes**, in bulk |
 | `lockout` | five rejections in a minute: deploys locked for five minutes | **yes** |
 | `failed` | a deploy was accepted but failed (migration, load, ...) | **yes** |
@@ -98,8 +117,8 @@ event-specific fields.
 | `persist_failed` | the code is live but could not be written to `store_dir` | **yes** |
 | `app_restore_degraded` | an in-place restart lost a held socket | **yes** |
 
-Unauthenticated HTTP noise is not written to the file (anyone could flood it); it is logged
-and emitted as telemetry only.
+Unauthenticated HTTP requests are not written to the file, which anyone could flood. They are logged
+at `:debug` and emitted as telemetry.
 
 ### Telemetry
 
@@ -146,9 +165,13 @@ end
 config :hotcode, hooks: [MyApp.HotHooks]
 ```
 
-`before_deploy/1` may veto (`{:error, reason}`), and a `before_deploy/1` that *raises* vetoes
-too (the safe reading). `after_deploy/1`, `after_rollback/1` and `after_app_restart/1` are
-notifications: if one raises, it is ignored and the deploy stands.
+`before_deploy/1` vetoes the deploy by returning `{:error, reason}` or by raising. `after_deploy/1`,
+`after_rollback/1` and `after_app_restart/1` are notifications: if one raises, it is ignored and the
+deploy stands.
+
+`before_deploy/1` also runs in the preflight a roll makes on every node, so it can run more than once
+per deploy, and for a deploy that is then refused. A deploy that fails calls neither `after_deploy/1`
+nor `after_rollback/1`. One undone because the node failed its health check calls both.
 
 The `after_deploy/1` report carries `version`, `changed`, `new` (modules the patch added),
 `removed`, `processes`, `migrated`, `lingering`, `warnings` and `supervision`; the
@@ -185,12 +208,11 @@ def after_deploy(_report), do: :ok
 def after_rollback(_report), do: :persistent_term.put(MyApp.Connectors, MyApp.Connectors.all())
 ```
 
-`examples/pulse` configures one (`lib/pulse/hooks.ex`): its `before_deploy/1` vetoes every
-deploy while a maintenance flag file exists (`{:error, :maintenance_window}`, v8 is refused that
-way and deployed once the flag is gone), and its `after_deploy/1` and `after_rollback/1` log
-what the deploy did to the supervision tree and which application was restarted, and announce
-the move to the connected clients. Hooks also run when stored patches are re-applied at boot,
-before your application has started: check that what a hook uses is running.
+When stored patches are re-applied at boot, `before_deploy/1` is not called, but `after_deploy/1` is,
+before your application has started. Check that what it uses is running.
+
+`examples/pulse` has a hook (`lib/pulse/hooks.ex`) that vetoes deploys while a maintenance flag file
+exists, and logs and announces every deploy and rollback.
 
 ## Draining long-running work
 
@@ -200,20 +222,17 @@ next deploy of that module refuse with `{:lingering_old_code, %{module => [pid]}
 version would kill it, and Hotcode never kills it. Nothing changes; the refusal names the
 modules and the processes.
 
-When those processes end by themselves, ask the deploy to wait for them instead of refusing at
-once:
+When those processes end by themselves, ask the deploy to wait for them:
 
 ```
 hotcode push patch.hcp https://app-1:4747 --key env:HOTCODE_KEY --wait-for-old-code 2m
 ```
 
-(also `mix hotcode.deploy --wait-for-old-code`, and the fleet push). Before its preflight, every
-node the deploy targets verifies the envelope (signatures from `threshold` trusted keys,
-audience, expiry, replay counter, module policy; one that does not verify makes no node wait),
-then re-checks those modules every 250 ms until no process runs their old code, or the time is
-up (at most 10 minutes); whatever still lingers then is refused as before. The wait happens
-outside the loader and before the roll lock is taken, so status requests, other rolls and a
-spread's pulls go on meanwhile.
+`mix hotcode.deploy` and the fleet push take the flag too. Before its preflight, every node verifies
+the envelope (one that does not verify makes no node wait), then re-checks the modules every 250 ms
+until no process runs their old code or the time is up (at most 10 minutes). Whatever still lingers
+is refused. The wait happens outside the loader and before the roll lock is taken, so status
+requests, other rolls and a spread's pulls go on meanwhile.
 `config :hotcode, wait_for_old_code: 60_000` makes it the node's default for every deploy that
 does not ask for a time itself.
 
@@ -249,15 +268,14 @@ defmodule MyApp.HotHooks do
 end
 ```
 
-`pause_intake/0` and `resume_intake/0` are yours (a flag the code that starts jobs reads). An
-`{:error, _}` from the hook vetoes the deploy (`{:vetoed_by_hook, hook, reason}`) and nothing
-changes. A deploy that fails after the hook (a health check) also runs no `after_deploy/1`:
-`after_rollback/1` is the place to take work again in that case.
+`pause_intake/0` and `resume_intake/0` are yours (a flag the code that starts jobs reads). **Make the
+pause expire by itself** after a few minutes: if another node refuses the roll in its preflight, or
+the deploy fails after the hook, no hook is called to resume. An `{:error, _}` from the hook vetoes
+the deploy (`{:vetoed_by_hook, hook, reason}`) and nothing changes.
 
 With Oban, pause the queues whose workers the patch changes, on this node only, and wait until
-nothing of theirs runs here. Check the function names against your Oban version
-(`Oban.pause_queue/2`, `Oban.check_queue/2` and `Oban.resume_queue/2` with `local_only: true`
-exist in Oban 2.x):
+nothing of theirs runs here. An Oban pause does not expire, so also resume the queue on a timer. This
+recipe is not covered by Hotcode's tests; check the function names against your Oban version:
 
 ```elixir
 def before_deploy(%{changed: changed}) do
@@ -290,27 +308,24 @@ A job that runs for hours is better split into steps than waited for.
 
 ## Struct scan at scale
 
-When a patch changes a struct, the plan and the deploy look for the processes that hold it: every
-process whose initial call is a module under `allowed_prefixes` has its state read with
-`:sys.get_state` (no suspension), and those that hold the struct, or do not answer in
+When a patch changes a struct, the plan and the deploy look for the processes that hold it. They read
+the state of every process whose initial call is a module under `allowed_prefixes`, with
+`:sys.get_state` and without suspending it. Those that hold the struct, or do not answer in
 `timeout_ms`, are suspended with the processes of the changed modules, migrated, and resumed. The
-same reads serve the closure check (`:closure_in_state`). A deploy reads twice (its plan, then
-the processes to suspend), so its time includes two scans.
+same reads serve the closure check (`:closure_in_state`). A deploy scans twice, for its plan and to
+choose what to suspend.
 
-Only processes that speak the `:sys` protocol are read: a gen_server, gen_statem or gen_event
-loop (a LiveView or a channel runs in one). A `Task`, an `Agent` started with a fun or a spawned
-loop under `allowed_prefixes` is sent nothing, since it would never answer: the plan lists such
-processes in one `:state_not_read` warning. One of them that holds a struct the patch changes
-keeps the old shape. The test is the process's current stack: a server loop frame in it means
-`:sys`; a stack of 8 frames or more (the rest is cut off) or none (hibernating) is read as before.
-A state larger than 20 000 terms or deeper than 24 levels is not walked to the end: the process
-counts as a holder and is suspended, as a process that does not answer in time is.
+Only processes that speak the `:sys` protocol are read: a gen_server, gen_statem or gen_event loop (a
+LiveView or a channel runs in one). A `Task`, an `Agent` started with a fun or a spawned loop would
+never answer, so it is left alone. The plan counts such processes in one `:state_not_read` warning,
+and one that holds a struct the patch changes keeps the old shape. Hotcode tells them apart by the
+process's current stack; when the stack does not settle it, the process is read. A state larger than
+20 000 terms or deeper than 24 levels is not walked to the end: its process counts as a holder.
 
 Measured with `mix test --only bench test/struct_scan_bench_test.exs` on an Apple M5 Pro (18
-schedulers), OTP 29, Elixir 1.20. The holders are `GenServer`s whose state holds the struct;
-"busy" holders handle one 2 ms message after another, so the run queue holds about as many
-processes as there are holders. "schedulers" is the busy share of all schedulers, dirty ones
-included, so 50% is the ceiling here; "ticker" is the longest delay a process waiting 1 ms saw.
+schedulers), OTP 29, Elixir 1.20. The holders are `GenServer`s whose state holds the struct. "Busy"
+holders handle one 2 ms message after another, so the run queue holds about as many processes as
+there are holders. "Ticker" is the longest delay a process waiting 1 ms saw.
 
 | scenario | plan | deploy | memory during the deploy | ticker |
 |---|---|---|---|---|
@@ -324,19 +339,12 @@ included, so 50% is the ceiling here; "ticker" is the longest delay a process wa
 | 5 000 busy holders, 10 000-element payload, defaults | 334 s | not measured | | 91 ms |
 | same, `concurrency: 256` | more than 15 minutes, stopped | | | |
 
-What the numbers say:
-
-* Idle processes are cheap: 20 000 reads take a fifth of a second, and a full deploy with
-  sequential suspension well under a second. Before this measurement the scan tested every
-  process against `allowed_prefixes` by rebuilding the set of core modules each time, which took
-  1.1 of the 1.3 seconds of the same plan; it is now computed once per scan.
-* On saturated schedulers the cost is the run queue, not the number of reads in flight: each read
-  and each suspension waits for the target to be scheduled, and so do the loader and its read
-  tasks, which wait behind the same busy processes. More concurrency did not help (at 5 000 busy
-  processes it made the plan slower). A process that does not answer in `timeout_ms` is treated as
-  a holder and suspended, which waits for it again.
-* Parallel suspension saves little: once a process is suspended it only answers system messages,
-  so migration is fast; the time goes into reaching each process the first time.
+* Idle processes are cheap.
+* On saturated schedulers the cost is the run queue: each read and each suspension waits for its
+  target to be scheduled, and the loader itself waits behind the same busy processes. More
+  concurrency did not help, and with 5 000 busy processes it made the plan slower.
+* Parallel suspension saves little. The time goes into reaching each process the first time; once
+  suspended it only answers system messages, so its migration is fast.
 
 The settings (`config :hotcode, struct_scan: [...]`):
 
@@ -385,13 +393,13 @@ node 1: deploy ─▶ settle ─▶ health check ✓ ─▶ node 2: deploy ─�
   gated by `Hotcode.Cluster.applied?/1` and `--requires`, then cleanup). See
   [Clusters and mixed versions](clusters.md).
 * `--local` deploys only to the node that answers, which works as a canary.
-* For hundreds of nodes, let them spread the release themselves: `mode: :spread` and a signed
-  rollout policy ([Rolling out to a large cluster](epidemic-rollout.md)).
+* For hundreds of nodes, use `mode: :spread` and a signed rollout policy
+  ([Rolling out to a large cluster](epidemic-rollout.md)).
 
 ## Fleets that are not an Erlang cluster
 
-Independent releases behind a load balancer, ECS tasks, Fly machines without clustering: no node
-knows the others, so the roll above does not exist. The command does it from outside:
+With independent releases behind a load balancer, ECS tasks, or Fly machines without clustering, no
+node knows the others, so the command rolls across them from outside:
 
 ```
 hotcode push patch.hcp --targets targets.txt --key env:HOTCODE_KEY \
@@ -451,9 +459,9 @@ next patch and reports it in the manifest), files in `priv/`, and anything an `@
 does (see [NIFs](restart-free.md#nifs-ship-a-new-module-beside-the-old-one)). A rolling restart
 brings the node onto the new `mix.lock` for real.
 
-`examples/pulse` (v6) bumps `phoenix` and `jason` under 16 open Phoenix channels, replacing
-`Phoenix.Channel.Server` under them, then rolls the bump back. Its `mix.lock` is part of every
-version: resolve dependencies once, not separately on each machine that builds.
+`examples/pulse` (v6) bumps `phoenix` and `jason` under open Phoenix channels, then rolls the bump
+back. Resolve dependencies once and commit `mix.lock`, so that every machine that builds gets the
+same versions.
 
 ## Releases
 
@@ -465,7 +473,10 @@ version: resolve dependencies once, not separately on each machine that builds.
   building in the same path as the release avoids spurious differences in your own code.
 * **After a rolling restart.** Patches in `store_dir` are re-verified and re-applied before
   your application starts. When you ship a new release that already contains a patch, the
-  stored patch becomes a no-op; when the release has moved past it, it is discarded.
+  stored patch becomes a no-op. When the release has moved past it, it and every later stored patch
+  are discarded.
+* **Hotcode itself.** A patch cannot replace Hotcode's own modules. Upgrade the library with a normal
+  rolling deploy.
 
 ## Ephemeral disks and immutable images
 
@@ -528,18 +539,16 @@ code and nothing tells it that it is behind. Three ways to handle it, from simpl
 
    or, for a mounted directory, `store_fetch: {Hotcode.Store, :fetch_dir, ["/mnt/patches"]}`.
    Every envelope is verified at boot exactly like a stored one (signatures against the node's
-   `trusted_keys`, audience, patch hash, module policy, increasing `seq`, the `base` fit), so the
-   bucket needs no more trust than `store_dir`: whoever writes there can withhold or delete
-   patches, not run unsigned code. Remove an envelope from the bucket when you roll it back: a
-   fresh container does not know it was undone. With `store_dir` also set, fetched envelopes that
-   apply are written there.
+   `trusted_keys`, audience, patch hash, module policy, increasing `seq`, the `base` fit). Expiry is
+   not checked. So whoever writes to the bucket cannot run unsigned code, but can withhold patches
+   or bring back an old signed one that still fits the image. Remove an envelope from the bucket when
+   you roll it back: a fresh container does not know it was undone. With `store_dir` also set,
+   fetched envelopes that apply are written there.
 3. **Give the node a durable `store_dir`**: a volume (Fly), EFS (ECS), a PersistentVolume
    (Kubernetes StatefulSet), `StateDirectory=` (systemd).
 
-A policy of immutable images (no code may run that the image does not contain) rules out hot
-patches as such: say so to whoever owns the policy rather than working around it.
-* **Releasing Hotcode itself.** A patch cannot replace Hotcode's own modules (they are
-  refused). Upgrade the library with a normal rolling deploy.
+A policy that no code may run that the image does not contain rules out hot patches. Raise it with
+whoever owns the policy rather than working around it.
 
 ## Runbook
 
@@ -561,18 +570,18 @@ If `false` the node is locked: see above.
 
 Five rejected envelopes in a minute lock deploys for five minutes. Find out who sent them
 (`rejected` entries). When resolved, wait, or call `Hotcode.unlock/0`. Refused plans
-(`POST /plan`, which needs one signature), refused signed promotes and refused signed resumes
-count too, and a locked-out node refuses promotes and resumes as it refuses deploys. A signed
-rollback still works.
+(`POST /plan`, which needs one signature), rollbacks, promotes and resumes count too, and a
+locked-out node also refuses plans, promotes and resumes. A signed rollback still works.
 
 ### Revoking a signer
 
-Remove their key from `trusted_keys` and deploy the config. They stop counting at once; stored
-patches signed only by them stop verifying at the next boot.
+Remove their key from `trusted_keys` and deploy the config. They stop counting as soon as the node
+runs the new config. At the next boot, a stored patch left without enough signatures is discarded
+**with every patch after it**, so ship a release that contains those patches first.
 
 ### Emergency stop
 
-`Hotcode.lock()` on a node refuses every deploy until `Hotcode.unlock()`.
+`Hotcode.lock()` on a node refuses every deploy and signed rollback until `Hotcode.unlock()`.
 
 ### A deploy needs to be undone *now*
 

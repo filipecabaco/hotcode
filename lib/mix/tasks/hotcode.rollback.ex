@@ -1,8 +1,10 @@
 defmodule Mix.Tasks.Hotcode.Rollback do
   @shortdoc "Reverts the last hot deploy (needs the same signers as a deploy)"
   @moduledoc """
-      mix hotcode.rollback TARGET --key alice.key [--key bob.key] [--local] [--cookie C] [--json]
-
+      mix hotcode.rollback TARGET --key alice.key [--key bob.key] [--local] [--cookie C] [--cacert FILE]
+        [--no-record] [--json]
+      mix hotcode.rollback TARGET --out FILE [--key alice.key]     # build and sign only
+      mix hotcode.rollback TARGET --file FILE [--key alice.key]    # send one that is signed
   A rollback is a signed statement naming the version it undoes, with the same
   signature threshold, audience, expiry and replay rules as a deploy. One stolen key
   cannot undo a deploy that needed two people. For a two-person rule build the

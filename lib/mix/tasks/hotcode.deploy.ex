@@ -7,8 +7,10 @@ defmodule Mix.Tasks.Hotcode.Deploy do
   `hotcode.push`. If the node requires more signers than keys you hold here, use
   the three tasks separately and pass the file between people.
 
-  `--requires`, `--auto-rollback-after`, `--auto-rollback-attempts`, `--ttl-minutes` and the
-  `--rollout-*` flags are as for `mix hotcode.build`; `--canary N`, `--canary-match KEY=VALUE` and
+  `--version`, `--requires`, `--restart-app`, `--accept-major`, `--auto-rollback-after`,
+  `--auto-rollback-attempts`, `--ttl-minutes`, `--cookie`, `--cacert`, `--require-promote` and
+  the `--rollout-*` flags are as for `mix hotcode.build`; `--canary N`,
+  `--canary-match KEY=VALUE` and
   `--wait-for-old-code 60s` as for `mix hotcode.push`. `TARGET` takes the same forms as for
   `mix hotcode.push`, `k8s://` included (`--no-record` to skip recording the release).
 

@@ -1,7 +1,6 @@
 # Features and support
 
-Everything Hotcode does, grouped by concern, with the guide that explains each item. Then the
-versions it runs on, what it does not do, and how it is tested.
+Everything Hotcode does, with the guide that explains each item.
 
 ## Changes applied to a running node
 
@@ -44,17 +43,19 @@ versions it runs on, what it does not do, and how it is tested.
 | one roll at a time, under a cluster-wide lock | [What a roll does](clusters.md#what-a-roll-does) |
 | mixed versions: `--requires` (signed) orders releases, `Hotcode.Cluster.applied?/1` gates a new message format, `expected_nodes` covers partitions, `releases:` declares what an image already contains | [Clusters](clusters.md) |
 | convergence: every node tracks every node's release (`Hotcode.Cluster.members/0`); `:report` (the default) reports divergence, `:converge` lets a node that is behind pull signed envelopes from a peer | [Converging forward](clusters.md#converging-forward) |
+| `:spread`: a release whose signed statement carries a rollout policy goes to a few canaries, and the other nodes pull it from each other, a capped share at a time | [Rolling out to a large cluster](epidemic-rollout.md) |
 | `:auto` adds a deadman: a release whose signed statement carries `auto_rollback` is undone cluster-wide if the cluster has not followed it by the deadline | [Deadman rollback](clusters.md#deadman-rollback) |
+| a fleet of nodes that are not an Erlang cluster: `hotcode push --targets`, with canaries, health checks and undo | [Fleets](ci.md#a-fleet-that-is-not-an-erlang-cluster) |
 | readiness: `plug Hotcode.Probes` (`/healthz`, `/readyz`, `Hotcode.ready?/0`); a node started from its image is not Ready until convergence caught it up, and a node whose image declares the head release is not behind it | [Catch up, and only then take traffic](containers.md#catch-up-and-only-then-take-traffic) |
 
 ## Delivery
 
 | feature | guide |
 |---|---|
-| `mix hotcode.gen_key`, `build`, `sign`, `push`, `deploy`, `rollback`, `status`, `describe` | [Commands](operations.md#commands) |
-| a stand-alone `hotcode` escript (`describe`, `sign`, `push`, `rollback`, `status`, `gen-key`) that runs without your project | [Deploying from CI](ci.md) |
+| `mix hotcode.gen_key`, `manifest`, `build`, `sign`, `push`, `deploy`, `rollback`, `status`, `wait`, `promote`, `resume`, `describe` | [Commands](operations.md#commands) |
+| a stand-alone `hotcode` escript (`describe`, `sign`, `push`, `rollback`, `status`, `wait`, `promote`, `resume`, `gen-key`) that runs without your project | [Deploying from CI](ci.md) |
 | a CI toolchain image (`docker/Dockerfile`), one tag per OTP and Elixir pair | [The image](ci.md#the-image) |
-| `--json` on every command, and exit codes 0 to 5 that say what changed | [Deploying from CI](ci.md) |
+| `--json` on the commands above, and exit codes 0 to 6 that say what changed | [Deploying from CI](ci.md) |
 | two transports: signed HTTPS requests (needs `plug` and `bandit`) and Erlang distribution (needs the cookie) | [Transports](getting-started.md#transports) |
 | `--key env:NAME` reads a private key from a CI secret; the node can be reached over Tailscale | [The key in a secret manager](ci.md#the-key-lives-in-the-secret-manager), [Tailscale](ci.md#tailscale) |
 | GitHub Actions workflows (one signer, or CI plus a human signer) and Argo Workflows / Argo CD manifests | [GitHub Actions](ci.md#github-actions), [Argo](ci.md#argo) |
@@ -75,12 +76,12 @@ versions it runs on, what it does not do, and how it is tested.
 | feature | guide |
 |---|---|
 | every deploy attempt, accepted or refused, goes to Logger, telemetry `[:hotcode, :audit]` and an append-only `audit.log` in `store_dir` | [Audit log](operations.md#audit-log) |
-| telemetry `[:hotcode, :deploy]`, `[:hotcode, :rollback]` and cluster events (`[:hotcode, :cluster, :diverged]`, `:converged`, `:node_down`, `:cannot_converge`, `:converge_failed`, `:auto_rollback`) | [Telemetry](operations.md#telemetry) |
+| telemetry `[:hotcode, :deploy]`, `[:hotcode, :rollback]` and cluster events (`[:hotcode, :cluster, :diverged]`, `:converged`, `:node_down`, `:cannot_converge`, `:converge_failed`, `:auto_rollback`), and `[:hotcode, :spread, ...]` | [Telemetry](operations.md#telemetry) |
 
 ## Requirements and compatibility
 
 * Elixir 1.17 or later, OTP 26 to 29.
-* Developed on Elixir 1.20 / OTP 29. CI tests eight pairs:
+* CI tests eight pairs:
 
   | Elixir | OTP |
   |---|---|
@@ -91,9 +92,10 @@ versions it runs on, what it does not do, and how it is tested.
 
 * On Elixir 1.17, add `{:jason, "~> 1.4"}` to your deps (the `JSON` module arrived in 1.18).
 * Optional dependencies: `plug` and `bandit` for the HTTP endpoint, `credo` for the rules,
-  `igniter` for the installer, `stream_data` for the property form of `assert_roundtrip/3`.
+  `igniter` for the installer, `stream_data` for the property form of `assert_roundtrip/3`, `syn` for
+  `members_backend: :syn`.
 * Build patches with the same OTP and Elixir as the running release. The node refuses another
-  OTP and warns about another Elixir.
+  OTP and warns about another Elixir minor version.
 
 ## What it does not do
 
@@ -103,7 +105,7 @@ versions it runs on, what it does not do, and how it is tested.
 * Change an application's `.app` file or `priv/` in a dependency bump.
 * Migrate plain `:ets.new/2` tables, `:persistent_term`, the process dictionary, `Agent`, `Task`
   or plain `spawn` loops.
-* Keep stored closures working: an `fn` kept in state, ETS or a message fails with `:badfun`
+* Keep stored closures working. An `fn` kept in state, ETS or a message fails with `:badfun`
   after the second deploy that replaces its module. The plan reports those it finds in the
   states of the processes a deploy touches (`:closure_in_state`).
 * Translate messages between nodes on different releases. A message format change takes three
@@ -111,29 +113,27 @@ versions it runs on, what it does not do, and how it is tested.
 * Protect against a holder of the Erlang cookie, a compromised signer's machine or a malicious
   patch its signers approved.
 
-The details, and the limits of what is implemented, are in [Limits](limits.md).
+The details are in [Limits](limits.md).
 
 ## How it is tested
 
-With `HOTCODE_REQUIRE_CLUSTER=1`, as CI runs it, `mix test` runs 521 tests and 6 doctests.
-About 40 of them are end to end and start real OS processes (`--exclude e2e` skips them).
+`mix test` runs more than 800 tests. About 40 of them are end to end and start real OS processes
+(`--exclude e2e` skips them). The HTTP/3 one needs OTP 27. CI sets `HOTCODE_REQUIRE_CLUSTER=1`, which
+makes the run fail when the cluster tests cannot start.
 
 The suite covers connections that survive a deploy with no lost or duplicated bytes, migration
 chains, failed migrations, supervision changes, a TCP connection that survives an application
 restart, two applications where the second fails to start, signed rolls across real `:peer`
-nodes, HTTP and TLS, and forged, replayed, expired, mis-audienced and under-signed envelopes,
-policy, lockout and hostile input.
+nodes, HTTP and TLS, the module policy, the lockout, and envelopes that are forged, replayed, expired,
+under-signed or meant for another environment. Spreading a release over a large cluster is tested on
+small `:peer` clusters and in a simulation of 200 nodes.
 
 The end-to-end tests start a node with `mix run` and deploy a bumped dependency to it with the
 real `mix hotcode.*` tasks over HTTP while a TCP client stays connected. They also cover a
 stranger's key, a two-signer threshold and a patch that survives a node restart.
 
 [`examples/pulse`](../../examples/README.md) runs the features together on three nodes, watched
-by a checker in a separate OS process. It is not part of `mix test`.
+by a checker in a separate OS process. [`examples/k8s`](../../examples/k8s/README.md) runs on local
+Kubernetes. Neither is part of `mix test`.
 
-Three independent adversarial reviews (two by Opus), and a later multi-agent Opus review of the
-CI, Credo, ETS and cluster additions, found real problems: blind co-signing, memory exhaustion by
-anonymous clients, a rolled-back patch returning from the store, and bugs introduced by earlier
-fixes. All were fixed, each with a regression test that fails without the fix. None of the
-reviews found a way to run code without a trusted key. That is evidence, not a guarantee; see
-[SECURITY.md](../../SECURITY.md#what-has-been-reviewed).
+What has been reviewed for security is in [SECURITY.md](../../SECURITY.md#what-has-been-reviewed).
