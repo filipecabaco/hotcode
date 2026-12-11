@@ -11,8 +11,9 @@ defmodule NextRelease do
 
   def run(last, titles) do
     changes =
-      for title <- titles, [_, kind, _, text] when kind != "chore" <- [Regex.run(@title, title)],
-        do: {kind, text}
+      for title <- titles,
+          [_, kind, _, text] when kind != "chore" <- [Regex.run(@title, title)],
+          do: {kind, text}
 
     if changes != [] do
       current = current_version()
@@ -33,7 +34,9 @@ defmodule NextRelease do
   defp next(current, "", _changes), do: current
 
   defp next(current, last, changes) do
-    if Version.compare(current, last) == :gt, do: current, else: bump(Version.parse!(last), changes)
+    if Version.compare(current, last) == :gt,
+      do: current,
+      else: bump(Version.parse!(last), changes)
   end
 
   defp bump(v, changes) do
