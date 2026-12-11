@@ -2,7 +2,13 @@
 # Run by test/e2e/http3_e2e_test.exs, or by hand: elixir test/e2e/fixtures/http3/http3.exs
 # Prints "ok: ..." per step, and exits 1 on the first that fails.
 
-Mix.install([{:quic, "~> 3.3"}, {:hotcode, path: Path.expand("../../../..", __DIR__)}],
+Mix.install(
+  [
+    {:quic, "~> 3.3"},
+    # what Hotcode needs on Elixir 1.17, which has no JSON module
+    {:jason, "~> 1.4"},
+    {:hotcode, path: Path.expand("../../../..", __DIR__)}
+  ],
   config: [hotcode: [unsafe_allow_unsigned: true, allowed_prefixes: ["Web"], audience: "http3"]]
 )
 
