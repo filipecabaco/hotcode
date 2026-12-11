@@ -54,8 +54,10 @@ defmodule Hotcode.CLI do
   end
 
   @doc "Which kind of failure a client error is."
-  # a timeout means the outcome is unknown (a roll may still be running): not "nothing happened"
+  # a timeout, or a connection lost during a roll, means the outcome is unknown (the roll may still
+  # be running): not "nothing happened"
   def classify({:request_failed, :timeout}), do: :failed
+  def classify({:request_failed, {:connection_lost, _}}), do: :failed
   def classify({:request_failed, _}), do: :unreachable
   # a gateway in front of the node, not the node
   def classify({status, _}) when status in [502, 503, 504], do: :unreachable

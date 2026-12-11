@@ -40,7 +40,7 @@ Every `mix hotcode.*` and `hotcode` command:
 | 2 | usage: bad flag, missing or unreadable key or file | nothing |
 | 3 | node unreachable (network, TLS, cookie, epmd, 502/503/504) | nothing; safe to retry |
 | 4 | refused (signatures, audience, expiry, replay, base, requires, major bump, preflight) | nothing ran |
-| 5 | a roll started and failed, or the request timed out (outcome unknown); `hotcode wait`: halted | rolled back where possible; read `rolled_back`, `needs_attention` |
+| 5 | a roll started and failed, or the request timed out or lost its connection (outcome unknown); `hotcode wait`: halted | rolled back where possible; read `rolled_back`, `needs_attention` |
 | 6 | `hotcode wait` only: time ran out, the spread is still going | as reported |
 
 `mix hotcode.check` exits 0, or 16 when a rule found something (Credo's codes).

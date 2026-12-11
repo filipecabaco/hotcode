@@ -195,9 +195,9 @@ which exits with Credo's status (0 when no rule found anything):
 | `0` | success, **including "nothing to deploy"** (check `status` in the JSON) | as reported |
 | `1` | unexpected error, including a plain HTTP 500 | unknown: read the log |
 | `2` | usage: a bad flag, a missing or unreadable key or file | nothing |
-| `3` | the node cannot be reached: network, TLS, cookie, epmd, a gateway (502/503/504) | nothing, unless the connection broke or a gateway gave up **during** a roll: check `status` |
+| `3` | the node cannot be reached: network, TLS, cookie, epmd, a gateway (502/503/504) | nothing |
 | `4` | **refused**: signatures, audience, expiry, replay, base, `requires`, a major bump, the preflight (including a node that did not answer it) | **nothing**, no node ran the new code |
-| `5` | a roll **started and failed**: health check, a load error, a node timeout; or the request to a running roll timed out (**outcome unknown**: check `status`). For `hotcode wait`: the spread of the release **halted** | rolled back where possible; the report lists `rolled_back` and `needs_attention`. After a halt: undone if the release carries `auto_rollback` (`detail.undone`) |
+| `5` | a roll **started and failed**: health check, a load error, a node timeout; or the request for a deploy or rollback timed out or lost its connection (**outcome unknown**: check `status`). For `hotcode wait`: the spread of the release **halted** | rolled back where possible; the report lists `rolled_back` and `needs_attention`. After a halt: undone if the release carries `auto_rollback` (`detail.undone`) |
 | `6` | `hotcode wait` only: the time ran out and the spread is **still going**; with `--halted`, also a spread that finished without halting | as reported in `detail` |
 
 `--json` prints the result as one JSON line, **the last line of stdout**. Human text goes to

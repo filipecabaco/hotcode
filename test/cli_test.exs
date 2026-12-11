@@ -304,6 +304,68 @@ defmodule Hotcode.CLITest do
     end
   end
 
+  describe "a connection lost during a roll" do
+    # hands out a challenge, then treats the signed request as told
+    defp flaky_node(on_post) do
+      {:ok, l} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(l)
+      spawn_link(fn -> flaky_accept(l, on_post) end)
+      Hotcode.Client.new("http://127.0.0.1:#{port}", key: priv("alice"))
+    end
+
+    defp flaky_accept(l, on_post) do
+      {:ok, s} = :gen_tcp.accept(l)
+      {:ok, request} = :gen_tcp.recv(s, 0)
+
+      if request =~ "/challenge" do
+        body = ~s({"nonce":"bm9uY2U="})
+
+        :gen_tcp.send(
+          s,
+          "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: #{byte_size(body)}\r\n\r\n" <>
+            body
+        )
+      else
+        :gen_tcp.send(s, on_post)
+      end
+
+      :gen_tcp.close(s)
+      flaky_accept(l, on_post)
+    end
+
+    test "is an unknown outcome (5), not an unreachable node (3)" do
+      closes = flaky_node("")
+
+      gateway =
+        flaky_node(
+          "HTTP/1.1 504 Gateway Timeout\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+        )
+
+      for c <- [closes, gateway], send <- [:deploy, :rollback] do
+        assert {:error, {:request_failed, {:connection_lost, _}} = reason} =
+                 apply(Hotcode.Client, send, [c, "x"])
+
+        assert CLI.classify(reason) == :failed
+      end
+    end
+
+    test "a request that changes nothing stays unreachable" do
+      for c <- [
+            flaky_node(""),
+            flaky_node("HTTP/1.1 504 x\r\nconnection: close\r\ncontent-length: 0\r\n\r\n")
+          ] do
+        assert {:error, reason} = Hotcode.Client.plan(c, "x")
+        assert CLI.classify(reason) == :unreachable
+      end
+    end
+
+    test "a node that was never reached stays unreachable" do
+      c = Hotcode.Client.new("http://127.0.0.1:#{Hotcode.E2E.free_port()}", key: priv("alice"))
+      assert {:error, reason} = Hotcode.Client.deploy(c, "x")
+      assert CLI.classify(reason) == :unreachable
+    end
+  end
+
   describe "the client over distribution" do
     test "a node that is not there is a transport failure (3), not a crash" do
       if Node.alive?() do

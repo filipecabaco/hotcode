@@ -670,6 +670,7 @@ defmodule Hotcode.Fleet do
   defp kind(reason), do: Hotcode.CLI.classify(reason)
 
   defp timeout?({:request_failed, :timeout}), do: true
+  defp timeout?({:request_failed, {:connection_lost, _}}), do: true
   defp timeout?(_), do: false
 
   defp short(term), do: inspect(term, limit: 8, printable_limit: 200)
