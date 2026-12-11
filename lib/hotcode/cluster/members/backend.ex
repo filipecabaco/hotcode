@@ -95,8 +95,8 @@ if Code.ensure_loaded?(:syn) do
     every node of the scope and drops a node's entry when its process dies or its node
     disconnects, so the table is read locally, without calling anyone.
 
-    It never installs a `:syn` event handler: an application has one handler for all scopes
-    (Supabase Realtime installs its own) and Hotcode must not replace it.
+    It never installs a `:syn` event handler: a node has one handler for all scopes
+    and Hotcode must not replace the application's own.
 
     A node that is connected but absent from the scope is treated as tooling (a shell, the CLI),
     unless it is in `expected_nodes` or was seen before: then it is `:unreachable`. What this backend

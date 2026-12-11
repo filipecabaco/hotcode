@@ -2,6 +2,9 @@
 
 Date of research: 2026-12-02. Tags: **[V]** verified against a fetched source (URL in Sources), **[I]** inference or prior knowledge, not verified in this session.
 
+The code here (`Hot.Versioned`, `Hot.Deploy`) is a sketch made before Hotcode was built. For the real
+API see `Hotcode.Versioned` and the guides.
+
 ---
 
 ## A. State transition between process versions
@@ -25,7 +28,7 @@ Date of research: 2026-12-02. Tags: **[V]** verified against a fetched source (U
 - **Task [I]**: short-lived. There is nothing to migrate. Old-code tasks finish on old code, which is why `:code.soft_purge` (rather than `purge`) is the safe cleanup. A long-lived `Task.Supervisor` child is just a process with a stack frame in old code.
 - **LiveView [V for fly_deploy approach][S5]**: LiveView processes are GenServers owned by Phoenix, so you do not own `code_change`. `assigns` therefore live in someone else's state. `fly_deploy` does not migrate assigns. It finds LiveView pids and sends `{:phoenix_live_reload, "fly_deploy", source_path}` so they re-render with the new code [S5]. [I] Rule for assigns: new code must tolerate old-shape assigns (use `assign_new`, default to `nil`, never assume a key exists), or force a remount by dropping the socket.
 - **Orphan processes [V][S9]**: a process outside the supervision tree that never had its state migrated dies when new code meets old state (reported in AppSignal's application upgrade guide). Anything that holds state in a module you reload needs a migration path.
-- **Failure mode worth stating [V][S9]**: `code_change` runs synchronously during the upgrade. If it raises, the whole application upgrade fails and stays on, or reverts to, the previous version.
+- **Failure mode [V][S9]**: `code_change` runs synchronously during the upgrade. If it raises, the whole application upgrade fails and stays on, or reverts to, the previous version.
 
 ### A.2 Eager versus lazy migration (design discussion [I])
 
@@ -38,7 +41,7 @@ Date of research: 2026-12-02. Tags: **[V]** verified against a fetched source (U
 
 Hybrid that works well: eager `code_change` that only stamps and normalizes the cheap fields, plus an `upgrade/2` function reused lazily on the paths that read old data.
 
-### A.3 Elegant pattern: versioned state struct + `upgrade/2` clauses [I, sketch]
+### A.3 Pattern: versioned state struct + `upgrade/2` clauses [I, sketch]
 
 ```elixir
 defmodule Hot.Versioned do
@@ -87,7 +90,7 @@ end
 ```
 
 Properties of this layout:
-- Each version edge is one small, pure function, so it is trivially unit-testable.
+- Each version edge is one small, pure function, so it is easy to unit-test.
 - Stamping `__vsn__` inside the state lets lazy migration, `:sys.replace_state`, and snapshots (ETS, disk) use the same chain.
 - Downgrade clauses are optional but should exist for any version you may roll back to.
 
@@ -230,7 +233,7 @@ end
 Caveats and open points (all [I] unless noted):
 - **md5**: `module_info(:md5)` is the md5 stored in the beam. For a faithful comparison, compute the md5 from the same representation on both sides, or compare with `:beam_lib.md5/1` on the staged beam against the loaded module's md5. Do not compare a hash of the whole file with the stored md5. Also `:code.modified_modules()` compares disk with loaded code and is what fly_deploy uses [V][S5].
 - **Ordering**: `fly_deploy` explicitly has no ordering and relies on suspending everything first [V][S5]. To do better, compute the dependency graph with `:xref` or `Mix.Tasks.Xref` (struct, macro, and behaviour users), and load in dependency order inside the single `finish_loading` call. `atomic_load` already makes the group atomic [V][S7], so ordering mostly matters for `code_change` order, not load order.
-- **Rollback**: keep the previous beams (the binaries you captured before loading) in memory and on disk, and keep the previous state versions. Rollback = repeat the same cycle with old beams, and `code_change` receives `{:down, vsn}`, so you must ship downgrade clauses. Only two code versions exist per module, so after a roll you must `soft_purge` before another rollback or roll. The OTP release handler reboots on the old release when install fails [V][S6], while fly_deploy is forward-only [V][S5]. The design above has to implement what fly_deploy punts on.
+- **Rollback**: keep the previous beams (the binaries you captured before loading) in memory and on disk, and keep the previous state versions. Rollback = repeat the same cycle with old beams, and `code_change` receives `{:down, vsn}`, so you must ship downgrade clauses. Only two code versions exist per module, so after a roll you must `soft_purge` before another rollback or roll. The OTP release handler reboots on the old release when install fails [V][S6], while fly_deploy is forward-only [V][S5]. The design above has to implement rollback itself.
 - **Cluster roll**: use `:erpc.call(node, Hot.Deploy, :roll, [beams], timeout)` one node at a time, or in small waves. After each node, run a health check (HTTP or `:erpc` probe of a canary `GenServer.call`), wait `liveness`-style until healthy, then continue. Halt and roll back the touched nodes if a check fails. During the roll the cluster runs mixed versions, so messages and `:erpc`/distributed `GenServer.call` between nodes must be tolerant of both versions (make the protocol additive) [I].
 - **Boot persistence**: a node that restarts must come up on the new code (fly_deploy reapplies at startup [V][S5]; Castle uses `releases/` and `commit` [V][S4]). Otherwise a crash reverts you silently.
 - **Not hot-loadable [V][S5]**: NIFs, port drivers, supervision tree shape, new apps, ERTS or OTP version. For these use a cold or rolling deploy, or Castle with `restart_emulator` [S4].

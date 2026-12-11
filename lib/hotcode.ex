@@ -1,12 +1,14 @@
 defmodule Hotcode do
   @moduledoc """
-  Drop-in hot code upgrades for any Elixir application, without restarts, and
-  without a standing way in for anyone who does not hold a signing key.
+  Hot code upgrades for Elixir applications, without restarting the node. A node only
+  runs patches signed by keys it trusts.
+
+  Hotcode is experimental and has not been run against a production fleet.
 
   ## Setup
 
       # mix.exs
-      {:hotcode, "~> 0.1"}
+      {:hotcode, "~> 0.1.0"}
 
       # config/runtime.exs
       config :hotcode,
@@ -36,7 +38,7 @@ defmodule Hotcode do
     * open TCP/UDP sockets, across a process replacement (`Hotcode.Handoff`)
 
   See `Hotcode.Trust` for the security model, `Hotcode.Analyzer` for what is still
-  refused, and the README for limits.
+  refused, and the limits guide.
   """
 
   @doc "Kill switch: refuse every deploy until `unlock/0`. Also available as `config :hotcode, locked: true`."

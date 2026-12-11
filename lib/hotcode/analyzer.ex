@@ -12,6 +12,8 @@ defmodule Hotcode.Analyzer do
   | `:elixir_mismatch` | warn | stdlib/consolidated protocol layout may differ |
   | `:build_env` | warn | the patch was compiled in a Mix environment other than `prod`: a release runs `prod` code, with its `compile_env` and config |
   | `:removed_exports` | warn | a changed module no longer exports functions the loaded one does: an MFA in a job queue, a message in flight or a capture elsewhere that names them fails with `:undef` |
+  | `:removed` | info | a module the patch unloads |
+  | `:unloadable` | block | the beam cannot be loaded on this node |
   | `:self_upgrade` | block | the loader cannot replace itself while running |
   | `:nif` | block, warn if the module is new | replacing a NIF library is unsafe (processes die on purge); a NEW module replaces nothing |
   | `:on_load` | block, warn if the module is new | `@on_load` runs on every load; same distinction |
@@ -25,6 +27,8 @@ defmodule Hotcode.Analyzer do
 
   | code | severity | why |
   |---|---|---|
+  | `:no_rollback_binary` | block | the beam on disk is not the code that is loaded, so the deploy could not be rolled back |
+  | `:state_not_read` | warn | processes running your code do not answer `:sys`: their state is not read and they are not suspended. Extra key: `processes` |
   | `:closure_in_state` | warn, block with `block_on_closure_in_state: true` | a process the deploy touches keeps a closure defined in a patched module (`Hotcode.Closures`): `:badfun` once that version is purged. Extra keys: `process`, `processes`, `path`, `closure_module` |
   | `:closure_scan_sampled` | info | `struct_scan: [max_processes: n]` capped the states read for closures |
   | `:struct_scan_limit` | block | a struct change would read more states than `struct_scan: [max_processes: n]` |

@@ -18,6 +18,7 @@ defmodule DemoWeb.Endpoint do
   # /healthz (liveness: touches no process a deploy suspends) and /readyz (Hotcode.ready?/0:
   # a new pod takes no traffic until it has caught up with its peers' patches)
   plug(Hotcode.Probes)
+  plug(DemoWeb.Hit)
   plug(Plug.Parsers, parsers: [:urlencoded, :json], json_decoder: Jason)
   plug(Plug.Session, @session)
   plug(DemoWeb.Router)

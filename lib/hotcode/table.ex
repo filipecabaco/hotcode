@@ -26,6 +26,8 @@ defmodule Hotcode.Table do
       # in the process that owns the table, instead of :ets.new/2
       {:ok, tid} = MyApp.Sessions.create()
 
+  `:options` are the `:ets.new/2` options (default `[:set, :public, :named_table]`).
+
   A step returns the new row, `:delete` to drop the row, or a list of rows. Deploying vsn 1 to 3
   runs `upgrade(1, _)` then `upgrade(2, _)` on every row; a rollback runs `downgrade(3, _)` then
   `downgrade(2, _)` *before* the old code is loaded, by the new module, like
@@ -491,7 +493,7 @@ defmodule Hotcode.Table do
   defp reverse_ok(error), do: error
 
   defp step_row(mod, fun, steps, row, start) do
-    steps = steps_for(mod, steps, row, start)
+    steps = steps_for(mod, fun, steps, row, start)
 
     Enum.reduce_while(steps, {:ok, [row]}, fn step, {:ok, rows} ->
       case step_rows(mod, fun, step, rows) do
@@ -503,19 +505,14 @@ defmodule Hotcode.Table do
 
   # A module with `row_vsn/1` says which version a row is in: rows already past the first
   # step are left to the steps they still need.
-  defp steps_for(mod, steps, row, _start) do
+  defp steps_for(mod, fun, steps, row, _start) do
     if function_exported?(mod, :row_vsn, 1),
-      do: pending_steps(steps, mod.row_vsn(row)),
+      do: pending_steps(fun, steps, mod.row_vsn(row)),
       else: steps
   end
 
-  defp pending_steps(steps, v) do
-    up? = fun_up?(steps)
-    Enum.drop_while(steps, fn s -> if up?, do: s < v, else: s > v end)
-  end
-
-  defp fun_up?([a, b | _]), do: a < b
-  defp fun_up?(_), do: true
+  defp pending_steps(:upgrade, steps, v), do: Enum.drop_while(steps, &(&1 < v))
+  defp pending_steps(:downgrade, steps, v), do: Enum.drop_while(steps, &(&1 > v))
 
   defp step_rows(mod, fun, step, rows) do
     Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, acc} ->

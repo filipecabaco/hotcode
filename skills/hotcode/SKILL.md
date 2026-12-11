@@ -8,11 +8,12 @@ description: Use when adopting, configuring, auditing for, converting code to, d
 You help a human adopt Hotcode in their Elixir project. Hotcode diffs a build against a running
 node, ships only the changed beams in an envelope signed with Ed25519 keys, and loads them on the
 node while processes keep running. Read this whole file before changing anything. The details are
-in `references/`: `hazards.md`, `deploy-shapes.md`, `kubernetes.md`, `conversion-templates.md`, `ci-recipes.md`,
-`troubleshooting.md`. Hotcode's own guides are in its repository under `docs/guides/`.
+in `references/`: `hazards.md`, `deploy-shapes.md`, `kubernetes.md`, `conversion-templates.md`,
+`ci-recipes.md`, `troubleshooting.md`. The `docs/guides/` paths below are Hotcode's own guides, in
+its repository and in `deps/hotcode/` of a project that depends on it.
 
-Hotcode is experimental: not on Hex, not run against a production fleet. Say so to the human
-before they commit to it.
+Hotcode is experimental and has not run against a production fleet. Say so to the human before
+they commit to it.
 
 ## When not to use Hotcode, and when to stop
 
@@ -38,15 +39,15 @@ Stop and ask the human, without changing code, when:
 
 ## STEP 0: deployment shape
 
-Run the audit (STEP 1) first if you can; its "DEPLOYMENT SHAPE" block answers most of this. Then
-fill this table for the project and show it to the human.
+Run the audit (STEP 1) first if you can: its "DEPLOYMENT SHAPE" block answers most of this. Find
+the project's rows in this table and show them to the human.
 
 | shape | fit | notes |
 |---|---|---|
 | Mix release, VM + systemd | good | `store_dir` via `StateDirectory=`, outside the release dir; loopback server + SSH tunnel works without TLS |
 | Mix release in Docker on ECS/Fargate | fair | ephemeral disk (EFS, `store_fetch` from a bucket, or accept losing patches on task restart); hard part is a network path from CI; `hotcode push --targets-cmd` over the tasks |
-| Mix release on Kubernetes, clustered pods | good, more setup | `mix hotcode.gen.k8s`; deploy with `k8s://NS/statefulset/APP` (port-forward, endpoint on loopback); `store_dir` on a PVC or an `emptyDir`; `convergence: [mode: :converge]` + `plug Hotcode.Probes` so new pods catch up before they are Ready; bake soon and declare `releases:`; ask about immutable-image policy. Procedure: `references/kubernetes.md` |
-| Mix release on Kubernetes, pods not clustered | fair | independent nodes: `hotcode push --targets-cmd` over the pods; a replaced pod runs the image until the next deploy (or `store_fetch`) |
+| Mix release on Kubernetes, clustered pods | good, more setup | `mix hotcode.gen.k8s`, then `k8s://NS/statefulset/APP` targets; ask about immutable-image policy. Procedure: `references/kubernetes.md` |
+| Mix release on Kubernetes, pods not clustered | fair | independent nodes: `hotcode push --targets-cmd` over the pods, each with an HTTPS endpoint; a replaced pod runs the image until the next deploy (or `store_fetch`) |
 | Fly.io, always on, with a volume | good | `store_dir` on the volume; reach 4747 over the private (IPv6) network or through `fly proxy` |
 | Fly.io, always on, no volume (ephemeral disk) | fair | a restart returns to the image and loses patches: `store_fetch` from a bucket, a volume (ask), or the team accepts that a hot patch lasts until the next restart or release |
 | Scale to zero, serverless, ephemeral only | not a fit | a stopped machine restarts on the image |
@@ -61,9 +62,10 @@ Ask the human, and write down the answers:
 
 1. **Transport**: how will the deploy command reach each node? HTTPS on `server:` (TLS needed off
    loopback), loopback HTTP through a tunnel the command opens itself (`k8s://NS/KIND/NAME` for
-   `kubectl port-forward`, `ssh://USER@HOST` for `ssh -L`, `cmd:COMMAND` for `fly proxy {port}:4747`
-   and the like), or Erlang distribution (needs the cookie, which is full trust). Prefer a tunnel
-   to a loopback endpoint, or HTTPS. The `hotcode` client reaches IPv4 and IPv6 addresses.
+   `kubectl port-forward`, `ssh://USER@HOST` for `ssh -L`, `cmd:COMMAND` for any command that
+   forwards local port `{port}` to the node's loopback 4747), or Erlang distribution (needs the
+   cookie, which is full trust). Prefer a tunnel to a loopback endpoint, or HTTPS. A fleet push
+   (`--targets`) takes `http://` and `https://` URLs only, so open its tunnels yourself.
 2. **Keys**: who signs, how many signers (recommend `threshold: 2` for production: CI plus a
    person, or two people), where private keys live (laptops, the CI secret store, never a server),
    where the node reads public keys from (an env var or secret read in `config/runtime.exs`).
@@ -81,15 +83,15 @@ Run the bundled script. It only reads files.
 ```
 elixir PATH_TO_SKILL/scripts/audit.exs PROJECT_DIR            # human report
 elixir PATH_TO_SKILL/scripts/audit.exs PROJECT_DIR --json     # for you to parse
-elixir PATH_TO_SKILL/scripts/audit.exs PROJECT_DIR --all --exclude DIR
+elixir PATH_TO_SKILL/scripts/audit.exs PROJECT_DIR --all --exclude DIR    # every finding (default: 8 per hazard, --max N)
 ```
 
 It prints the deployment shape (release, toolchain pins and whether they agree, Docker, Fly,
 Kubernetes, ECS and systemd hints, distribution, clustering libraries, web server, `priv/static`,
 CI actions), the module prefixes, and findings grouped by hazard with `file:line` and a fix. It
-scans `.ex`/`.exs` under every `lib/` and skips `deps/`, `_build/`, `test/`, comments and docs.
-A finding is a lead, not a verdict: read each one before you act. If the project already depends
-on Hotcode and Credo, also run `mix hotcode.check --strict`.
+scans `.ex`/`.exs` under every `lib/` and skips `lib/mix/`, `deps/`, `_build/`, `test/`, comments
+and docs. Read the code behind each finding before you act on it. If the project already depends
+on Hotcode and Credo, also run `mix hotcode.check --strict lib/`.
 
 The hazards, each detailed in `references/hazards.md` (detection, cause, fix):
 
@@ -137,10 +139,10 @@ dependency majors, toolchain). Wait for the human to agree before editing code.
 
 ## STEP 3: install and configure
 
-Dependencies (Hotcode is not on Hex yet; pin a commit):
+Dependencies:
 
 ```elixir
-{:hotcode, github: "filipecabaco/hotcode", ref: "COMMIT_SHA"},
+{:hotcode, "~> 0.1.0"},
 {:plug, "~> 1.20"}, {:bandit, "~> 1.12"},           # the HTTP deploy endpoint (also on Cowboy apps)
 {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
 # {:jason, "~> 1.4"},                               # only on Elixir 1.17
@@ -148,12 +150,11 @@ Dependencies (Hotcode is not on Hex yet; pin a commit):
 # {:stream_data, "~> 1.1", only: :test},            # only for property round trips
 ```
 
-With Igniter in the project, `mix hotcode.install --audience prod --threshold 2` (once `:hotcode`
-is a dependency; `mix igniter.install hotcode` once it is on Hex) writes the node config to
-`config/runtime.exs` and adds Credo and the rules. It derives `allowed_prefixes` from the app
-prefix, adds `MyAppWeb` for a Phoenix app (`lib/my_app_web.ex` or a `:phoenix` dependency) and
-every other top-level namespace defined under `lib/`, and prints the list. Path dependencies are
-not added. Check the result.
+With Igniter, `mix igniter.install hotcode --audience prod --threshold 2` adds the dependency,
+writes `audience`, `allowed_prefixes`, `store_dir` and `threshold` to `config/runtime.exs`, and
+adds Credo and the rules. It does not add `trusted_keys`, `server`, `:plug` or `:bandit`.
+`allowed_prefixes` gets the app prefix, `MyAppWeb` for a Phoenix app and every other top-level
+namespace defined under `lib/`, but no path dependencies. Check the list it prints.
 
 `config/runtime.exs`, inside the production branch, failing loudly when a key is missing:
 
@@ -168,18 +169,23 @@ config :hotcode,
   allowed_prefixes: ["MyApp", "MyAppWeb"],         # every top-level namespace you ship
   store_dir: "/var/lib/my_app/hotcode",            # durable, service user, 0700
   server: [port: 4747, ip: {10, 0, 0, 5}, tls: [certfile: "...", keyfile: "..."]],
+  # public_urls: ["https://app-1.example:4747"],   # when clients use a fixed URL, see below
   health_check: {MyApp.HotHealth, :check, []},
   hooks: [MyApp.HotHooks]
 ```
 
 * Until `trusted_keys`, `audience` and `allowed_prefixes` are all set, the node refuses every
-  deploy and does not start the server. That is the safe state for the first release.
+  deploy and does not start the server.
 * `allowed_prefixes`: `"MyApp"` matches `MyApp` and `MyApp.*`, **not** `MyAppWeb`. List every
   namespace the audit printed (`MyAppWeb`, `MyAppDatabase`, path-dependency apps), or use a plain
   string prefix with a trailing `*` (`"MyApp*"`). Leave dependencies out: their bumps then need a
   release, the safe default. OTP, Elixir and Hotcode are always refused.
 * `server`: loopback by default. Off loopback it needs `tls:`; plain HTTP is refused. Without
   `:bandit` loaded the server does not start (a warning is logged).
+* `public_urls`: the URLs clients use to reach this node, each with its scheme. Requests signed
+  for any other address get a 401, so a hostile entry in a target list cannot relay a signed
+  request to this node. Leave it unset when deploys come through `k8s://`, `ssh://` or `cmd:`:
+  those sign for `127.0.0.1` and a random port.
 * Cluster keys only if the nodes are connected: `expected_nodes`, `convergence`, `metadata`,
   `canary`, `canary_check`, `members_backend` (STEP 8).
 * Bandit WebSocket handlers holding your structs: `carriers: [Bandit.DelegatingHandler]`.
@@ -187,23 +193,23 @@ config :hotcode,
   `{Host, :mod_key, :state_key}` or `{Host, {M, F}}`).
 * Thousands of processes under your prefixes (sockets, sessions): a struct change reads every
   one's state and suspends the holders. Propose `struct_scan: [only: [MyAppWeb.UserSocket, ...],
-  max_processes: n]` and read the measured costs in `docs/guides/operations.md#struct-scan-at-scale`.
+  max_processes: n]`. Measured costs: `docs/guides/operations.md#struct-scan-at-scale`.
 * `block_on_closure_in_state: true` refuses a deploy while a touched process keeps a closure of a
   patched module (`:closure_in_state`); propose it once the closures the audit found are fixed.
 
 Keys:
 
-* Each signer runs `mix hotcode.gen_key NAME --dir ~/.hotcode` on their own machine (without
-  `--dir` it writes into the current directory, the project root, where a private key can be
-  committed). It writes `NAME.key` (0600) and `NAME.pub`, and prints the public key. A CI key is generated once on a trusted machine; its
-  private file content goes into the CI secret store (protected environment), used as
-  `--key env:HOTCODE_KEY`.
+* Each signer runs `mix hotcode.gen_key NAME --dir ~/.hotcode` on their own machine. Without
+  `--dir` it writes into the current directory, where a private key can be committed. It writes
+  `NAME.key` (0600) and `NAME.pub`, and prints the public key.
+* A CI key is generated once on a trusted machine. The content of its private file goes into the
+  CI secret store (protected environment) and is used as `--key env:HOTCODE_KEY`.
 * Never commit a private key, never put one on a server or in an image, never paste one into
   config. Make sure `*.key` is in `.gitignore`. Public keys go in env or secrets read at runtime,
   not `config/config.exs` (compile time).
 * Recommend `threshold: 2`. With `threshold: 1` one stolen key can deploy.
 
-Ship this as one normal release. Nothing hot happens yet.
+Ship this as one normal release.
 
 ## STEP 4: convert code
 
@@ -217,8 +223,8 @@ Templates with before and after code: `references/conversion-templates.md`. Rule
   (`use Hotcode.Versioned, vsn: 1, restart: :temporary`). On a Phoenix channel or LiveView use
   `gen_server: false`: only `code_change/3` is generated, and Phoenix forwards it with the socket.
   Introducing it on a running module can be a hot deploy if it starts at `vsn: 1`: the live state
-  is taken as version 1 and kept. Change the state in the next release (`vsn: 2`). Starting at
-  `vsn: 2` or higher from an unversioned module is refused with `{:unsupported_transition, _, _}`.
+  is taken as version 1 and kept. Change the state in the next release (`vsn: 2`). Going from an
+  unversioned module straight to `vsn: 2` or higher is refused (`{:unsupported_transition, _, _}`).
 * **`use Hotcode.Table, vsn: N, name: :t`** for ETS rows that change shape or must survive their
   owner: `:public` only, `create/0` in the owner, `adopt/3` for an existing table.
 * **`Hotcode.Swap.child(sup, id)`** to replace a static child keeping state and sockets; every
@@ -229,8 +235,7 @@ Templates with before and after code: `references/conversion-templates.md`. Rule
 * **Hooks**: `Hotcode.Hook.before_deploy/1` to veto (jobs running, a drain in progress),
   `after_deploy/1` to re-put `persistent_term`, rebuild registries, flush caches.
 * Every conversion that changes how a process is built (new owner, new supervisor) ships in a
-  normal release before the first hot deploy that relies on it. Adopting
-  `use Hotcode.Versioned, vsn: 1` is the exception: it can be hot, with no state change.
+  normal release before the first hot deploy that relies on it.
 
 Make small, separate changes per module so the human can review each.
 
@@ -263,42 +268,43 @@ end
   them and exclude the tag where distribution cannot start).
 * `mix hotcode.check --strict lib/` runs the seventeen Credo rules (exit 16 on a finding). Without
   a path it reads what the project's `.credo.exs` includes, often `test/` too, where deliberate
-  loops in test helpers fail it. A directory path works; plain `mix credo lib/` reads zero files
-  and says "no issues" (use `"lib/**/*.ex"`). They miss:
-  closures built in another module or passed through `Keyword.get(opts, :x, fn ...)` defaults,
-  option names outside HC0012's `keys:` list, `sni_fun`/`verify_fun` set through variables,
-  handler `fn`s given to `ws`/`socket`/`on`-style registrations, changes to `use Application`
-  modules, `.app` module registries, `:protected` tables. The audit script covers those as
-  leads. At deploy time the plan adds `:closure_in_state` (closures of patched modules in the
-  states of the processes it touches) and `:cross_node_contract` (remote calls to functions the
-  patch removes or adds).
-* The tests do not cover a whole-release diff, signatures or the cluster: STEP 7 does.
+  loops in test helpers fail it. Plain `mix credo lib/` reads zero files and says "no issues": use
+  `"lib/**/*.ex"` there.
+* The rules miss closures built in another module or passed through `Keyword.get(opts, :x, fn ...)`
+  defaults, option names outside HC0012's `keys:` list, `sni_fun`/`verify_fun` set through
+  variables, handler `fn`s given to `ws`/`socket`/`on`-style registrations, changes to
+  `use Application` modules, `.app` module registries and `:protected` tables. The audit script
+  reports most of those as leads.
+* At deploy time the plan adds `:closure_in_state` (closures of patched modules in the states of
+  the processes it touches) and `:cross_node_contract` (remote calls to functions the patch
+  removes or adds).
+* These tests do not cover a whole-release diff or signatures. STEP 7 does.
 
 ## STEP 6: build, release, CI
 
 Details and full workflow files: `references/ci-recipes.md`.
 
 * Pin the release's exact OTP and Elixir in `mise.toml` or `.tool-versions`, the Dockerfile and
-  CI (`otp-version: "28.5.0.5"`, not `"28"`). The audit prints whether the pins agree. The plan
-  itself enforces the OTP major (`:otp_mismatch` blocks) and warns on another Elixir; the exact
-  pin keeps the beams identical to the release's. Hotcode's `docker/Dockerfile` takes `ELIXIR=1.20
-  OTP=29`; for a minor OTP pin build from the release's own Dockerfile.
+  CI (`otp-version: "28.5.0.5"`, not `"28"`). The plan only blocks on another OTP major
+  (`:otp_mismatch`) and warns on another Elixir minor.
 * Build patches with the release's `MIX_ENV`, `mix.lock` and config, ideally in the same path
   (run inside the release Dockerfile's builder stage).
-* `hotcode` (escript) signs, pushes, rolls back, checks status and waits without the project. Get
-  it from the CI image (`docker/Dockerfile` in Hotcode's repo, one tag per OTP/Elixir pair).
+* `hotcode` (an escript) signs, pushes, rolls back, checks status and waits without the project.
+  Get it from the CI image (`docker/Dockerfile` in Hotcode's repository).
 * Exit codes: 0 ok (also "nothing to deploy"), 1 error, 2 usage, 3 unreachable (only safe retry),
   4 refused (nothing ran), 5 roll failed or outcome unknown, 6 `wait` still going. `--json` puts
   one JSON line last on stdout.
 * GitHub Actions: every `uses:` must run on `node24`. Verify each exact ref with
   `gh api "repos/OWNER/REPO/contents/action.yml?ref=TAG" -q .content | tr -d '\n' | base64 --decode | grep -E '^[[:space:]]*using:'`
   and pin the newest `node24` major. Never guess a version.
-* The key: protected environment, only in the sign/deploy step, never in `deps.get`/compile.
+* The key lives in a protected environment and reaches only the step that signs or deploys, never
+  the one that runs `deps.get` or compiles.
 * Argo CD: a `PostSync` hook Job, `backoffLimit: 0`, from a pre-built builder image.
 * Kubernetes: the deploy job runs the image's build stage plus kubectl, and targets
   `k8s://NS/statefulset/APP`; after every hot deploy, bake the next image and declare its
   `releases:` (`references/kubernetes.md`).
-* Add a gate that sends changes to restart-only paths to the normal release pipeline.
+* Add a gate that sends changes to restart-only paths to the normal release pipeline
+  (`references/ci-recipes.md`).
 
 ## STEP 7: first deploy
 
@@ -306,34 +312,35 @@ Details and full workflow files: `references/ci-recipes.md`.
 2. Rehearse in staging (its own `audience`), with a trivial change to one module:
    `mix hotcode.deploy TARGET --key K --dry-run`. Read the plan: changed, new and removed modules
    (anything unexpected, such as `MyAppWeb.*` "not shipped", means a prefix is missing), the
-   process count to suspend, and every finding (`references/troubleshooting.md`). A block stops
-   you.
-   Rehearse against a prod-built release started locally (`MIX_ENV=prod mix release`, its own
-   `store_dir`), building the patch from another directory: a dev node that deploys from its own
-   `_build` is refused (`:no_rollback_binary`). The `health_check` runs on a single-node deploy
-   too, so the rehearsal node needs what it checks (a database): else it is undone at stage
-   "health".
+   process count to suspend, and every finding (`references/troubleshooting.md`). Stop on a
+   block: the dry run itself exits 0. It also does not check the signature threshold or the other
+   nodes.
+   With no staging, rehearse against a prod release started locally (`MIX_ENV=prod mix release`,
+   its own `store_dir`) and build the patch from another directory: a dev node that deploys from
+   its own `_build` is refused (`:no_rollback_binary`). The rehearsal node needs whatever the
+   `health_check` reads (a database), or the deploy is undone at stage "health".
 3. Deploy for real. With `threshold: 1`: `mix hotcode.deploy TARGET --key K`. With `threshold: 2`
-   the same command is refused (`insufficient_signatures`, exit 4): `mix hotcode.build --out
-   p.hcp`, each signer runs `mix hotcode.sign p.hcp --key K`, then `mix hotcode.push p.hcp
-   TARGET --key K`. Check `mix hotcode.status TARGET --key K` and the app's health.
+   and one key, that command is refused (`insufficient_signatures`, exit 4). Run
+   `mix hotcode.build TARGET --out p.hcp --key K`, have each signer run
+   `mix hotcode.sign p.hcp --key K`, then `mix hotcode.push p.hcp TARGET --key K`. Check
+   `mix hotcode.status TARGET --key K` and the app's health.
 4. Rehearse the undo: `mix hotcode.rollback TARGET --key K` (same signers as a deploy). With
    `threshold: 2`: `--out rb.hcp`, `hotcode sign`, `--file rb.hcp`. Confirm the old version.
 5. Restart the staging node and confirm the patch is re-applied from `store_dir` (or, on an
    ephemeral disk, from `store_fetch`, or that the team accepts it is not).
-6. Deploy the same change twice in a row (two releases) to flush out `:badfun` and lingering code.
+6. Deploy two successive changes to the same module, to flush out `:badfun` and lingering code.
 7. Only then propose production, with the human present.
 
 ## STEP 8: rollout strategy
 
 * **One node**: `mix hotcode.deploy TARGET`, dry run first.
 * **Independent nodes** (no distribution): build once against one node or against the manifest
-  saved with the release (`mix hotcode.build --manifest manifest.json`; all nodes must run the
-  same release), sign once, then `hotcode push patch.hcp --targets targets.txt --canary 1
-  --soak 5m --max-parallel N --health-url ... --json`: it surveys every node, deploys the canary,
-  soaks, rolls the rest (group by group with `--group-by KEY` over the targets' `key=value`
-  metadata), and on failure rolls back the nodes it changed (signed
-  by the same keys, or `--rollback-file`). A rerun skips nodes already on the release. Use
+  saved with the release (`mix hotcode.build --manifest manifest.json --out patch.hcp`; all nodes
+  must run the same release), sign once, then `hotcode push patch.hcp --targets targets.txt
+  --key K --canary 1 --soak 5m --max-parallel N --health-url ... --json`. It surveys every node,
+  deploys the canary, soaks, and rolls the rest (group by group with `--group-by KEY` over the
+  targets' `key=value` metadata). On failure it rolls back the nodes it changed (signed by the
+  same keys, or `--rollback-file`). A rerun skips nodes already on the release. Use
   `--ttl-minutes` long enough for the whole fleet. `Hotcode.Cluster.applied?/1`, convergence,
   deadman and spread do not exist here: say so.
 * **Erlang cluster, small**: `mix hotcode.deploy` rolls node by node (preflight on every node,
@@ -343,11 +350,13 @@ Details and full workflow files: `references/ci-recipes.md`.
   with `--auto-rollback-after`. `--local` deploys to one node as a canary.
 * **Large cluster**: `convergence: [mode: :spread]` on every node, the same `members_backend`
   everywhere, `metadata:` with whatever labels the human wants to select or group nodes by,
-  `canary: true` on chosen nodes, a `canary_check`. Build with `--rollout-canary` (and
-  `--rollout-canary-match KEY=VALUE` to pick canaries by metadata, `--rollout-group-by KEY` to
-  cap and order the spread per group), `--rollout-soak`, `--rollout-max-unavailable`, `--rollout-halt-failures`
-  (and `--require-promote` for a signed go-ahead after the canaries pass), push with
-  `--canary N`, then `hotcode wait`. Size `--ttl-minutes` to cover the whole spread.
+  `canary: true` on chosen nodes, a `canary_check`. Build with `--rollout-soak` (required with
+  any other `--rollout-*` flag), `--rollout-canary`, `--rollout-max-unavailable` and
+  `--rollout-halt-failures`. Add `--rollout-canary-match KEY=VALUE` to pick canaries by metadata,
+  `--rollout-group-by KEY` to cap and order the spread per group, `--require-promote` for a
+  signed go-ahead after the canaries pass, `--auto-rollback-after` to have a halted release
+  undone. Push with `--canary N`, then `hotcode wait`. Size `--ttl-minutes` to cover the whole
+  spread.
 * **Mixed versions**: a change to anything nodes send each other takes three releases (readers;
   writers gated by `applied?/1`, built with `--requires r1 --version r2`; cleanup). Roll back only
   the newest release.
@@ -363,7 +372,7 @@ End with this report, filled in:
 HOTCODE ADOPTION REPORT
 shape:            <shape>, <fit verdict>
 answers:          transport=<..> keys=<..> store_dir=<..> fleet=<..>   (or: UNANSWERED)
-audit:            <block>/<warn>/<info>; hazards fixed: <list>; left as leads: <list>
+audit:            <warn>/<info>; hazards fixed: <list>; left as leads: <list>
 classification:   <n> hot-deployable, <n> converted, <n> restart-only (table above)
 restart-only:     <paths and change types that must ship as a release>
 config:           trusted_keys=<count> threshold=<n> audience=<..> allowed_prefixes=<..> store_dir=<..>
@@ -385,8 +394,8 @@ Rules:
   and reviewable (dependency and config; each conversion; tests; CI).
 * Never claim a hot deploy works without running the tests and a `--dry-run` against a real node.
   If you could not run them, say so.
-* State what you could not verify (untested shapes: Cowboy transport state, a real
-  `Postgrex.ReplicationConnection` host, IPv6 listeners, packed runtimes; anything the audit
-  flagged that you did not read).
+* State what you could not verify: anything the audit flagged that you did not read, and the
+  shapes Hotcode's own tests do not cover (Cowboy transport state, a real
+  `Postgrex.ReplicationConnection` host, an IPv6 wildcard listener, packed runtimes).
 * Read-only on infrastructure: do not deploy, restart or roll back anything unless the human
   asked for that action on that target.

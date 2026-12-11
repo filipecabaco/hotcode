@@ -11,13 +11,16 @@ if Code.ensure_loaded?(Credo.Check) do
           {:socket, :accept},
           {:gen_tcp, :recv},
           {:ssl, :recv},
-          {:socket, :recv}
+          {:socket, :recv},
+          {:gen_udp, :recv},
+          {:socket, :recvfrom},
+          {:socket, :recvmsg}
         ]
       ],
       explanations: [
         check: """
         A loop that waits in `:gen_tcp.accept`, `:ssl.transport_accept`, `:socket.accept` or a
-        `recv`, and goes round by calling its own function WITHOUT the module name
+        `recv` (`:gen_tcp`, `:gen_udp`, `:ssl`, `:socket`), and goes round by calling its own function WITHOUT the module name
         (`accept_loop(listen)`), stays on the version of the module it started on: a local call
         never switches to newly loaded code. After a hot deploy it keeps running the old code,
         Hotcode reports it as lingering code and refuses the next deploy that would purge it.

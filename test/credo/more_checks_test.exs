@@ -152,6 +152,21 @@ defmodule Hotcode.Credo.MoreChecksTest do
       |> assert_issues(3)
     end
 
+    test "flags a loop that reads datagrams" do
+      """
+      defmodule A do
+        defp loop(s) do
+          {:ok, {ip, port, data}} = :gen_udp.recv(s, 0)
+          :gen_udp.send(s, ip, port, data)
+          loop(s)
+        end
+      end
+      """
+      |> to_source_file()
+      |> run_check(LocalAcceptLoop)
+      |> assert_issue()
+    end
+
     test "leaves a qualified loop, a single accept and other recursion" do
       """
       defmodule A do

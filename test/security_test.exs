@@ -1077,6 +1077,13 @@ defmodule Hotcode.SecurityTest do
                )
 
       assert [] = Hotcode.Application.server_spec(ip: {0, 0, 0, 0}, port: Hotcode.E2E.free_port())
+
+      assert [] =
+               Hotcode.Application.server_spec(
+                 ip: {0, 0, 0, 0},
+                 port: Hotcode.E2E.free_port(),
+                 tls: false
+               )
     end
   end
 

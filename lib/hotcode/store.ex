@@ -20,10 +20,11 @@ defmodule Hotcode.Store do
       strictly increase across files
     * a patch only applies while it still fits: for each module the installed beam
       must be the statement's `base` (release not rebuilt yet) or already the
-      patch's own version. Anything else means the release moved on, and that patch
-      and every later one are discarded
+      patch's own version. Anything else means the release moved on: that patch and every
+      later one are renamed (`.superseded-TIME` when the release contains their code,
+      `.rejected-TIME` otherwise) and never replayed
     * files are never decoded as Erlang terms in production (that can exhaust the
-      atom table and crash every boot). Legacy `.patch` term files exist only for
+      atom table and crash every boot). Unsigned `.patch` term files exist only for
       `unsafe_allow_unsigned` test setups
     * a node started locked (`locked: true`) replays nothing
 
@@ -337,8 +338,8 @@ defmodule Hotcode.Store do
     end
   end
 
-  # What to replay: the files of store_dir, as before, plus what `store_fetch` returns. Without a
-  # fetch the order is the files' (unchanged); with one, everything is ordered by the statements'
+  # What to replay: the files of store_dir, plus what `store_fetch` returns. Without a
+  # fetch the order is the files'; with one, everything is ordered by the statements'
   # seq (an unreadable local file last, where its verification fails), and a seq that store_dir
   # already holds is taken from store_dir.
   #
@@ -503,7 +504,7 @@ defmodule Hotcode.Store do
 
   # A fetched envelope that does not apply is skipped on its own: the fetch source must never be
   # able to make the node give up its local store. A local file that does not apply discards
-  # itself and every later file, as before.
+  # itself and every later file.
   defp failed([_ | rest], {:fetched, _, _, _} = source, reason, prev_seq, revoked) do
     refuse_fetched(source, reason)
     do_reapply(rest, prev_seq, revoked)

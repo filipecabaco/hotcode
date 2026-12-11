@@ -1,15 +1,13 @@
 # Replacing processes without a restart
 
-In-place upgrade (`code_change/3`) cannot do everything. A child spec that changed, a process
-whose `init/1` changed, an `Application.start/2` that now starts something new: these need a
-*new* process, and a restart normally loses state and closes every socket the old process
-owned.
+In-place upgrade (`code_change/3`) cannot do everything. A changed child spec, a changed `init/1`,
+an `Application.start/2` that starts something more: these need a *new* process, and a restart
+normally loses state and closes every socket the old process owned.
 
-This guide covers the mechanisms that make those changes without dropping connections:
-the **holder**, **swap**, **supervision reconciliation**, and **in-place application
-restart**. The test suite exercises each of them (`test/handoff_test.exs`, `test/app_swap_test.exs`),
-and `examples/pulse` shows them under load, watched from outside: v8 adds a supervisor child,
-v9 uses it and replaces the process that owns four TCP connections through the holder, v10
+This guide covers the mechanisms that make those changes without dropping connections: the holder,
+swap, supervision reconciliation, and in-place application restart. The test suite covers each
+(`test/handoff_test.exs`, `test/app_swap_test.exs`), and `examples/pulse` shows them under load: v8
+adds a supervisor child, v9 uses it and replaces the process that owns the TCP connections, v10
 restarts a second OTP application in place.
 
 ## The holder
@@ -21,11 +19,10 @@ itself replaced. It keeps a process's **state and sockets** while a replacement 
 old process ──extract──▶ Holder ◀──attach── new process (fresh init, new code)
 ```
 
-A socket survives because it is only ever *owned* by a live process. Ownership moves old
-process → holder → new process; the kernel keeps buffering bytes in between, and messages
-that had already reached the old mailbox travel with the socket and are replayed to the new
-owner **in order**. Verified with 300 pipelined requests in flight during a swap: none lost,
-none repeated, order preserved.
+A socket is always *owned* by a live process. Ownership moves old process → holder → new process.
+The kernel keeps buffering bytes in between, and messages that had already reached the old mailbox
+travel with the socket and are replayed to the new owner **in order**. `test/handoff_test.exs`
+swaps a process with 300 pipelined requests in flight and gets every reply once, in order.
 
 Entries expire (30 s once claimable) and close their sockets, so a failed handoff cannot leak
 connections.
@@ -37,9 +34,14 @@ connections.
 | reason | why |
 |---|---|
 | `{:linked_pids, _}` | the state points at processes linked to the old one; they die with it |
-| `{:foreign_ports, _}` / `{:unsupported_ports, _}` | ports the holder cannot move (files, external programs) |
+| `{:foreign_ports, _}` / `{:unsupported_ports, _}` | ports the holder cannot move (files, external programs, SCTP), or a socket of another process |
 | `{:listening_sockets, _}` | the replacement's own `init/1` must bind the port; handing it the old state would leave it holding a closed listener |
-| `{:socket_backend_sockets, _}` | sockets of the `:socket` inet backend are not ports, so they cannot be handed over and would silently close |
+| `{:socket_backend_sockets, _}` | sockets of the `:socket` module itself: a read in progress belongs to the old process. (`:gen_tcp` and `:gen_udp` with `inet_backend: :socket` are handed over) |
+| `{:tls_sockets, _}` | a TLS or DTLS connection (`:ssl`) is a process that closes when its owner goes |
+| `{:quic_connections, _}` | so is a QUIC or HTTP/3 connection of the `quic` package |
+
+A UDP server on a fixed port must open it with `Hotcode.UDP.open/2`, or its replacement cannot
+bind it: see [UDP and HTTP/3](udp.md).
 
 The check does not prove a handoff safe: a state can still reference an ETS table or a monitor
 owned by the old process. Handoff is therefore opt-in for ordinary use (see below).
@@ -96,7 +98,7 @@ but starts and stops nothing. Hotcode does the rest, after the supervisor has re
 |---|---|
 | a child added | started |
 | a child removed | terminated and deleted |
-| a child spec changed | restarted so the new spec takes effect; state is lost unless the child is listed in `retain_state`, in which case it is swapped through the holder |
+| a child spec changed | restarted so the new spec takes effect. State is lost unless the child is listed in `retain_state`: then it is swapped through the holder, or restarted fresh with a warning if its state [cannot be handed off](#what-can-be-handed-off) |
 
 ```elixir
 config :hotcode,
@@ -152,9 +154,6 @@ catch
 end
 ```
 
-This was found by an outside observer in an earlier example (`ten_versions`, now in the git
-history): without the retry, the deploy that swapped the Ticker dropped the connection.
-
 ### Add the child first, then use it
 
 Children are added or restarted *after* the suspended processes resume. Code in the same
@@ -196,16 +195,16 @@ mix hotcode.build ... --restart-app my_app        # the signers ask, inside the 
 config :hotcode, allow_app_restart: [:my_app]      # the node's operator allows it
 ```
 
-Neither alone is enough. Core apps, Hotcode itself, and any app another running application
-depends on or includes are never restartable.
+Neither alone is enough. Core apps, Hotcode itself, an app that has included applications, and any
+app another running application depends on or includes are never restartable.
 
 ### What survives and what does not
 
 | in the application | across the restart |
 |---|---|
-| static `gen_*` worker with safe state | state and sockets kept |
+| static worker that answers `:sys` (`GenServer`, `gen_statem`, `Agent`), with safe state | state and sockets kept |
 | worker that owns a listening socket | restarted fresh (the new `start/2` binds the port); listed under `lost` |
-| `Agent` / `Task` child, plain process | lost, listed under `lost` |
+| `Task` child, plain process | lost, listed under `lost` |
 | state holding linked pids or foreign ports | lost, listed under `lost` |
 | `DynamicSupervisor` children | held and offered to your hook (below) |
 | `:ssl` connections | lost (they are processes, not ports) |
@@ -263,46 +262,41 @@ end
 
 ### Replacing a NIF in place: in its own application
 
-When you cannot go side by side (a C library with an `upgrade` callback, say) the pattern is
-an application restart (an earlier example, `live_edge`, now in the git history, demonstrated it
-with a C NIF):
+When you cannot go side by side (a C library with an `upgrade` callback, say), restart the NIF's
+application:
 
 1. **Put the NIF in its own OTP application**, separate from the one that holds your sockets,
    and start it from the main application (`Application.ensure_all_started/1`). List it in your
    dependencies with `runtime: false` so the main application does not *depend* on it (an
    application that another running application depends on is never restarted in place).
-2. **Ship the native code with the patch.** A patch carries only beams, so embed the shared
-   library in the module's beam (`@so File.read!(...)` plus `@on_load` that writes it to a fresh
-   temporary file and calls `:erlang.load_nif/2`), or arrange for the new library to be on the
-   node's disk by other means. Give the C library an `upgrade` callback: loading a new version
-   over a loaded one fails without it (Rustler offers none).
+2. **Ship the native code with the patch**, embedded in the beam and built reproducibly as
+   [above](#nifs-ship-a-new-module-beside-the-old-one), or put the new library on the node's disk by
+   other means. Without a reproducible build every deploy looks like a NIF change and is blocked.
+   Give the C library an `upgrade` callback: loading a new version over a loaded one fails without
+   it (Rustler offers none).
 3. **Ask for the restart, twice.** `mix hotcode.build ... --restart-app native` (the signers) and
    `allow_app_restart: [:native]` (the operator). Hotcode stops `:native`, loads the new code,
    starts it again and restores its workers' state. Sockets in other applications are untouched.
-4. **Build the library reproducibly.** The beam embeds the library's bytes, and a linker stamps a
-   fresh UUID into every build, so two builds of the same C file differ. If the node and your
-   build machine each compile it, *every* deploy looks like a NIF change and is blocked. Build
-   once and reuse the artifact.
-5. **Make callers tolerate the restart window.** For a few milliseconds the native application's
+4. **Make callers tolerate the restart window.** For a few milliseconds the native application's
    processes do not exist. Use casts for fire-and-forget calls and a short bounded retry for
    calls that need an answer.
+
+This repository has no example or test of this pattern with a NIF.
 
 ### WebSockets and Bandit
 
 Bandit runs every WebSocket connection in its own process (Bandit.DelegatingHandler) holding
-**your** handler state, and Bandit is outside `allowed_prefixes`, so it is not found by itself.
-Add it to `carriers` and Hotcode will suspend those processes and migrate
-your structs inside them on every deploy, so a struct shared by TCP sessions and WebSocket
-handlers changes in both at once:
+**your** handler state. Bandit is outside `allowed_prefixes`, so Hotcode does not find that state
+by itself. List the process in `carriers`, and every deploy suspends those processes and migrates
+your structs inside them:
 
 ```elixir
 config :hotcode, carriers: [Bandit.DelegatingHandler]
 ```
 
-(A **LiveView** or channel needs none of this: it runs your code, so it is found by inspecting
-its state whenever a struct changes, and its `code_change/3` runs when its own module changes,
-see [State migration](state-migration.md#phoenix-channels-and-liveviews).) Hotcode's own HTTP endpoint is also a Bandit server; its processes are never treated as deploy
-targets, whatever `carriers` says.
+A **LiveView** or channel needs no entry: see
+[State migration](state-migration.md#phoenix-channels-and-liveviews). Hotcode's own HTTP endpoint is
+also a Bandit server; its processes are never deploy targets, whatever `carriers` says.
 
 ### If it goes wrong
 
@@ -318,20 +312,19 @@ targets, whatever `carriers` says.
 
 ### Between start and restore
 
-The new `start/2` starts the workers with the state their own `init/1` builds, and each gets
-its old state (and its sockets) back right after `start/2` returns: a short moment, but not
-none. Sockets are attached only at the restore, so no socket traffic
-reaches a fresh worker. A **call** from another process can: it is answered from the fresh
-state, and the restore then overwrites whatever that call changed. Hotcode cannot close that
-window from outside (a registered process is reachable from the moment it registers, before
-its `init/1` has even run).
+The new `start/2` starts the workers with the state their own `init/1` builds, and each gets its
+old state and sockets back shortly after `start/2` returns. Sockets are attached only at the
+restore, so no socket traffic reaches a fresh worker. A **call** from another process can: it is
+answered from the fresh state, and the restore then overwrites whatever that call changed. Hotcode
+cannot close that window from outside, since a registered process is reachable from the moment it
+registers.
 
 If a worker must not serve from its fresh state, let it wait for the old one. The stats
 counter in `examples/pulse` (`stats/lib/pulse_stats/counter.ex`) does this: its application
 knows a restart from a first start (its `start/2` has run before in this VM), a counter started
 by a restart answers `:not_ready` until the restore replaces its state (with a time limit), and
-its callers retry. The checker verifies the result: the counter counts every answer exactly
-once across two in-place restarts.
+its callers retry. The example's checker verifies that the counter counts every answer exactly once
+across two in-place restarts.
 
 ### Recommendation
 
@@ -339,5 +332,5 @@ once across two in-place restarts.
 real application tree**, including its supervision shape, listeners and any dynamic children.
 It is the one mechanism in Hotcode that interrupts running code. It has been tested with
 purpose-built applications, and `examples/pulse` restarts one (`pulse_stats`, a counter) in place
-inside a running Phoenix node while 16 channels and 4 TCP connections of the other application
-stay up; Phoenix or Bandit themselves have never been restarted this way.
+inside running Phoenix nodes while the other application's channels and TCP connections stay up.
+Phoenix and Bandit themselves have never been restarted this way.

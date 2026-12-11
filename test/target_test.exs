@@ -285,7 +285,11 @@ defmodule Hotcode.TargetTest do
           "--namespace",
           "shop",
           "--image",
-          "web:1"
+          "web:1",
+          "--udp-port",
+          "4433",
+          "--udp-port",
+          "5353"
         ])
 
         yaml = File.read!("k8s/hotcode.yaml")
@@ -296,6 +300,20 @@ defmodule Hotcode.TargetTest do
         assert yaml =~ "resources: [pods/portforward]"
         refute yaml =~ "pods/exec\n"
         assert yaml =~ "path: /readyz"
+
+        # the NetworkPolicy, the Service and the Pod: UDP in all three
+        assert yaml =~
+                 "- ports: [{port: 4000}, {port: 4433, protocol: UDP}, {port: 5353, protocol: UDP}]"
+
+        assert yaml =~ "{name: udp-4433, port: 4433, targetPort: 4433, protocol: UDP}"
+
+        assert yaml =~
+                 "            - {name: udp-4433, containerPort: 4433, protocol: UDP}\n" <>
+                   "            - {name: udp-5353, containerPort: 5353, protocol: UDP}\n"
+
+        assert_raise Mix.Error, ~r/port number/, fn ->
+          Mix.Tasks.Hotcode.Gen.K8s.run(["--udp-port", "http"])
+        end
 
         assert Enum.any?(
                  printed_lines(),

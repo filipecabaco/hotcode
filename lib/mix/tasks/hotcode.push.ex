@@ -21,8 +21,8 @@ defmodule Mix.Tasks.Hotcode.Push do
   the nodes whose metadata (`config :hotcode, metadata:`) matches, those with `config :hotcode,
   canary: true` first, then by name; N of them, or every matching node without `--canary`. The
   nodes then spread it themselves; follow it with
-  `hotcode status --spread` or wait for it with `hotcode wait`. Without the flags the default
-  comes from the policy's `canary` field only when one of them is given.
+  `hotcode status --spread` or wait for it with `hotcode wait`. With `--canary N` alone the policy's
+  `canary` selector picks the nodes. With neither flag the push rolls over every node.
 
   `--wait-for-old-code 60s` (1 s to 10 minutes): before refusing a deploy because a process still
   runs the old version of a module the patch replaces (`:lingering_old_code`), each node waits up
@@ -56,6 +56,8 @@ defmodule Mix.Tasks.Hotcode.Push do
   `not_started`, `rolled_back`, `rollback_failed`. Exit codes: 0 every target is on the release
   (or skipped); 3 or 4 nothing was changed anywhere (every failure unreachable, or refused); 5 a
   target failed after the push had changed something (read `targets` and `needs_attention`).
+
+  `--cacert FILE` is the CA that signed the nodes' TLS certificates (or `HOTCODE_CACERT`).
 
   `--key` takes a file, or `env:NAME` to read the key from an environment variable.
   `--json` prints the result as one JSON line, the last line of stdout (human text goes to

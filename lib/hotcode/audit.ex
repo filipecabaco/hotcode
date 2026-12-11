@@ -7,15 +7,19 @@ defmodule Hotcode.Audit do
       so you can alert on `:rejected` / `:lockout`
     * an append-only JSON-lines file, `audit.log` in `:store_dir`, when configured
 
-  Events: `:deployed`, `:rolled_back`, `:rejected`, `:failed`, `:lockout`, `:locked`, and from
-  `Hotcode.Cluster.Members`: `:cluster_diverged`, `:cluster_converged`, `:cluster_node_down`,
-  and in converge mode `:cluster_converge_attempt`, `:cluster_converge_failed`,
-  `:cluster_cannot_converge`, and in auto mode `:cluster_auto_rollback`,
-  `:cluster_auto_rollback_failed`; from `Hotcode.Spread` (spread mode): `:spread_canary_passed`,
-  `:spread_promoted`, `:spread_infected`, `:spread_failed`, `:spread_halted`, `:spread_done`,
-  `:spread_promote_signed`, `:spread_resumed`, `:spread_resume_signed`, `:spread_pushed` (and
-  `:cluster_auto_rollback` with `via: :spread_halt` for the undo of
-  a halted release).
+  Events:
+
+    * deploys: `:deployed`, `:rolled_back`, `:rejected`, `:failed`, `:rollback_requested`,
+      `:deploy_crashed`, `:app_restore_degraded`
+    * the node: `:lockout`, `:node_locked`, `:persist_failed`, `:superseded` (stored patches the
+      release already contains)
+    * `Hotcode.Cluster.Members`: `:cluster_diverged`, `:cluster_converged`, `:cluster_node_down`,
+      `:cluster_converge_attempt`, `:cluster_converge_failed`, `:cluster_cannot_converge`,
+      `:cluster_auto_rollback` (with `via: :spread_halt` for the undo of a halted release),
+      `:cluster_auto_rollback_failed`
+    * `Hotcode.Spread`: `:spread_canary_passed`, `:spread_promoted`, `:spread_infected`,
+      `:spread_failed`, `:spread_halted`, `:spread_done`, `:spread_promote_signed`,
+      `:spread_resumed`, `:spread_resume_signed`, `:spread_pushed`
   """
 
   require Logger

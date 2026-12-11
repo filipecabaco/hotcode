@@ -1,30 +1,28 @@
 # Containers and Kubernetes
 
-In a container, the image is the release. Every node the scheduler starts (a scale-up, a pod
-rescheduled after a node drain, a crash, a rolling restart) boots the image's code, not the code
-its peers were hot-patched to since. Disks are often ephemeral, the endpoint has to be reachable
-from where you deploy, and GitOps tools see image tags, never loaded code.
+Every node a scheduler starts (a scale-up, a rescheduled pod, a crash, a rolling restart) boots the
+image's code, without the hot patches its peers received since. Disks are often ephemeral, the
+endpoint has to be reachable from where you deploy, and GitOps tools see image tags, never loaded
+code. That changes how you run hot upgrades:
 
-None of that stops hot upgrades. It changes how you run them:
-
-1. **Hot patch now, bake soon.** A hot deploy fixes the running pods in seconds, without dropping
+1. **Hot patch first, bake soon.** A hot deploy fixes the running pods in seconds, without dropping
    a connection. The next image, built from the same tree, makes the fix permanent.
 2. **Clustered pods catch each other up.** A pod that boots the image pulls the signed patches it
    lacks from a peer, and is not Ready until it runs what its peers run.
 3. **Deploy through a tunnel, never through a public port.** The endpoint stays on each pod's
-   loopback; the commands reach one pod through `kubectl port-forward`, and that pod rolls the
+   loopback. The commands reach one pod through `kubectl port-forward`, and that pod rolls the
    patch over its cluster.
 
 This guide assumes the pods form an Erlang cluster (`dns_cluster`, libcluster). For containers
 that are not clustered (ECS tasks behind a load balancer, independent machines), see the fleet
-commands in [Deploying from CI](ci.md) and the container section of [Operations](operations.md).
-The example [`examples/k8s`](../../examples/k8s/README.md) runs everything below on a local
-Kubernetes, with a dashboard that shows it happening.
+commands in [Deploying from CI](ci.md) and [Ephemeral disks and immutable
+images](operations.md#ephemeral-disks-and-immutable-images). The example [`examples/k8s`](../../examples/k8s/README.md) runs most of this on a local
+Kubernetes, with a dashboard.
 
 ## Start from the generator
 
 ```
-mix hotcode.gen.k8s --name web --namespace shop --image web:1
+mix hotcode.gen.k8s --name web --namespace shop --image web:1    # HTTP/3 or other UDP: --udp-port 4433
 ```
 
 writes `k8s/hotcode.yaml` (a StatefulSet, a headless Service for clustering, a Service for
@@ -109,14 +107,14 @@ livenessProbe:  {httpGet: {path: /healthz, port: http}, periodSeconds: 10, failu
 `/healthz` touches no process, so the milliseconds a deploy suspends processes never trip
 liveness. `/readyz` is `Hotcode.ready?/0` (`Hotcode.Readiness`):
 
-- for `settle_ms` after boot (`config :hotcode, readiness: [settle_ms: 15_000]`), not ready:
-  peers connect one by one, and the one that is ahead may not be known yet;
+- for `settle_ms` after boot (`config :hotcode, readiness: [settle_ms: 15_000]`, the default), not
+  ready: peers connect one by one, and the one that is ahead may not be known yet;
 - then not ready while this pod is behind its cluster's head release; ready once it caught up,
   or when there is no peer, or a fork that an operator must resolve;
 - once ready, ready for good: what a peer does later never takes a serving pod out of its
   Service;
-- with convergence in `:report` (the default) or `:off`, always ready: nothing would catch the
-  pod up, so waiting would be waiting forever.
+- with convergence in `:report` (the default) or `:off`, always ready: nothing would ever catch the
+  pod up.
 
 The 503 says why (`not ready: settling`, `not ready: behind`). A pod whose pull fails (the
 envelope expired, no peer kept one) stays not ready and the audit log says why
@@ -134,16 +132,16 @@ config :hotcode,
   settle: 2_000
 ```
 
-A check that only asks whether the database answers passes for most regressions. Check what a
+A check that only asks whether the database answers misses most regressions. Check what a
 user would notice since this pod was upgraded: error rates, failed requests, client-reported
 errors. The example's `Demo.Health` records its clients' error count on each deploy (from the
-`[:hotcode, :deploy]` telemetry event) and fails if it grew: a release that breaks clients is
-caught on the first pod or two, and rolled back by Hotcode before any other pod runs it.
+`[:hotcode, :deploy]` telemetry event) and fails if it grew, so a release that breaks clients is
+stopped on the first pod or two and rolled back.
 
 ## Bake, and tell the image what it contains
 
-Hot patches are a fast path, not a replacement for images. Merge the change, build the image from
-that tree, and roll it out as usual (CI should do this after every hot deploy):
+Hot patches do not replace images. Merge the change, build the image from that tree, and roll it
+out as usual (CI should do this after every hot deploy):
 
 - A pod booting the new image replays its stored patches as no-ops, or, when the image moved past
   several of them, drops them as `superseded` (at info level, audit `superseded`) instead of

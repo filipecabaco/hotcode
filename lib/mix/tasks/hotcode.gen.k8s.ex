@@ -2,7 +2,7 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
   @shortdoc "Generates Kubernetes manifests and release settings for hot upgrades"
   @moduledoc """
       mix hotcode.gen.k8s [--name NAME] [--namespace NS] [--image IMAGE] [--http-port 4000]
-                          [--replicas 3] [--out k8s] [--force]
+                          [--udp-port 4433] [--replicas 3] [--out k8s] [--force]
 
   Writes:
 
@@ -16,8 +16,14 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
   Everything follows the guide "Containers and Kubernetes"; adapt the resources,
   the image and anything app-specific (database, ingress) to your app.
 
+  `--force` overwrites both files; without it an existing `hotcode.yaml` is an error.
+
   Defaults: `--name` is the Mix app name (`_` becomes `-`), `--namespace` the name,
   `--image NAME:REPLACE-ME`.
+
+  `--udp-port` (may be repeated) opens a UDP port on the pod, the Service and the NetworkPolicy:
+  HTTP/3, DNS, or any other UDP protocol the app serves. A port without a protocol is TCP in all
+  three, so without it no datagram arrives.
   """
   use Mix.Task
 
@@ -32,6 +38,7 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
           namespace: :string,
           image: :string,
           http_port: :integer,
+          udp_port: :keep,
           replicas: :integer,
           out: :string,
           force: :boolean
@@ -47,8 +54,9 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
       name: name,
       ns: opts[:namespace] || name,
       image: opts[:image] || "#{name}:REPLACE-ME",
-      http: opts[:http_port] || 4000,
-      replicas: opts[:replicas] || 3,
+      http: Keyword.get(opts, :http_port, 4000),
+      udp: opts |> Keyword.get_values(:udp_port) |> Enum.map(&udp_port!/1),
+      replicas: Keyword.get(opts, :replicas, 3),
       dist: @dist_port
     }
 
@@ -68,6 +76,15 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
 
     Mix.shell().info(next_steps(a))
   end
+
+  defp udp_port!(text) do
+    case Integer.parse(text) do
+      {port, ""} when port in 1..65_535 -> port
+      _ -> Mix.raise("--udp-port expects a port number, got: #{text}")
+    end
+  end
+
+  defp udp_ports(a, fun, join), do: Enum.map_join(a.udp, "", &(join <> fun.(&1)))
 
   defp write!(path, content, force?) do
     if File.exists?(path) and !force?,
@@ -183,7 +200,7 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
       ingress:
         - from: [{podSelector: {matchLabels: {app: #{a.name}}}}]
           ports: [{port: 4369}, {port: #{a.dist}}]
-        - ports: [{port: #{a.http}}]
+        - ports: [{port: #{a.http}}#{udp_ports(a, &"{port: #{&1}, protocol: UDP}", ", ")}]
     ---
     # Clustering: one A record per pod. publishNotReadyAddresses: a new pod joins the cluster
     # (and pulls its peers' patches) BEFORE it is Ready.
@@ -201,7 +218,7 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
     metadata: {name: #{a.name}, namespace: #{a.ns}}
     spec:
       selector: {app: #{a.name}}
-      ports: [{name: http, port: #{a.http}, targetPort: #{a.http}}]
+      ports: [{name: http, port: #{a.http}, targetPort: #{a.http}}#{udp_ports(a, &"{name: udp-#{&1}, port: #{&1}, targetPort: #{&1}, protocol: UDP}", ", ")}]
     ---
     apiVersion: policy/v1
     kind: PodDisruptionBudget
@@ -240,7 +257,7 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
               ports:
                 - {name: http, containerPort: #{a.http}}
                 - {name: epmd, containerPort: 4369}
-                - {name: dist, containerPort: #{a.dist}}
+                - {name: dist, containerPort: #{a.dist}}#{udp_ports(a, &"{name: udp-#{&1}, containerPort: #{&1}, protocol: UDP}", "\n            - ")}
               env:
                 - name: POD_IP
                   valueFrom: {fieldRef: {fieldPath: status.podIP}}

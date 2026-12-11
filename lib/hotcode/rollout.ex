@@ -4,8 +4,8 @@ defmodule Hotcode.Rollout do
   (`Hotcode.Health`), and undoing the nodes already done if a later one fails.
 
   Distribution (`:erpc`) is the transport between nodes, so the Erlang cookie is
-  the trust boundary inside the cluster. Authenticity of an upload is checked at
-  the edge (`Hotcode.Server`).
+  the trust boundary inside the cluster for who may call a node. The patch itself is
+  verified by every node's own loader (`Hotcode.Trust`).
 
   Every node is asked for a preflight (`Hotcode.Loader.preflight_binary/1`: the signature
   threshold, audience, expiry, replay counter, base code, `requires`, module policy, analyzer

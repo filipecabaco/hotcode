@@ -4,11 +4,11 @@
 
 * The patch is compiled by the build's OTP and Elixir and loaded by the node's. Pin the release's
   exact pair everywhere: `mise.toml` or `.tool-versions`, the Dockerfile `ARG`s, and the CI setup
-  step (`otp-version: "28.5.0.5"`, not `"28"`). What the plan enforces is the OTP major
-  (`:otp_mismatch`, block) and the Elixir version (`:elixir_mismatch`, warn); the exact pin is
-  for beams that are byte-for-byte what the release has. The `docker/Dockerfile` in Hotcode's
-  repository takes `ELIXIR=1.20 OTP=29` style arguments (major.minor and major): for a minor
-  OTP pin, build the builder image from the release's own Dockerfile instead.
+  step (`otp-version: "28.5.0.5"`, not `"28"`). The plan only checks the OTP major
+  (`:otp_mismatch`, block) and the Elixir minor (`:elixir_mismatch`, warn). The exact pin makes
+  the beams byte-for-byte what the release has. `docker/Dockerfile` in Hotcode's repository takes
+  `ELIXIR=1.20 OTP=29` style arguments: to pin a minor OTP version, build the builder image from
+  the release's own Dockerfile instead.
 * Build patches with the release's `MIX_ENV`, the same `mix.lock`, the same `config/*.exs`, and
   ideally in the same path as the release (`/app`). The simplest way: run the build inside the
   builder stage of the release's own Dockerfile (`docker build --target build ...`).
@@ -40,7 +40,7 @@ Every `mix hotcode.*` and `hotcode` command:
 | 2 | usage: bad flag, missing or unreadable key or file | nothing |
 | 3 | node unreachable (network, TLS, cookie, epmd, 502/503/504) | nothing; safe to retry |
 | 4 | refused (signatures, audience, expiry, replay, base, requires, major bump, preflight) | nothing ran |
-| 5 | a roll started and failed, or the request timed out (outcome unknown); `hotcode wait`: halted | rolled back where possible; read `rolled_back`, `needs_attention` |
+| 5 | a roll started and failed, or the request timed out or lost its connection (outcome unknown); `hotcode wait`: halted | rolled back where possible; read `rolled_back`, `needs_attention` |
 | 6 | `hotcode wait` only: time ran out, the spread is still going | as reported |
 
 `mix hotcode.check` exits 0, or 16 when a rule found something (Credo's codes).
@@ -77,9 +77,9 @@ Pin the image by version tag or digest: it runs in jobs that hold the key.
 where deliberate loops in test helpers fail the job). A directory argument (`lib/`) narrows it.
 Plain `mix credo lib/` reads **zero files** and reports "no issues": use `"lib/**/*.ex"` there.
 
-Add a "needs a release" gate: if the diff touches `lib/*/application.ex`, `config/`, `priv/`,
-`assets/`, `rel/`, `mix.lock` (NIF or `.app` changes), the Dockerfile or the toolchain pins, the
-change goes out as a normal release, not a hot deploy.
+Add a "needs a release" gate: a diff that touches `lib/*/application.ex`, `config/`, `priv/`,
+`assets/`, `rel/`, `mix.lock` (NIF or `.app` changes), the Dockerfile or the toolchain pins goes
+out as a normal release.
 
 ## GitHub Actions: one signer
 
@@ -180,7 +180,8 @@ esac
 ```
 
 `targets.txt`: one `https://host:4747` per line, then optional `key=value` metadata and
-`health=URL` (`#` comments). `--targets-cmd CMD` reads the list from a command, `--target URL` adds one.
+`health=URL` (`#` comments). `k8s://`, `ssh://` and `cmd:` targets are not accepted here.
+`--targets-cmd CMD` reads the list from a command, `--target URL` adds one.
 A rerun skips nodes already on the release. On a halt the nodes it changed are rolled back with a
 rollback signed by the same keys; with `threshold: 2` prepare one in advance
 (`mix hotcode.rollback https://node-1:4747 --key a.key --out rb.hcp`, `hotcode sign rb.hcp`) and
@@ -198,21 +199,23 @@ manifest.json --out patch.hcp` later (`docs/guides/ci.md#building-without-reachi
 ## A large cluster: canaries, then wait
 
 ```bash
-mix hotcode.build "$TARGET" --out r.hcp --version "$GITHUB_SHA" --ttl-minutes 240 \
+mix hotcode.build "$TARGET" --key env:HOTCODE_KEY --out r.hcp --version "$GITHUB_SHA" --ttl-minutes 240 \
   --rollout-canary 2 --rollout-soak 10m --rollout-success 0.99 \
   --rollout-max-unavailable 10% --rollout-halt-failures 3 --auto-rollback-after 15m --json
 hotcode sign r.hcp --key env:HOTCODE_KEY --yes --json
-hotcode push r.hcp "$TARGET" --canary 2 --json
-hotcode wait "$TARGET" --timeout 180m --interval 15s --json    # 0 done, 5 halted, 6 still going
+hotcode push r.hcp "$TARGET" --key env:HOTCODE_KEY --canary 2 --json
+hotcode wait "$TARGET" --key env:HOTCODE_KEY --timeout 180m --interval 15s --json    # 0 done, 5 halted, 6 still going
 ```
+
+In `:spread` mode a halted release is undone only if it was built with `--auto-rollback-after`.
 
 ## Argo CD
 
 A hot deploy is an action, not a state. Run it as a `PostSync` hook `Job` with `backoffLimit: 0`
 (never retry automatically), from a builder image that already has the app compiled (so the key is
-not present while dependencies compile), the key from a Kubernetes Secret as an env var, and the
-node's CA mounted for `--cacert`. Argo CD must not compile code. The manifests in Hotcode's
-`docs/guides/ci.md` were written from the documentation of those systems and not run on them.
+not present while dependencies compile), with the key from a Kubernetes Secret as an env var and
+the node's CA mounted for `--cacert`. Argo CD must not compile code. The manifests in Hotcode's
+`docs/guides/ci.md` have not been run on those systems.
 
 ## Kubernetes: the deploy job
 
@@ -223,7 +226,7 @@ paths as the image the pods run), with a kubeconfig or service account bound to 
 ```
 MIX_ENV=prod mix hotcode.deploy k8s://NS/statefulset/APP --key env:HOTCODE_KEY --json
 # 0 deployed (the workload is annotated with the release), 3 the tunnel did not open,
-# 4 refused (nothing ran), 5 the roll failed and was rolled back
+# 4 refused (nothing ran), 5 the roll failed: read rolled_back and needs_attention
 ```
 
 After a successful hot deploy, the same pipeline (or the next merge) builds the next image from

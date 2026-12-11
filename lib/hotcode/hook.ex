@@ -20,8 +20,9 @@ defmodule Hotcode.Hook do
       config :hotcode, hooks: [MyApp.HotHooks]
 
   `before_deploy/1` may veto a deploy by returning `{:error, reason}`; one that raises, throws
-  or exits vetoes it too (`{:vetoed_by_hook, mod, message}`). Hooks run on every node, inside
-  the loader process, so keep them quick.
+  or exits vetoes it too (`{:vetoed_by_hook, mod, message}`). It runs once in the preflight of a
+  roll and again in the deploy, and a preflight may not be followed by a deploy. Hooks run on
+  every node, inside the loader process, so keep them quick.
   """
 
   @callback before_deploy(plan :: map()) :: :ok | {:error, term()}

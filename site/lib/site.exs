@@ -51,6 +51,7 @@ defmodule Site.Build do
       label: "Replacing processes",
       group: "How it works"
     },
+    %{slug: "udp", src: "docs/guides/udp.md", label: "UDP and HTTP/3", group: "How it works"},
     %{slug: "limits", src: "docs/guides/limits.md", label: "Limits", group: "How it works"},
     %{
       slug: "clusters",
@@ -137,7 +138,7 @@ defmodule Site.Build do
       src: "CHANGELOG.md",
       label: "Changelog",
       group: "Reference",
-      desc: "what changed, release by release"
+      desc: "what each release contains"
     }
   ]
 

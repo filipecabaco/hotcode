@@ -438,6 +438,24 @@ defmodule Hotcode.AppSwapTest do
       assert {:ok, %{persisted: true}} = deploy(:v1)
     end
 
+    test "undoing a deploy that was not stored leaves the patches that were" do
+      store = Path.join(System.tmp_dir!(), "hc_keep_#{System.unique_integer([:positive])}")
+      Application.put_env(:hotcode, :store_dir, store)
+
+      on_exit(fn ->
+        File.rm_rf(store)
+        Application.delete_env(:hotcode, :store_dir)
+      end)
+
+      assert {:ok, %{persisted: true}} = deploy(:v1)
+      stored = File.ls!(store)
+
+      assert {:error, {:app_restart_failed, :hc_app, _}} =
+               deploy(:combo, restart_apps: [:hc_app], store: false)
+
+      assert File.ls!(store) == stored
+    end
+
     test "a crash right after the code swap restores the old code instead of leaving a half-deploy" do
       assert {:ok, _} = deploy(:crash1)
       before = Demo.Boom.module_info(:md5)

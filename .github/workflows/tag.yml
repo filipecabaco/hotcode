@@ -1,0 +1,74 @@
+name: Tag
+
+# Merging a PR releases it, by its title: feat/ is a minor version, fix/ a patch, chore/ nothing.
+# This sets the version, commits that to main, pushes the tag and starts release.yml. A PR that
+# already raised @version in mix.exs is released as that version.
+#
+# It looks at every PR merged since the last tag, so a run that failed or was skipped is made up
+# for by the next one.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the version commit and the tag
+      pull-requests: read # the titles
+      actions: write # a tag pushed with this token starts no workflow: release.yml is dispatched
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: "28"
+          elixir-version: "1.19"
+          version-type: loose
+      # bash spelled out turns pipefail on: a failed API call must not read as "nothing to release"
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(git tag --list 'v*' --merged HEAD --sort=-v:refname | head -1)
+          # before the first tag, only the commit that was pushed
+          if [ -n "$last" ]; then
+            commits=$(git rev-list "$last..HEAD")
+          else
+            commits=$GITHUB_SHA
+          fi
+
+          # GitHub can take a few seconds to link a new commit to its PR
+          sleep 15
+          for sha in $commits; do
+            gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" \
+              --jq '.[] | select(.merged_at and .base.ref == "main") | "\(.title) (#\(.number))"'
+          done | sort -u > "$RUNNER_TEMP/titles"
+          cat "$RUNNER_TEMP/titles"
+
+          version=$(elixir scripts/next_release.exs "${last#v}" "$RUNNER_TEMP/titles")
+          if [ -z "$version" ]; then
+            echo "nothing to release"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet; then
+            git commit -am "Release $version"
+            git push origin HEAD:main
+            # nor does this push start the workflow that publishes the changelog on the site
+            gh workflow run pages.yml --ref main
+          fi
+          git tag "v$version"
+          git push origin "v$version"
+          gh workflow run release.yml --ref "v$version"

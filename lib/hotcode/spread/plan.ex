@@ -87,8 +87,7 @@ defmodule Hotcode.Spread.Plan do
 
   @doc """
   The group of a row under `policy`: the value of its metadata key `group_by` (`nil` for a node
-  without that key: those nodes form one group), or `:cluster` when the policy groups nothing
-  (also a policy normalized by a build that had no `group_by`: it does not crash the tick).
+  without that key: those nodes form one group), or `:cluster` when the policy groups nothing.
   """
   def group_of(row, policy) do
     case Map.get(policy, :group_by) do
@@ -313,6 +312,7 @@ defmodule Hotcode.Spread.Plan do
     * `{:canary_passed, ratio}` / `{:halt, {:canary_failed, ratio}}`: the soak's verdict
     * `:promote`: enough canaries passed (and the signed promote, when the policy asks for one)
     * `{:pull, sources, slot}`: pull the release from one of `sources`, in a slot of `slot`
+    * `{:push, target, slot}`: push the release to `target`, which asked for it
     * `{:wait, why}`: pending, and not now (`:not_promoted`, `:group_order`, `:cap`, ...)
     * `{:undo, plan}`: this node coordinates the signed undo of a halted release
     * `:done`: every reachable node runs it (or failed)

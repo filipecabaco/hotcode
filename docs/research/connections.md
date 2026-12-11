@@ -1,5 +1,7 @@
 # Holding connections while deploying a new version (Elixir/Erlang)
 
+Research done before Hotcode was built. Its recommendation is not a description of what Hotcode does.
+
 Legend: **[V]** verified from a fetched source (URL in Sources); **[I]** inference or general knowledge, not verified here.
 
 ## Comparison
@@ -49,7 +51,7 @@ A socket cannot survive a VM restart **[V/I]**: the socket is closed when its ow
 
 ## Recommendation
 
-Simplest approach that keeps connections open: **hot code upgrade of the running BEAM for code-only changes** (e.g. FlyDeploy-style: load changed modules, suspend/`code_change`/resume, no supervision-tree change), with **drain + client reconnect as the fallback** for anything else (deps, supervision tree, ERTS, schema). Every deployment pipeline needs the fallback anyway, so build it first: Ranch/Thousand Island `suspend`, Phoenix `drainer`, client backoff, resumable state; add hot loading only where connection state is expensive to rebuild.
+Simplest approach that keeps connections open: **hot code upgrade of the running BEAM for code-only changes** (e.g. FlyDeploy-style: load changed modules, suspend/`code_change`/resume, no supervision-tree change), with **drain + client reconnect as the fallback** for anything else (deps, supervision tree, ERTS, schema). Every pipeline needs the fallback, so build it first: Ranch/Thousand Island `suspend`, Phoenix `drainer`, client backoff, resumable state; add hot loading only where connection state is expensive to rebuild.
 
 Limits: processes still on old code after a second reload are killed on the third load **[V]**; state shape changes need `code_change` **[V/I]**; hot upgrades are hard to test and do not survive VM restart unless re-applied **[V]**; no technique keeps a socket open across a VM or node restart.
 

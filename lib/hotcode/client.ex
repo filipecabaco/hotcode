@@ -119,12 +119,10 @@ defmodule Hotcode.Client do
   def deploy(%{transport: :node} = c, envelope, opts),
     do:
       c
-      |> rpc(
-        Hotcode.Rollout,
-        :deploy_cluster,
-        [envelope, Keyword.take(opts, [:scope, :canary, :canary_match, :wait_for_old_code])],
-        @roll_ms
-      )
+      |> roll_rpc(:deploy_cluster, [
+        envelope,
+        Keyword.take(opts, [:scope, :canary, :canary_match, :wait_for_old_code])
+      ])
       |> unwrap()
 
   @doc "The spread of a release as the node sees the cluster (`Hotcode.Spread.status/0`)."
@@ -150,14 +148,7 @@ defmodule Hotcode.Client do
     do: http(c, :post, "/rollback" <> query(opts), envelope, @roll_ms)
 
   def rollback(%{transport: :node} = c, envelope, opts),
-    do:
-      rpc(
-        c,
-        Hotcode.Rollout,
-        :rollback_cluster,
-        [envelope, Keyword.take(opts, [:scope])],
-        @roll_ms
-      )
+    do: roll_rpc(c, :rollback_cluster, [envelope, Keyword.take(opts, [:scope])])
 
   # `?scope=local`, `?scope=canary&canary=N&canary_match[KEY][]=VALUE`, and `wait_for_old_code=MS` with any
   # of them. The query is part of what the request signs.
@@ -187,6 +178,13 @@ defmodule Hotcode.Client do
   # `{:error, {:request_failed, _}}`, as over HTTP, so the CLI can tell it from a refusal.
   defp unwrap({:ok, remote}), do: remote
   defp unwrap({:error, _} = error), do: error
+
+  # connects first, so that losing the node during the call is not taken for never reaching it
+  defp roll_rpc(%{target: node} = c, fun, args) do
+    if Node.connect(node) == true,
+      do: c |> rpc(Hotcode.Rollout, fun, args, @roll_ms) |> lost(),
+      else: {:error, {:request_failed, :noconnection}}
+  end
 
   defp rpc(c, mod, fun, args, timeout \\ @call_ms)
 
@@ -220,9 +218,33 @@ defmodule Hotcode.Client do
         {~c"x-hotcode-body-sha256", String.to_charlist(sha)}
       ]
 
-      send_signed(c, {method, path, body, headers}, {timeout, max_body}, profile)
+      result = send_signed(c, {method, path, body, headers}, {timeout, max_body}, profile)
+      if roll?(path), do: lost(result), else: result
     end
   end
+
+  defp roll?("/deploy" <> _), do: true
+  defp roll?("/rollback" <> _), do: true
+  defp roll?(_path), do: false
+
+  # The request for a deploy or a rollback went out and no answer came back: the roll may have
+  # happened. `{:connection_lost, _}` keeps that apart from a node that was never reached.
+  defp lost({:error, {:request_failed, reason}} = error) do
+    if not_sent?(reason) or reason == :timeout,
+      do: error,
+      else: {:error, {:request_failed, {:connection_lost, reason}}}
+  end
+
+  # a gateway that gave up waiting for the node
+  defp lost({:error, {status, _} = answer}) when status in [502, 504],
+    do: {:error, {:request_failed, {:connection_lost, answer}}}
+
+  defp lost(result), do: result
+
+  defp not_sent?({:failed_connect, _}), do: true
+  # there is no Hotcode on that node
+  defp not_sent?({:remote_exception, :undef}), do: true
+  defp not_sent?(_reason), do: false
 
   @doc false
   # Our own `:httpc` profile, so that its options never change the application's default one:

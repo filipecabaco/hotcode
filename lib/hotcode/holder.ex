@@ -24,11 +24,17 @@ defmodule Hotcode.Holder do
 
   use GenServer
   require Logger
+  alias Hotcode.Handoff.Socket
 
   @default_ttl 30_000
-  @data_tags [:tcp, :tcp_closed, :tcp_error, :tcp_passive, :udp, :udp_passive]
+  @data_tags Socket.tags()
 
   def start_link(_), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+
+  @doc false
+  # Lends the caller the held UDP socket bound to `address` (what `:inet.sockname/1` says), see
+  # `Hotcode.UDP.open/2`. It stays the holder's until the handoff completes.
+  def claim(address), do: GenServer.call(__MODULE__, {:claim, address})
 
   @doc false
   def deposit(key, state, sockets, ttl \\ @default_ttl),
@@ -37,7 +43,7 @@ defmodule Hotcode.Holder do
   @doc "The stored state, without releasing the sockets."
   def state(key), do: GenServer.call(__MODULE__, {:state, key})
 
-  @doc "The sockets held under `key` (ports), without releasing them. `[]` for an unknown key."
+  @doc "The sockets held under `key`, without releasing them. `[]` for an unknown key."
   def sockets(key), do: GenServer.call(__MODULE__, {:sockets, key})
 
   @doc "Gives the sockets to `pid`, replays buffered messages, restores their `active` mode, forgets the entry."
@@ -49,13 +55,13 @@ defmodule Hotcode.Holder do
   @doc false
   def remaining(key), do: GenServer.call(__MODULE__, {:remaining, key})
 
-  @doc "Forgets an entry and closes its sockets."
+  @doc "Forgets an entry and closes its sockets (one lent by `Hotcode.UDP.open/2` stays with its borrower)."
   def drop(key), do: GenServer.call(__MODULE__, {:drop, key})
 
   def keys, do: GenServer.call(__MODULE__, :keys)
 
   @impl true
-  def init(:ok), do: {:ok, %{entries: %{}, inbox: %{}}}
+  def init(:ok), do: {:ok, %{entries: %{}, inbox: %{}, loans: %{}}}
 
   @impl true
   def handle_call({:deposit, key, state, sockets, ttl}, _, st) do
@@ -86,7 +92,8 @@ defmodule Hotcode.Holder do
       {entry, entries} ->
         Process.cancel_timer(entry.timer)
         {result, inbox} = hand_over(entry.sockets, pid, st.inbox)
-        {:reply, result, %{st | entries: entries, inbox: inbox}}
+        loans = settle(st.loans, entry.sockets, pid)
+        {:reply, result, %{st | entries: entries, inbox: inbox, loans: loans}}
     end
   end
 
@@ -116,8 +123,14 @@ defmodule Hotcode.Holder do
 
       {entry, entries} ->
         Process.cancel_timer(entry.timer)
-        close(entry.sockets)
-        {:reply, :ok, %{st | entries: entries, inbox: forget(st.inbox, entry.sockets)}}
+        {:reply, :ok, release(entry.sockets, %{st | entries: entries})}
+    end
+  end
+
+  def handle_call({:claim, address}, {pid, _}, st) do
+    case bound_to(address, st) do
+      nil -> {:reply, :error, st}
+      socket -> {:reply, {:ok, socket}, put_in(st.loans[socket], pid)}
     end
   end
 
@@ -134,17 +147,16 @@ defmodule Hotcode.Holder do
           "hotcode: handoff #{inspect(key)} expired, closing #{length(entry.sockets)} socket(s)"
         )
 
-        close(entry.sockets)
-        {:noreply, %{st | entries: entries, inbox: forget(st.inbox, entry.sockets)}}
+        {:noreply, release(entry.sockets, %{st | entries: entries})}
     end
   end
 
   # Data that reaches a held socket (messages forwarded by controlling_process, or
-  # arriving in the gap before the entry is deposited) is buffered per socket.
+  # arriving in the gap before the entry is deposited) is buffered per socket, newest first.
   def handle_info(msg, st)
       when is_tuple(msg) and tuple_size(msg) >= 2 and elem(msg, 0) in @data_tags do
     port = elem(msg, 1)
-    {:noreply, update_in(st.inbox[port], &((&1 || []) ++ [msg]))}
+    {:noreply, update_in(st.inbox[port], &[msg | &1 || []])}
   end
 
   def handle_info(_other, st), do: {:noreply, st}
@@ -154,36 +166,53 @@ defmodule Hotcode.Holder do
 
   defp hand_over([], _pid, inbox), do: {:ok, inbox}
 
-  defp hand_over([{port, active} | rest] = pending, pid, inbox) do
-    case control(port, pid) do
+  defp hand_over([{socket, active} | rest] = pending, pid, inbox) do
+    case Socket.transfer(socket, pid) do
       :ok ->
-        {msgs, inbox} = Map.pop(inbox, port, [])
-        Enum.each(msgs, &send(pid, &1))
-        :inet.setopts(port, active: active)
+        {msgs, inbox} = Map.pop(inbox, socket, [])
+        msgs |> Enum.reverse() |> Enum.each(&send(pid, &1))
+        :inet.setopts(socket, active: active)
         hand_over(rest, pid, inbox)
 
       {:error, reason} ->
         # the sockets not yet given away must not outlive the failed handoff
-        close(pending)
-        {{:error, {:socket, port, reason}}, forget(inbox, pending)}
+        Enum.each(pending, fn {s, _} -> Socket.close(s) end)
+        {{:error, {:socket, socket, reason}}, forget(inbox, pending)}
     end
   end
 
-  defp control(port, pid) do
-    case Port.info(port, :name) do
-      {:name, ~c"udp_inet"} -> :gen_udp.controlling_process(port, pid)
-      _ -> :gen_tcp.controlling_process(port, pid)
-    end
+  # The handoff will not be completed. A process that was lent one of the sockets has it in its
+  # state: it is given the socket for good. The others are closed.
+  defp release(sockets, st) do
+    Enum.reduce(sockets, st, fn {socket, _} = held, st ->
+      case st.loans do
+        %{^socket => pid} ->
+          {_, inbox} = hand_over([held], pid, st.inbox)
+          %{st | inbox: inbox, loans: Map.delete(st.loans, socket)}
+
+        _ ->
+          Socket.close(socket)
+          %{st | inbox: forget(st.inbox, [held])}
+      end
+    end)
   end
 
-  defp close(sockets), do: Enum.each(sockets, fn {port, _} -> catch_close(port) end)
+  # `pid` has the sockets it is due, and any it was lent in their place is no longer in its state
+  defp settle(loans, sockets, pid) do
+    loans = Map.drop(loans, Enum.map(sockets, &elem(&1, 0)))
+    for {socket, borrower} <- loans, borrower != pid, into: %{}, do: {socket, borrower}
+  end
 
-  defp catch_close(port) do
-    case Port.info(port, :name) do
-      {:name, ~c"udp_inet"} -> :gen_udp.close(port)
-      _ -> :gen_tcp.close(port)
-    end
-  catch
-    _, _ -> :ok
+  # A socket bound to `address`. Several may be (a `reuseport` pool): one nobody has yet, so
+  # that each replacement of the pool gets its own.
+  defp bound_to(address, st) do
+    all =
+      for {_key, entry} <- st.entries,
+          {socket, _} <- entry.sockets,
+          Socket.udp?(socket),
+          Socket.sockname(socket) == {:ok, address},
+          do: socket
+
+    Enum.find(all, List.first(all), &(not Map.has_key?(st.loans, &1)))
   end
 end

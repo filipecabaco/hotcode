@@ -72,12 +72,20 @@ defmodule Hotcode.Swap do
   should tolerate the gap with a short bounded retry of idempotent requests (see the
   restart-free guide).
 
+  ## UDP servers
+
+  A UDP server on a fixed port opens it with `Hotcode.UDP.open/2`: the old socket is still bound
+  while the new `init/1` runs. Without it that `init/1` fails with `:eaddrinuse`; the child is
+  then started once more, with a new socket and a fresh state, and the result is
+  `{:error, {:restarted_fresh, _}}`.
+
   Result: `{:ok, new_pid}` or `{:error, reason}`. On `{:error, {:unsafe_state, _}}`
   nothing was touched, and `terminate_child` has not run.
   """
 
   require Logger
   alias Hotcode.{Handoff, Holder}
+  alias Hotcode.Handoff.Socket
 
   # Set in the old process's dictionary, so it dies with it: no table to clean up, no lookup,
   # and nothing a crashed swap can leave behind for another process.
@@ -157,10 +165,40 @@ defmodule Hotcode.Swap do
          {:ok, new} <- start(sup, id) do
       finish(sup, id, new, key, targets, pending)
     else
+      {:error, {:restart_failed, reason} = why} ->
+        not_started(sup, id, key, pending, Socket.address_in_use?(reason), why)
+
       {:error, reason} ->
         give_back(Process.alive?(old), old, key, targets)
         {:error, reason}
     end
+  end
+
+  # The socket in the holder has the address the new init/1 wants to bind (a UDP server on a
+  # fixed port). A server with a new socket and a fresh state is better than none.
+  defp not_started(sup, id, key, pending, true = _address_in_use?, why) do
+    Holder.drop(key)
+
+    case start(sup, id) do
+      {:ok, new} ->
+        Logger.error(
+          "hotcode: swap of #{inspect(id)} under #{inspect(sup)}: the new process could not bind an address " <>
+            "the old one's socket still held, so it was started again with a fresh state and a new socket. " <>
+            "Open it with Hotcode.UDP.open/2 to keep both."
+        )
+
+        Enum.each(pending, &send(new, &1))
+        {:error, {:restarted_fresh, why}}
+
+      error ->
+        error
+    end
+  end
+
+  # terminated, and the new one did not start: nothing can take the state any more
+  defp not_started(_sup, _id, key, _pending, false = _address_in_use?, why) do
+    Holder.drop(key)
+    {:error, why}
   end
 
   # the old process is still there (it was not terminated, or was not restarted): it gets
@@ -172,7 +210,7 @@ defmodule Hotcode.Swap do
   end
 
   # terminated, and the new one did not start: nothing can take the state any more
-  defp give_back(false = _alive?, _old, key, _targets), do: Hotcode.Holder.drop(key)
+  defp give_back(false = _alive?, _old, key, _targets), do: Holder.drop(key)
 
   defp finish(sup, id, new, key, targets, pending) do
     :sys.suspend(new, 5_000)
@@ -193,7 +231,7 @@ defmodule Hotcode.Swap do
 
   # Held sockets that are gone: closed while the old process terminated, by its terminate/2.
   defp closed_in_terminate(key),
-    do: key |> Holder.sockets() |> Enum.filter(&(Port.info(&1) == nil))
+    do: key |> Holder.sockets() |> Enum.reject(&Socket.open?/1)
 
   defp closed_error(sup, id, key, closed) do
     Logger.error(

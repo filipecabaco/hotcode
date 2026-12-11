@@ -35,20 +35,25 @@ defmodule Mix.Tasks.Hotcode.Build do
   signed statement: on a cluster running `convergence: [mode: :auto]`, if a reachable node has not
   caught up with this release that long after it was applied (and its pulls have failed), the
   release is undone on every node that has it. `--auto-rollback-attempts N` lets the undo start
-  once the lagging nodes have made N failed catch-up attempts. Co-signers see it as an
+  once the lagging nodes have made N (1 to 100) failed catch-up attempts. Co-signers see it as an
   `AUTO-ROLLBACK:` line. Without the flag the statement has no such field and nothing is ever
   undone automatically. See "Deadman rollback" in the clusters guide.
 
   `--rollout-soak 60s` (with `--rollout-canary N`, `--rollout-canary-match KEY=VALUE` (repeatable:
   the canaries are the nodes whose metadata matches), `--rollout-success 0.99`,
   `--rollout-min-canaries N`, `--rollout-deadline 5m`, `--rollout-max-unavailable 10%`,
-  `--rollout-fanout N`, `--rollout-group-by KEY` (the cap is per group of nodes sharing that
+  `--rollout-fanout N`, `--rollout-push-after N`, `--rollout-group-by KEY` (the cap
+  is per group of nodes sharing that
   metadata value), `--rollout-order group_by_group|any` (needs `--rollout-group-by`),
   `--rollout-halt-failures 3|5%`, `--require-promote`) puts a rollout policy inside the signed
   statement: on a cluster running `convergence: [mode: :spread]`, the release is deployed to the
   canaries only (`mix hotcode.push --canary N`) and the nodes spread it among themselves within
   these limits. Co-signers see it as `ROLLOUT:` lines. The envelope must outlive the canary phase:
   raise `--ttl-minutes` for a large cluster (see "Rolling out to a large cluster").
+
+  `--version NAME` names the release (default: the git short SHA). `--cookie C` is the Erlang
+  cookie for a node-name target; `--cacert FILE` the CA that signed the node's TLS certificate
+  (or the `HOTCODE_CACERT` environment variable).
 
   `--json` prints the result as one JSON line, the last line of stdout (human text goes to
   stderr; Mix itself may print `==> dep` lines before the task runs). Exit codes: 0 ok

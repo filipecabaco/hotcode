@@ -25,6 +25,10 @@ defmodule Demo.MixProject do
       {:phoenix_html, "~> 4.2"},
       {:jason, "~> 1.4"},
       {:bandit, "~> 1.12"},
+      # the swarm's HTTP/1.1 and HTTP/2 client
+      {:mint, "~> 1.11"},
+      # HTTP/3
+      {:quic, "~> 3.3"},
       {:ecto_sql, "~> 3.13"},
       {:postgrex, "~> 0.22"},
       {:dns_cluster, "~> 0.2"}

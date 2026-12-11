@@ -20,8 +20,9 @@ defmodule Mix.Tasks.Hotcode.Check do
   added (a `checks: %{enabled: [...]}` list in it replaces the plugin's, see the Credo rules
   guide).
 
-  The exit status is Credo's: 0 when nothing was found, 16 when a rule found something (so a CI
-  step fails), other values as in `mix credo --help`; 2 when Credo is missing from your project:
+  The exit status is Credo's: 0 when nothing was found, the sum of the categories found
+  otherwise (16 for most Hotcode rules, 2 for the design ones), other values as in
+  `mix credo --help`; 2 when Credo is missing from your project:
   `{:credo, "~> 1.7", only: [:dev, :test], runtime: false}`.
   """
   use Mix.Task

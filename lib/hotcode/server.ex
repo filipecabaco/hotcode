@@ -4,14 +4,17 @@ if Code.ensure_loaded?(Plug.Router) do
     HTTP endpoint for deploys. Requires the optional `:plug` and `:bandit` deps.
 
         GET  /manifest                  what this node runs (for diffing)
-        GET  /status
+        GET  /status[?scope=local]
         GET  /spread                    the spread of a release, as this node sees the cluster
         POST /promote                   body = signed promote (Hotcode.Spread.promote/1)
         POST /resume                    body = signed resume (Hotcode.Spread.resume/1)
-        POST /plan[?scope=local]        body = signed envelope; dry run
+        POST /plan                      body = signed envelope; dry run on this node
         POST /deploy[?scope=local]      body = signed envelope; `&wait_for_old_code=MS` waits
                                         for processes on displaced code first (`Hotcode.Drain`)
-        POST /rollback[?scope=local]
+        POST /rollback[?scope=local]    body = signed rollback
+
+    `POST /deploy?scope=canary` deploys to the canaries only (`Hotcode.Rollout.deploy_cluster/2`),
+    with `canary=N` and `canary_match[KEY][]=VALUE` to pick them.
 
     Two independent checks guard every deploy:
 
@@ -35,7 +38,8 @@ if Code.ensure_loaded?(Plug.Router) do
     nothing: every failure of the request authentication is the same `401`, logged at
     `:debug` and sent to telemetry (`[:hotcode, :audit]`), never to `audit.log`. A
     locked node (`Hotcode.lock/0`) answers `423` to an authenticated request only.
-    Refused envelopes are audited. Off loopback the server refuses to start without TLS.
+    Refused envelopes are audited. Off loopback the server refuses to start without TLS,
+    unless `config :hotcode, insecure_http: true`.
     """
 
     use Plug.Router

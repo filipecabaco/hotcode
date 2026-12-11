@@ -205,7 +205,8 @@ defmodule Hotcode.Fleet do
     * `:group_by` - a metadata key: the targets are deployed group by group
     * `:group_order` - with `:group_by`, these values first, in this order
     * `:rollback` - `{:keys, [private_key]}` (build and sign a rollback when needed),
-      `{:envelope, binary}` (a pre-signed rollback), or `:none` (leave the done targets)
+      `{:envelope, binary}` (a pre-signed rollback), or `:none` (the default: leave the done
+      targets)
     * `:dry_run` - survey only
     * `:wait_for_old_code` - ms each node waits for processes on displaced code (`Hotcode.Drain`)
     * `:transport` - a `Hotcode.Fleet.Transport`, default `Hotcode.Fleet.HTTP`
@@ -217,7 +218,7 @@ defmodule Hotcode.Fleet do
 
   Returns `{:ok, report}` when no target failed and `{:error, kind, report}` otherwise, where
   `kind` is `:refused` or `:unreachable` when nothing was changed anywhere, else `:failed`. The
-  report is `%{release:, status:, halted:, counts:, targets: [result]}`.
+  report is `%{release:, status:, halted:, counts:, targets: [result], needs_attention:}`.
   """
   @spec run(binary(), [Target.t()], keyword()) ::
           {:ok, map()} | {:error, :refused | :unreachable | :failed | :usage, map()}
@@ -669,6 +670,7 @@ defmodule Hotcode.Fleet do
   defp kind(reason), do: Hotcode.CLI.classify(reason)
 
   defp timeout?({:request_failed, :timeout}), do: true
+  defp timeout?({:request_failed, {:connection_lost, _}}), do: true
   defp timeout?(_), do: false
 
   defp short(term), do: inspect(term, limit: 8, printable_limit: 200)

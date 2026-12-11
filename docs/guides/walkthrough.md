@@ -1,9 +1,8 @@
 # A change, step by step
 
-A TCP server with one process per connection, counting the lines a client sends. This is a
-sketch for this page. The runnable version, with a checker that verifies nothing broke, is
-[`examples/pulse`](../../examples/pulse/README.md). To set up a node and keys first, see
-[Getting started](getting-started.md).
+A TCP server with one process per connection counts what a client sends. The code is a sketch: for
+something you can run, see [`examples/pulse`](../../examples/pulse/README.md). To set up a
+node and keys first, see [Getting started](getting-started.md).
 
 ## Step 1: the running app
 
@@ -81,7 +80,7 @@ defmodule TcpCounter.Session do
 end
 ```
 
-There is no `code_change/3`, no migration function and no Hotcode macro.
+There is no migration code and no Hotcode macro.
 
 ## Step 3: deploy
 
@@ -93,7 +92,7 @@ patch 8f2c1d0: 2 changed, 0 new, 0 removed (8185 bytes)
   ~ Elixir.TcpCounter.Session
   ~ Elixir.TcpCounter.Session.State
 1 process(es) will be suspended and migrated
-deployed: "migrated" => 1, "ms" => 8, "ok" => true
+deployed: ...  "migrated" => 1, "ms" => 8, "ok" => true
 ```
 
 ## Step 4: the same client, on the same connection
@@ -110,8 +109,19 @@ resumed it.
 
 ## Step 5: a change of meaning
 
-A new field is migrated without your help. A field whose meaning changes needs a step from you.
-Here `count` changes from units to cents:
+A new field needs no help from you. A field whose meaning changes does. Here `count` will change
+from units to cents, which takes two deploys.
+
+The first gives the state a version number. Change one line and deploy:
+
+```elixir
+  use Hotcode.Versioned, vsn: 1                         # was: use GenServer
+```
+
+The state the process already has becomes version 1, unchanged. Hotcode refuses a first version of 2
+or higher, because it cannot know which steps that state needs.
+
+The second deploy raises the version and adds one step each way:
 
 ```elixir
 defmodule TcpCounter.Session.State do
@@ -119,22 +129,20 @@ defmodule TcpCounter.Session.State do
 end
 
 defmodule TcpCounter.Session do
-  use Hotcode.Versioned, vsn: 3                         # new: a GenServer with a version number
+  use Hotcode.Versioned, vsn: 2
 
   def start_link(socket), do: GenServer.start_link(__MODULE__, socket)
 
   @impl true
   def init(socket), do: {:ok, %TcpCounter.Session.State{socket: socket}}
 
-  # new: upgrade, one clause per version step. Deploying from 1 runs upgrade(1), then upgrade(2)
+  # new: state version 1 -> 2, units -> cents
   @impl true
-  def upgrade(1, state), do: state                      # v1 -> v2 only added a field: automatic
-  def upgrade(2, state), do: %{state | count: state.count * 100}     # v2 -> v3: units -> cents
+  def upgrade(1, state), do: %{state | count: state.count * 100}
 
   # new: and back, for rollback. It runs in THIS module, before the old code returns
   @impl true
-  def downgrade(3, state), do: %{state | count: div(state.count, 100)}   # v3 -> v2: cents -> units
-  def downgrade(2, state), do: state
+  def downgrade(2, state), do: %{state | count: div(state.count, 100)}
 
   @impl true
   def handle_info({:tcp, _socket, line}, state) do
@@ -152,9 +160,8 @@ defmodule TcpCounter.Session do
 end
 ```
 
-Deploying it moves every live session from 2 to 3: a client at `count=3` is at `cents=300`, and
-its next `inc` answers `v3 cents=400`. A plain GenServer (steps 1 and 2) declares no version. A release that adds `use Hotcode.Versioned, vsn: 1` to it is accepted and keeps the state; a first release that jumps straight to `vsn: 2` or higher is refused before loading, because Hotcode does not guess a transition from an unversioned module. The
-rules for version steps are in [State migration](state-migration.md).
+A client at `count=3` is now at `cents=300`, and its next `inc` answers `v3 cents=400`. The rules
+for version steps are in [State migration](state-migration.md).
 
 ## Step 6: roll back
 
@@ -168,6 +175,6 @@ $ mix hotcode.rollback https://prod.example.com:4747 --key alice.key
 
 * [How it works](how-it-works.md): what the node did in step 3, in order, and what happens when
   a step fails.
-* [Restart-free replacement](restart-free.md): when a process has to be replaced, its sockets
-  kept.
+* [Restart-free replacement](restart-free.md): when a process has to be replaced and its
+  sockets kept.
 * [Testing your hot deploys](testing.md): run steps 3 to 6 in a test before a node sees them.

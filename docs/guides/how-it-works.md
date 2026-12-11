@@ -1,19 +1,16 @@
 # How it works
 
-This guide explains what happens inside a deploy, why each step is there, and what the
-library does when a step fails. You do not need it to use Hotcode; read it to decide whether to
-trust it.
+This guide explains what happens during a deploy, why each step is there, and what the library
+does when a step fails. You do not need it to use Hotcode.
 
 ## Design
 
-1. **The live node is the baseline.** There is no stored release manifest to drift. To
-   build a patch, the tooling asks the running node what it has and diffs against that.
-2. **Switch code atomically, around suspended processes.** The BEAM already knows how to
-   hold two versions of a module; the hard part is state and timing, which is what
-   Hotcode manages.
-3. **Everything is undoable, or the node says it is not.** Every step has a defined
-   reverse, and when a reverse cannot be completed the node refuses further deploys rather
-   than carry on in a state nobody can describe.
+1. The live node is the baseline. The tooling asks the running node what it has and diffs against
+   that, so there is no stored release manifest to drift.
+2. Code switches atomically, around suspended processes. The BEAM can hold two versions of a
+   module; Hotcode manages the state and the timing.
+3. Every step has a reverse. A node that cannot complete one reports it, and locks itself in the
+   cases listed under [When something fails](#when-something-fails).
 
 ## Building a patch
 
@@ -61,7 +58,8 @@ In order, and stopping at the first failure: the node is not locked; enough dist
 trusted keys signed; the statement is a deploy for this audience, inside its window, with a
 sequence number above the last accepted; the patch hashes to what was signed; it unpacks;
 every module touched is allowed by policy. Then the patch's `base` (the MD5 of every module
-it replaces) must equal what the node runs *right now*.
+it replaces) must equal what the node runs *right now*, and every release it `requires` must be
+live on this node.
 
 ### 2. Plan and analyze (`Hotcode.Analyzer`)
 
@@ -69,16 +67,18 @@ The node works out what changes and what is risky, and may refuse (see
 [Troubleshooting](troubleshooting.md#analyzer-findings) for each finding). `--dry-run` stops
 here.
 
-The plan also reads, without suspending anything, the states of the processes step 5 will
-suspend and of the processes that may hold a changed struct (one `:sys.get_state` each, 16 at a
-time, 300 ms each; see [struct scan settings](operations.md#struct-scan-at-scale)). In those
-states it looks for closures defined in a patched module (`Hotcode.Closures`): such a closure
-raises `:badfun` once the version it points at is purged, so each one is reported as
-`:closure_in_state`, a warning (a block with `config :hotcode, block_on_closure_in_state:
-true`), with the process, the module and a path into the state (`state.callbacks.0`). The walk
-stops after 24 levels or 20 000 terms per state. And it reads the app's compiled code for calls
-to other nodes (`:erpc`, `:rpc`, `Node.spawn`, `:gen_rpc` with a literal module and function)
-whose target the patch removes or adds: `:cross_node_contract`
+The plan also reads the states of the processes step 5 will suspend, and of those that may hold a
+changed struct, without suspending anything (one `:sys.get_state` each, 16 at a time, 300 ms
+each; see [struct scan settings](operations.md#struct-scan-at-scale)). It looks in them for
+closures defined in a patched module (`Hotcode.Closures`). Such a closure raises `:badfun` once
+the version it points at is purged, so each one is reported as `:closure_in_state`, with the
+process, the module and a path into the state (`state.callbacks.0`). It is a warning, or a block
+with `config :hotcode, block_on_closure_in_state: true`. The walk stops after 24 levels or
+20 000 terms per state.
+
+Last, the plan reads the app's compiled code for calls to other nodes (`:erpc`, `:rpc`,
+`Node.spawn`, `:gen_rpc` with a literal module and function) whose target the patch removes or
+adds, and reports them as `:cross_node_contract`
 (see [Clusters](clusters.md#calls-whose-target-a-patch-changes)).
 
 ### 3. Snapshot
@@ -98,21 +98,22 @@ hard purge kill it.
 ### 5. Suspend
 
 The processes whose behaviour module changed (found through `gen_server`, `gen_statem` and
-supervisor initial calls) are suspended with `:sys.suspend/2`, and so are the processes whose
-initial call is in a changed module under `allowed_prefixes` (a Phoenix channel reports
-`{MyChannel, :join, 3}` while it runs inside `Phoenix.Channel.Server`): a request one of them is
-handling at the switch would otherwise run half on the old code and half on the new. Messages
-queue in their mailboxes; sockets they own stay open. Nothing is lost. A channel or LiveView
-process of a changed module (its module declares `@behaviour Phoenix.Channel` or
-`Phoenix.LiveView`) is handled like a hosted behaviour: its `code_change/3` runs in step 8,
+supervisor initial calls) are suspended with `:sys.suspend/2`. So are the processes whose
+initial call is in a changed module under `allowed_prefixes`: a Phoenix channel reports
+`{MyChannel, :join, 3}` while it runs inside `Phoenix.Channel.Server`, and a request it is handling
+at the switch would otherwise run half on the old code and half on the new. Messages queue in
+their mailboxes, and sockets they own stay open.
+
+A channel or LiveView process of a changed module (its module declares `@behaviour Phoenix.Channel`
+or `Phoenix.LiveView`) is handled like a hosted behaviour: its `code_change/3` runs in step 8,
 through Phoenix's, with the socket as the state.
 
 ### 6. Check on copies, before loading
 
-A release the node refuses must not run, not even between loading it and finding out. So what
-can be checked on a copy is checked before anything is loaded. The node loads each module it
-needs under another name (a *shadow*: the module name is rewritten in the beam, so no process
-can reach it), runs it on copies of the live data, and unloads it again:
+A release the node refuses must never run, not even briefly, so what can be checked on a copy is
+checked before anything is loaded. The node loads each module it needs under another name (a
+*shadow*: the module name is rewritten in the beam, so no process can reach it), runs it on copies
+of the live data, and unloads it again:
 
 * every `Hotcode.Table` whose module changes: all its rows through the new `upgrade/2` chain,
   and a sample of the result back down the `downgrade/2` chain. This runs before applications
@@ -152,22 +153,23 @@ rebuilt (`Hotcode.StructMigrator`), then `:sys.change_code/4` runs the module's
 
 ### 9. Resume, reconcile, persist
 
-Processes resume. If a supervisor's module changed, its children are reconciled (added,
-removed or restarted, see the [restart-free guide](restart-free.md)). The patch is written to
-`store_dir`, the replay counter advances, hooks and telemetry fire, and the audit log is
-written.
+The patch is written to `store_dir` and the processes resume. Applications stopped for an in-place
+restart start again. If a supervisor's module changed, its children are reconciled (added,
+removed or restarted, see the [restart-free guide](restart-free.md)). Then hooks run, telemetry and
+the audit log are written, and the replay counter advances.
 
 ## When something fails
 
-Every failure leaves the node either as it was or in a state that is reported, and locked when
-the old code cannot be confirmed. It is never left half-upgraded without a report.
+A failed deploy leaves the node as it was, or reports what it could not put back
+(`code_restored: false`). The node also locks itself when it cannot confirm the undo of a crash, a
+table migration or an in-place application restart.
 
 | failure | what happens |
 |---|---|
 | a process cannot migrate | processes already migrated are downgraded **by the new code** (the only code that knows its own state), then the old code is reloaded. A process that cannot be downgraded is killed so its supervisor restarts it clean |
-| the old code cannot be put back (a process still runs a displaced version) | processes not yet migrated would crash on their next message, so exactly those are recycled; the rest keep the new code consistently. Reported, not hidden |
+| the old code cannot be put back (a process still runs a displaced version) | processes not yet migrated would crash on their next message, so exactly those are killed and restarted by their supervisors; the rest keep the new code. Reported as `code_restored: false`; the node is not locked |
 | an exception mid-deploy | the loader survives it, tries to put the old code back, and **locks the node** if it cannot confirm that |
-| an application will not start on the new code | the whole deploy is undone, including state shapes; every application comes back on the old code |
+| an application will not start on the new code | the whole deploy is undone, including state shapes; every application comes back on the old code. If that cannot be completed, the node **locks** |
 | writing the store fails | the code is already live, so the deploy still succeeds, reported as not persisted |
 | a rollout step times out | the node is reported as `needs_attention`, not rolled back blindly, because it may still finish |
 
@@ -190,7 +192,7 @@ Found only once the release is loaded, then undone as described above (`loaded: 
 * a plain `code_change/3` (not `Hotcode.Versioned`) that returns an error or raises, and a
   supervisor's `code_change`: they are your code and may have side effects, so they are not
   run on a copy;
-* a struct migration a process cannot take (it died, or did not answer);
+* a struct migration a process cannot take (it died during it, or did not answer);
 * an application restarted in place (`Hotcode.AppSwap`) that does not start on the new code;
 * a check of step 6 that could not run there: a module with `@on_load` (loading a shadow would
   run the hook); a step that raised in a module that calls another module of the same release
@@ -234,7 +236,8 @@ only while it still fits:
 
 * a patch whose modules are already at its version (a newer release contains it) is a no-op;
 * one whose modules are at neither its base nor its version (the release moved on) is
-  discarded, along with every later patch;
+  discarded, along with every later patch. They are logged as `superseded` when the release
+  already contains the code they lead to, and as `rejected` otherwise;
 * a rolled-back patch is recorded in a revoked set and never replayed;
 * a node started locked replays nothing.
 
@@ -243,11 +246,12 @@ The store directory is treated as untrusted input; see [Security](security.md).
 ## Clusters
 
 `Hotcode.Rollout` first asks every node for a dry run (`Loader.preflight_binary/1`) and stops
-if any would refuse. Then it deploys node by node. After each node it waits (`settle`), runs the health
-check, and only then moves on. A failure undoes the nodes already done. Each node verifies the
-signed patch itself, so a compromised coordinator cannot make a node accept anything the
-signers did not sign. Tooling nodes that merely joined the cluster (your `mix` task, a remote
-shell) are not deploy targets.
+if any would refuse. Then it deploys node by node. After each node it waits (`settle`), runs the
+health check, and only then moves on. A failure undoes the nodes already done.
+
+Each node verifies the signed patch itself. Inside the cluster the Erlang cookie is still the trust
+boundary: a node that has it can run code on the others without Hotcode. Tooling nodes that
+joined the cluster (your `mix` task, a remote shell) are not deploy targets.
 
 ## Map of the code
 
@@ -257,13 +261,15 @@ shell) are not deploy targets.
 | `Hotcode.Trust`, `Envelope`, `Guard`, `Audit` | authorization, brakes, trail |
 | `Hotcode.Patch`, `Manifest`, `Bundle`, `Hash` | building and diffing |
 | `Hotcode.Analyzer` | preflight findings |
-| `Hotcode.StructMigrator`, `Versioned` | state migration |
-| `Hotcode.Holder`, `Handoff`, `Swap`, `Supervision`, `AppSwap` | replacing processes without losing state or sockets |
-| `Hotcode.Rollout`, `Health`, `Store`, `Server`, `Client` | cluster, boot replay, transport |
+| `Hotcode.StructMigrator`, `Versioned`, `Table`, `Shadow` | state and table migration, checks on copies |
+| `Hotcode.Holder`, `Handoff`, `UDP`, `Swap`, `Supervision`, `AppSwap` | replacing processes without losing state or sockets |
+| `Hotcode.Rollout`, `Health`, `Cluster`, `Spread` | rolls, mixed versions, convergence |
+| `Hotcode.Store`, `Server`, `Client` | boot replay, transport |
 
 ## Pitfalls it does not solve
 
-Found by reviewing the engine against the BEAM's behaviour. Design around each of them; the [Credo rules](static-analysis.md) find the ones that show in source.
+Design around each of these. The [Credo rules](static-analysis.md) find the ones that show in
+source.
 
 * **Closures stored anywhere die at the second deploy.** Hotcode keeps the displaced version of
   a module until the next deploy (one grace version, like the VM's own two), and purges it then.
@@ -275,31 +281,14 @@ Found by reviewing the engine against the BEAM's behaviour. Design around each o
   timers are not looked for. Store `&Mod.fun/arity` or `{mod, fun}`.
 * **`:telemetry` handlers attached with a closure are detached,** at the first event after the
   second deploy of their module (telemetry logs it). Attach with `&Mod.handle/4`.
-* **A worker that traps exits must check `Hotcode.Swap.swapping?/0` in `terminate/2`.**
-  `Swap.child` stops the old process with the supervisor's ordinary `:shutdown`, so its
-  `terminate/2` runs, after its sockets were handed over. Any process can close a port, owner
-  or not, so a `terminate/2` that closes its socket closes the replacement's connection. Skip
-  what was handed over when the process is being swapped, keep the rest of the cleanup:
-
-  ```elixir
-  def terminate(_reason, state) do
-    unless Hotcode.Swap.swapping?(), do: :gen_tcp.close(state.socket)
-    flush_metrics(state)
-  end
-  ```
-
-  A `terminate/2` that ignores it is caught: the swap returns
-  `{:error, {:closed_in_terminate, ports}}` and logs it, but the client connection is gone.
-  (`AppSwap` kills its workers instead, so their `terminate/2` does not run at all.)
-* **`Swap` does not buffer what is sent by name during the gap.** Messages already waiting in
-  the old mailbox are re-sent to the new process; a call among them is run there, but its
-  caller monitors the old process and has already exited with `:shutdown`, so a caller that
-  retries runs it twice. From the moment that mailbox is read until
-  the new process registers the name, a cast by name is dropped, a `send/2` to the name raises
-  and a call exits (`:shutdown` or `:noproc`); right after registering, the new process can
-  answer once with the fresh state of its `init/1`. A proxy holding the name cannot close this:
-  the child's start registers the name itself. Callers should retry requests that are safe to
-  run twice ([see restart-free](restart-free.md#when-others-call-the-process-you-swap)).
+* **A worker that traps exits must check `Hotcode.Swap.swapping?/0` in `terminate/2`.** A
+  `terminate/2` that closes its socket during a swap drops the connection its replacement was about
+  to get ([example](restart-free.md#terminate2-of-a-swapped-process-check-swapping0)).
+* **`Swap` does not buffer what is sent by name during the gap.** For a moment a cast by name is
+  dropped, a `send/2` to the name raises and a call exits. A call already waiting in the old
+  mailbox is run by the new process, but its caller has exited, so a caller that retries runs it
+  twice. See [When others call the process you
+  swap](restart-free.md#when-others-call-the-process-you-swap).
 * **A busy process is migrated, or the deploy fails.** A struct holder that does not answer
   `:sys.get_state` in 300 ms is treated as a holder (suspended, which waits for it), never
   skipped. Suspension is sequential by default (`struct_scan: [suspend_concurrency: n]` runs n at

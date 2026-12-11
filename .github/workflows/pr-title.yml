@@ -1,0 +1,20 @@
+name: PR title
+
+# tag.yml releases from the title when the PR is merged, so every title needs a prefix it knows.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  title:
+    name: the title starts with feat, fix or chore
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          [[ "$TITLE" =~ ^(feat|fix|chore)(\([^\)]+\))?[:/] ]] && exit 0
+          echo "::error::start the PR title with feat/ (minor release), fix/ (patch release) or chore/ (no release)"
+          exit 1
