@@ -1,14 +1,16 @@
 name: Release
 
-# Pushing a tag vX.Y.Z releases that version: the whole CI matrix, then Hex (package and docs) and
-# the CI image, then a GitHub release. Nothing is published unless every check passes. How to make
-# a release is in CONTRIBUTING.md.
+# A tag vX.Y.Z releases that version: the whole CI matrix, then Hex (package and docs) and the CI
+# image, then a GitHub release. Nothing is published unless every check passes. tag.yml makes the
+# tag when a PR is merged: see CONTRIBUTING.md.
 #
 # This has the Hex key, so it runs from release tags only (never from a branch), and the actions
 # are pinned by commit.
 on:
   push:
     tags: ["v*"]
+  # tag.yml starts it at the tag it made
+  workflow_dispatch:
 
 permissions:
   contents: read

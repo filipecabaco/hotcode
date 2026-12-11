@@ -80,15 +80,22 @@ locally in docker with `elixir scripts/matrix.exs` (all pairs) or `elixir script
 
 ## Releasing
 
-1. Set `@version` in `mix.exs`, and rename `## [Unreleased]` in `CHANGELOG.md` to
-   `## [X.Y.Z] - date`, with a new empty `## [Unreleased]` above it.
-2. Merge that to `main`.
-3. Tag the commit: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+Merging a PR releases it. The start of the PR title says how, and CI rejects a title without one:
 
-The tag starts `.github/workflows/release.yml`. It checks that the tag matches the version, the
-changelog and `main`, runs the whole test matrix, then publishes to Hex (with docs) and the CI image
-to ghcr.io, and creates a GitHub release from the changelog section. If a step fails, fix the cause
-and re-run the failed jobs.
+| Title | Release |
+|---|---|
+| `feat/ …` | minor version |
+| `fix/ …` | patch version |
+| `chore/ …` | none |
+
+`feat:` and `feat(scope):` work too. Write the notes under `## [Unreleased]` in `CHANGELOG.md`; if
+there are none, the PR title is used. For another version, such as 1.0.0, set `@version` in `mix.exs`
+in a `feat/` or `fix/` PR: it is released as that.
+
+`.github/workflows/tag.yml` then commits the version and the changelog to `main`, pushes the tag
+`vX.Y.Z` and starts `.github/workflows/release.yml` on it. That runs the whole test matrix, then
+publishes to Hex (with docs) and the CI image to ghcr.io, and creates a GitHub release from the
+changelog section. If a step fails, fix the cause and re-run the failed jobs.
 
 It needs one secret, once. Make a key with write access to the API at
 <https://hex.pm/dashboard/keys>, and save it as `HEX_API_KEY` in a GitHub environment called `hex`.
