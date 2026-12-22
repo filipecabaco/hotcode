@@ -17,7 +17,7 @@ your project.
 Release tags of Hotcode publish an image for each supported OTP and Elixir pair:
 
 ```
-ghcr.io/filipecabaco/hotcode-ci:0.2.0-otp29-elixir1.20   # this version
+ghcr.io/filipecabaco/hotcode-ci:0.2.1-otp29-elixir1.20   # this version
 ghcr.io/filipecabaco/hotcode-ci:otp29-elixir1.20         # follows the latest release
 ```
 
@@ -43,7 +43,7 @@ toolchain and caches:
 
 ```dockerfile
 FROM elixir:1.20-otp-29-slim AS builder
-COPY --from=ghcr.io/filipecabaco/hotcode-ci:0.2.0-otp29-elixir1.20 /usr/local/bin/hotcode /usr/local/bin/hotcode
+COPY --from=ghcr.io/filipecabaco/hotcode-ci:0.2.1-otp29-elixir1.20 /usr/local/bin/hotcode /usr/local/bin/hotcode
 ```
 
 The image also works as a GitHub Actions job container. It must run as root there, because the
@@ -51,7 +51,7 @@ runner mounts the workspace as its own user and sets another `HOME`:
 
 ```yaml
 container:
-  image: ghcr.io/filipecabaco/hotcode-ci:0.2.0-otp29-elixir1.20
+  image: ghcr.io/filipecabaco/hotcode-ci:0.2.1-otp29-elixir1.20
   options: --user root
 steps:
   - run: mix local.hex --force && mix local.rebar --force

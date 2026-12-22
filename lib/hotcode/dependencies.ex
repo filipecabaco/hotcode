@@ -6,9 +6,12 @@ defmodule Hotcode.Dependencies do
 
     * `:new`: the build needs an application the node does not have, so the deployed code would
       raise `UndefinedFunctionError`. `--add-app APP` ships it (`Hotcode.NewApps`), with status
-      `:adds`, unless it has a `priv/` directory.
-    * `:partial`: a dependency changes version but some of its changed modules are outside
-      `allowed_prefixes`, so old and new code of it would run together.
+      `:adds`, unless it has a `priv/` directory or is not part of the build (an OTP
+      application).
+    * `:partial`: a dependency changes but some of its changed modules are outside
+      `allowed_prefixes`, so old and new code of it would run together. When its version stays
+      the same (a git or path dependency) this needs proof that the code differs, by code
+      digest: a dependency that was only built elsewhere is not refused.
 
   Either can be kept out on purpose (`mix hotcode.build --keep-dep APP`, status `:kept`): none of
   that application's modules ship. Otherwise a changed dependency has status `:ships`.
@@ -16,6 +19,9 @@ defmodule Hotcode.Dependencies do
   "Needed" follows the `applications` and `included_applications` lists of the `.app` files,
   from the applications the node already runs. Optional applications, `runtime: false`
   dependencies and build tooling lying in `_build` are in none of those lists.
+
+  A dependency the node runs and the project no longer has is `:gone`. No patch removes an
+  application, so it stays loaded and running until a release. It is reported, not refused.
 
   Mix tasks do not run on a node, so leaving them out does not make an update partial.
 
@@ -31,18 +37,20 @@ defmodule Hotcode.Dependencies do
           app: String.t(),
           from: String.t() | nil,
           to: String.t() | nil,
-          status: :ships | :adds | :new | :partial | :kept,
+          status: :ships | :adds | :new | :partial | :kept | :gone,
           shipped: non_neg_integer(),
           skipped: [String.t()],
           priv: boolean()
         }
 
   @doc """
-  The entries for the applications that are new or change version, sorted by name.
+  The entries for the applications that are new, change or are gone, sorted by name.
 
   `dirs` is `[{app, ebin_dir}]`, `running` the node's `%{app_name => version}`. Options:
   `:shipped` and `:skipped` (`%{app => [module_name]}`), `:keep`, `:add` and `:own` (application names),
-  and `:from_build` (`running` came from a build, not a node).
+  `:proven` (the module names whose code certainly differs), `:project` (every application the
+  project has now; default: those in `dirs`) and `:from_build` (`running` came from a build, not a
+  node).
   """
   @spec report([{atom(), Path.t()}], %{String.t() => String.t()}, keyword()) :: [entry()]
   def report(dirs, running, opts \\ []) do
@@ -54,7 +62,8 @@ defmodule Hotcode.Dependencies do
           do: {Atom.to_string(app), {spec, dir}}
 
     Enum.sort_by(
-      added(specs, running, opts) ++ changed(specs, running, opts),
+      added(specs, running, opts) ++
+        changed(specs, running, opts) ++ gone(dirs, running, opts),
       & &1.app
     )
   end
@@ -68,6 +77,11 @@ defmodule Hotcode.Dependencies do
   def describe(%{status: :new, priv: true} = e),
     do: "#{e.app} (new) #{e.to}: BLOCKED, it has a priv/ directory, which no patch ships"
 
+  def describe(%{status: :new, to: nil} = e),
+    do:
+      "#{e.app} (new): BLOCKED, the node does not have this application and it is not in your " <>
+        "build, so no patch can add it (a release can)"
+
   def describe(%{status: :new} = e),
     do:
       "#{e.app} (new) #{e.to}: BLOCKED, the node does not have this application " <>
@@ -76,9 +90,14 @@ defmodule Hotcode.Dependencies do
   def describe(%{status: :adds} = e),
     do: "#{e.app} (new) #{e.to}: ADDED and started, #{e.shipped} module(s)"
 
+  def describe(%{status: :gone} = e),
+    do:
+      "#{e.app} #{e.from}: no longer a dependency, but NOT removed: it stays loaded and running " <>
+        "on the node until a release"
+
   def describe(%{status: :partial} = e),
     do:
-      "#{e.app} #{e.from} -> #{e.to}: BLOCKED, #{length(e.skipped)} changed module(s) outside " <>
+      "#{e.app} #{change(e)}: BLOCKED, #{length(e.skipped)} changed module(s) outside " <>
         "allowed_prefixes: #{sample(e.skipped)}"
 
   def describe(%{status: :kept} = e),
@@ -89,19 +108,23 @@ defmodule Hotcode.Dependencies do
     "#{e.app} #{e.from} -> #{e.to}: ships #{e.shipped} module(s)#{priv}"
   end
 
+  defp change(%{from: same, to: same}), do: "#{same} (same version)"
+  defp change(e), do: "#{e.from || "(new)"} -> #{e.to}"
+
   defp sample(names) do
     shown = names |> Enum.take(4) |> Enum.join(", ")
     if length(names) > 4, do: shown <> ", ...", else: shown
   end
 
-  # applications the running ones need that the node does not have
+  # applications the running ones need that the node does not have, and those asked for
   defp added(specs, running, opts) do
-    roots = for {app, _} <- specs, Map.has_key?(running, app), do: app
+    add = Keyword.get(opts, :add, [])
+    roots = add ++ for {app, _} <- specs, Map.has_key?(running, app), do: app
 
     for app <- reachable(roots, specs, MapSet.new()),
         app != "hotcode",
         not Map.has_key?(running, app),
-        is_map_key(specs, app) or not Keyword.get(opts, :from_build, false) do
+        is_map_key(specs, app) or app in add or not Keyword.get(opts, :from_build, false) do
       entry(app, nil, version(specs[app]), new_status(app, specs[app], opts), opts, specs[app])
     end
   end
@@ -109,8 +132,8 @@ defmodule Hotcode.Dependencies do
   defp new_status(app, spec, opts) do
     cond do
       app in Keyword.get(opts, :keep, []) -> :kept
-      app not in Keyword.get(opts, :add, []) or priv?(spec) -> :new
-      runtime(Map.get(Keyword.get(opts, :skipped, %{}), app, [])) != [] -> :partial
+      spec == nil or app not in Keyword.get(opts, :add, []) or priv?(spec) -> :new
+      runtime(modules(opts, :skipped, app)) != [] -> :partial
       true -> :adds
     end
   end
@@ -137,7 +160,7 @@ defmodule Hotcode.Dependencies do
     for {app, spec} <- specs,
         from = running[app],
         to = version(spec),
-        to != nil and from != to do
+        to != nil and (from != to or half_changed?(app, opts)) do
       entry(app, from, to, status(app, opts), opts, spec)
     end
   end
@@ -146,10 +169,42 @@ defmodule Hotcode.Dependencies do
     cond do
       app in Keyword.get(opts, :keep, []) -> :kept
       app in Keyword.get(opts, :own, []) -> :ships
-      runtime(Map.get(Keyword.get(opts, :skipped, %{}), app, [])) != [] -> :partial
+      runtime(modules(opts, :skipped, app)) != [] -> :partial
       true -> :ships
     end
   end
+
+  # The same version, but some of its code ships and some may not. Modules that differ only by
+  # MD5 do not count: a build in another directory is enough for that.
+  defp half_changed?(app, opts) do
+    proven = Keyword.get(opts, :proven, [])
+    changed? = fn key -> Enum.any?(runtime(modules(opts, key, app)), &(&1 in proven)) end
+
+    app not in Keyword.get(opts, :own, []) and changed?.(:shipped) and changed?.(:skipped)
+  end
+
+  # what the node runs that the project no longer has
+  defp gone(dirs, running, opts) do
+    project = opts[:project] || for {app, _} <- dirs, do: Atom.to_string(app)
+    expected = MapSet.new(["hotcode" | project] ++ platform())
+
+    for {app, from} <- running, app not in expected do
+      entry(app, from, nil, :gone, opts, nil)
+    end
+  end
+
+  # The applications of OTP and Elixir, by their directories: names from a manifest are never made
+  # atoms, and Mix takes the unused ones off the code path.
+  # The paths are this VM's own installation.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp platform do
+    for dir <- [:code.lib_dir(), Path.dirname(to_string(:code.lib_dir(:elixir)))],
+        {:ok, names} <- [File.ls(dir)],
+        name <- names,
+        do: name |> String.split("-") |> hd()
+  end
+
+  defp modules(opts, key, app), do: opts |> Keyword.get(key, %{}) |> Map.get(app, [])
 
   # Mix tasks ship with many libraries, outside their prefix, and are build tooling
   defp runtime(modules), do: Enum.reject(modules, &String.starts_with?(&1, "Elixir.Mix.Tasks."))
@@ -160,8 +215,8 @@ defmodule Hotcode.Dependencies do
       from: from,
       to: to,
       status: status,
-      shipped: length(Map.get(Keyword.get(opts, :shipped, %{}), app, [])),
-      skipped: Enum.sort(Map.get(Keyword.get(opts, :skipped, %{}), app, [])),
+      shipped: length(modules(opts, :shipped, app)),
+      skipped: Enum.sort(modules(opts, :skipped, app)),
       priv: priv?(spec)
     }
   end

@@ -135,15 +135,16 @@ defmodule Hotcode.Handoff do
   defp ok_or({:ok, _} = ok, _), do: ok
   defp ok_or(_, reason), do: {:error, reason}
 
-  # Runs inside the new process. A UDP socket its init/1 opened is named only in the state that
-  # is being replaced. Left open it would leak and, on a shared port (`reuseport`), take a share
-  # of the datagrams and answer none of them.
+  # Runs inside the new process. A socket its init/1 opened is named only in the state that is
+  # being replaced. Left open, a UDP socket on a shared port (`reuseport`) would take a share of the
+  # datagrams and answer none, and a client's second TCP connection would stay open unused. A TCP
+  # listener is left alone: the old state never has one (see `unsafe/2`), so the new code added it.
   defp close_orphans(fresh, restored) do
     opened = Socket.mentioned(fresh)
     kept = Socket.mentioned(restored)
 
     for socket <- Socket.owned(self(), fresh),
-        Socket.udp?(socket),
+        not Socket.listening?(socket),
         socket in opened.ports or socket in opened.backend,
         socket not in kept.ports and socket not in kept.backend do
       Socket.close(socket)

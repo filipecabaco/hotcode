@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The build says when the node still runs a dependency you removed: no patch unloads it.
+- Guides: [TCP servers and clients](docs/guides/tcp.md), and one place that explains how
+  dependencies are upgraded, added and removed ([How it works](docs/guides/how-it-works.md#dependencies)).
+
+### Fixed
+
+- `--add-app` with an application that is not in the build (an OTP one, or a misspelled name)
+  claimed to have added it. It is refused now.
+- `--add-app` with an application that no other one lists as required shipped its modules without
+  starting it.
+- A git or path dependency whose code changes under the same version ships whole or the build is
+  refused, as for a version change.
+- A swapped process that connects in `init/1` no longer leaves its second TCP connection open.
+
 ## [0.2.0] - 2026-12-22
 
 Upgrading Hotcode itself needs a normal release, as always.

@@ -422,16 +422,19 @@ and recipes for Fly.io, ECS and an SSH tunnel are in
 
 ## Dependency bumps
 
+The overview of upgrading, adding and removing is in
+[How it works](how-it-works.md#dependencies). This section has the settings and rules.
+
 Bumping a dependency is an ordinary deploy: `mix deps.update`, `mix hotcode.deploy`. The build
 diffs every application in `_build`, so the changed modules of the dependency are shipped
 together with your own, and re-consolidated protocols travel with them.
 
 **A dependency ships whole, or the build is refused.** Before anything is signed,
-`mix hotcode.build` lists every application that is new or changes version and refuses:
+`mix hotcode.build` lists every application that is new, changes or is gone, and refuses:
 
 * **a new application** the running ones need (by the `applications` of their `.app` files): the
   code using it would fail on the node. [Add it](#adding-an-application), or cut a release.
-* **a partial update**: the version changes but some changed modules are outside
+* **a partial update**: some of its changed modules are outside
   `allowed_prefixes`, so old and new code of the dependency would run together. Allow the
   missing prefix, or cut a release.
 
@@ -440,6 +443,9 @@ version stays behind, so later builds need the flag too until a release brings i
 application kept out means the code calling it fails. Your own applications are never refused
 as partial. Against a manifest saved from a build, a new OTP or Elixir application is not
 detected: that manifest lists only the applications in `_build`.
+
+A dependency you removed is listed too, but not refused: it
+[stays on the node](how-it-works.md#removing) until a release.
 
 ### Adding an application
 
