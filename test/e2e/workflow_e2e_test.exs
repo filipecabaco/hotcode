@@ -125,12 +125,19 @@ defmodule Hotcode.E2E.WorkflowTest do
   end
 
   @tag allowed: "DepApp"
-  test "a dependency outside allowed_prefixes is never shipped", ctx do
+  test "a dependency outside allowed_prefixes is never shipped, and leaving it is explicit",
+       ctx do
     sock = connect(ctx.tcp)
     bump_dep(ctx, 2)
 
-    {out, _} = deploy(ctx)
-    assert out =~ "not allowed" or out =~ "not shipped"
+    {out, status} = deploy(ctx)
+    assert status != 0
+    assert out =~ "cannot ship whole"
+    assert out =~ "--keep-dep"
+    assert ask(sock) =~ "greet=v1"
+
+    {out, 0} = deploy(ctx, ["--keep-dep", "fxdep"])
+    assert out =~ "nothing to deploy" or out =~ "kept as the node has it"
     assert ask(sock) =~ "greet=v1"
   end
 

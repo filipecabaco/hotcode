@@ -162,4 +162,70 @@ defmodule Hotcode.HardeningStoreTest do
     assert {:ok, {{:ok, []}, _log}} = Task.yield(task, 5_000)
     assert [1] = vsn()
   end
+
+  test "rolling back a patch the store never got leaves the earlier one on disk",
+       %{store: store} do
+    Application.put_env(:hotcode, :store_dir, store)
+    assert {:ok, _} = Loader.deploy_binary(signed(:v2, %{@session => md5(:v1, Demo.Session)}))
+    assert [first] = local_patches(store)
+
+    # the next patch goes live but cannot be written (a directory sits where its file would go)
+    blocker = Path.join(store, "000002.hcp.tmp")
+    File.mkdir_p!(blocker)
+
+    capture_log(fn ->
+      assert {:ok, %{persisted: false}} =
+               Loader.deploy_binary(signed(:v3, %{@session => md5(:v2, Demo.Session)}))
+    end)
+
+    File.rmdir!(blocker)
+
+    assert {:ok, _} = Loader.rollback()
+    assert [2] = vsn()
+    assert local_patches(store) == [first]
+
+    boot_image()
+    capture_log(fn -> Store.reapply() end)
+    assert [2] = vsn()
+  end
+
+  test "rolling back after a restart removes that patch's file and no other", %{store: store} do
+    Application.put_env(:hotcode, :store_dir, store)
+    assert {:ok, _} = Loader.deploy_binary(signed(:v2, %{@session => md5(:v1, Demo.Session)}))
+    assert [first] = local_patches(store)
+    assert {:ok, _} = Loader.deploy_binary(signed(:v3, %{@session => md5(:v2, Demo.Session)}))
+
+    boot_image()
+    capture_log(fn -> Store.reapply() end)
+    assert [3] = vsn()
+
+    assert {:ok, _} = Loader.rollback()
+    assert local_patches(store) == [first]
+  end
+
+  test "an older fetched patch kept in store_dir still replays when the fetch source is gone",
+       %{store: store, bucket: bucket} do
+    Application.put_env(:hotcode, :store_dir, store)
+    File.mkdir_p!(store)
+    now = System.os_time(:millisecond) + 10_000
+
+    v3 = signed(:v3, %{@session => md5(:v2, Demo.Session)}, now: now + 2)
+    File.write!(Path.join(store, "000001.hcp"), v3)
+
+    v2 = signed(:v2, %{@session => md5(:v1, Demo.Session)}, now: now + 1)
+    File.write!(Path.join(bucket, "a.hcp"), v2)
+    Application.put_env(:hotcode, :store_fetch, {Store, :fetch_dir, [bucket]})
+
+    boot_image()
+    capture_log(fn -> Store.reapply() end)
+    assert [3] = vsn()
+
+    Application.delete_env(:hotcode, :store_fetch)
+    boot_image()
+    log = capture_log(fn -> Store.reapply() end)
+
+    refute log =~ "out_of_order"
+    assert [3] = vsn()
+    assert [_, _] = local_patches(store)
+  end
 end

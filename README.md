@@ -27,6 +27,9 @@ them atomically.
 * A node loads only signed patches. It holds public keys, and checks that a patch has enough Ed25519
   signatures, was made for its environment, has not expired (15 minutes by default) and was not used
   before.
+* A new dependency can be added and started without a restart, when the signers ask and the node
+  allows it ([Adding an application](docs/guides/operations.md#adding-an-application)). A
+  dependency change that cannot ship whole fails the build and says why.
 * A cluster is upgraded node by node, with a health check after each. If one fails, the nodes already
   done go back to the previous release.
 * In a large cluster you can deploy to a few canaries and let the other nodes pull the release from
@@ -116,6 +119,7 @@ The ones that matter most:
 * An `fn` kept in state, ETS or a message fails with `:badfun` after the second deploy that
   replaces its module. The dry run reports those in the states of the processes a deploy
   touches.
+* A new dependency with `priv/`, a NIF or `@on_load` needs a release.
 * Plain `:ets.new/2` tables, `Agent`, `Task` and plain `spawn` loops are not migrated.
 * Nodes on different releases must understand each other's messages. A message format change
   takes three releases.
@@ -129,7 +133,7 @@ The full list is in [Limits](docs/guides/limits.md).
 Hotcode needs Elixir 1.17 or later and OTP 26 to 29. On Elixir 1.17, also add `{:jason, "~> 1.4"}`.
 
 ```elixir
-{:hotcode, "~> 0.1.0"},
+{:hotcode, "~> 0.2.0"},
 {:plug, "~> 1.20"}, {:bandit, "~> 1.12"}      # only for the HTTP endpoint
 ```
 

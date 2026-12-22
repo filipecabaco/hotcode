@@ -17,6 +17,7 @@ Everything Hotcode does, with the guide that explains each item.
 | `Application.start/2`, or a replaced `@on_load` or NIF module | `Hotcode.AppSwap` restarts that one application inside the VM, when the signers ask for it and the operator allows it | [In-place restart](restart-free.md#in-place-application-restart) |
 | a new NIF version | a new module beside the old one; the facade switches in the atomic load | [NIFs](restart-free.md#nifs-ship-a-new-module-beside-the-old-one) |
 | a dependency bump | shipped like your own code and classified by semver; a major bump needs the signers' `--accept-major` | [Dependency bumps](operations.md#dependency-bumps) |
+| a new dependency, with its supervision tree | added and started in the running VM, when the signers ask (`--add-app`) and the operator allows it; no `priv/` or NIFs | [Adding an application](operations.md#adding-an-application) |
 | a node restart | stored patches are re-verified and re-applied at boot | [After a restart](how-it-works.md#after-a-restart) |
 
 ## Safety

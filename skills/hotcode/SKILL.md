@@ -135,14 +135,14 @@ Before you change any code, print a table with one row per stateful module or pr
 Verdicts: **hot-deployable** (works as is), **needs conversion** (say which template), or
 **restart-only** (say why). Add the list of change types that must always ship as a normal
 release for this project (`application.ex`, `config/`, `priv/`, `assets/`, `rel/`, NIF crates,
-dependency majors, toolchain). Wait for the human to agree before editing code.
+a new dependency with `priv/` or a NIF, dependency majors, toolchain). Wait for the human to agree before editing code.
 
 ## STEP 3: install and configure
 
 Dependencies:
 
 ```elixir
-{:hotcode, "~> 0.1.0"},
+{:hotcode, "~> 0.2.0"},
 {:plug, "~> 1.20"}, {:bandit, "~> 1.12"},           # the HTTP deploy endpoint (also on Cowboy apps)
 {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
 # {:jason, "~> 1.4"},                               # only on Elixir 1.17
@@ -179,7 +179,9 @@ config :hotcode,
 * `allowed_prefixes`: `"MyApp"` matches `MyApp` and `MyApp.*`, **not** `MyAppWeb`. List every
   namespace the audit printed (`MyAppWeb`, `MyAppDatabase`, path-dependency apps), or use a plain
   string prefix with a trailing `*` (`"MyApp*"`). Leave dependencies out: their bumps then need a
-  release, the safe default. OTP, Elixir and Hotcode are always refused.
+  release, the safe default. A dependency change that cannot ship whole fails the build: show the
+  human the report, and let them choose a release, a prefix, `--keep-dep APP` or `--add-app APP`
+  (a new dependency; the node also needs `allow_new_apps`). OTP, Elixir and Hotcode are always refused.
 * `server`: loopback by default. Off loopback it needs `tls:`; plain HTTP is refused. Without
   `:bandit` loaded the server does not start (a warning is logged).
 * `public_urls`: the URLs clients use to reach this node, each with its scheme. Requests signed
@@ -388,7 +390,8 @@ Rules:
 
 * Never weaken trust config: no `--force`, `unsafe_allow_unsigned`, `insecure_http`, lower
   `threshold`, or broader `allowed_prefixes` than the code needs, and no unsigned-deploy flags in
-  production config. Only the human decides `--accept-major` and `allow_app_restart`.
+  production config. Only the human decides `--accept-major`, `allow_app_restart`, `--add-app` and
+  `allow_new_apps`.
 * Never commit, print or move a private key. Never add one to a repository, an image or a server.
 * Make no git commits, branches or pushes unless the human asked. If asked, keep each commit small
   and reviewable (dependency and config; each conversion; tests; CI).

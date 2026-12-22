@@ -178,6 +178,7 @@ defmodule Hotcode.Trust do
          :ok <- check_bundle_hash(env.bundle, st),
          {:ok, bundle} <- Hotcode.Bundle.unpack(env.bundle),
          :ok <- check_version(bundle, st),
+         :ok <- check_new_apps(bundle, st),
          :ok <- check_policy(bundle) do
       {:ok, %{bundle | trust: :verified},
        %{
@@ -487,6 +488,7 @@ defmodule Hotcode.Trust do
   defp deploy_fields_ok?(st) do
     base_ok?(st["base"]) and restart_ok?(st["restart_apps"]) and
       restart_ok?(st["accept_major"]) and restart_ok?(st["requires"]) and
+      restart_ok?(st["add_apps"]) and
       auto_rollback_ok?(st["auto_rollback"]) and Hotcode.Spread.Policy.valid?(st["rollout"])
   end
 
@@ -567,6 +569,14 @@ defmodule Hotcode.Trust do
 
   defp check_version(bundle, st),
     do: if(bundle.version == st["version"], do: :ok, else: {:error, :version_mismatch})
+
+  # a patch adds only the applications its signers named
+  defp check_new_apps(bundle, st) do
+    case Map.keys(bundle.new_apps) -- (st["add_apps"] || []) do
+      [] -> :ok
+      unsigned -> {:error, {:unsigned_new_apps, Enum.sort(unsigned)}}
+    end
+  end
 
   # -- policy ---------------------------------------------------------------
 

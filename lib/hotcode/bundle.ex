@@ -1,6 +1,7 @@
 defmodule Hotcode.Bundle do
   @moduledoc """
-  A patch: a `.tar.gz` holding `manifest.json` and `ebin/*.beam`.
+  A patch: a `.tar.gz` holding `manifest.json`, `ebin/*.beam` and, for each application it adds,
+  `app/<name>.app`.
 
   Only changed beams travel (plus the names of modules to remove). The manifest
   records the OTP and Elixir versions of the builder (a beam compiled by a newer
@@ -23,6 +24,7 @@ defmodule Hotcode.Bundle do
     removed_names: [],
     apps: %{},
     versions: %{},
+    new_apps: %{},
     trust: nil
   ]
 
@@ -33,6 +35,7 @@ defmodule Hotcode.Bundle do
           mix_env: String.t() | nil,
           modules: %{module() => %{md5: String.t(), hash: String.t(), binary: binary()}},
           removed: [module()],
+          new_apps: %{String.t() => binary()},
           trust: nil | :verified
         }
 
@@ -41,6 +44,8 @@ defmodule Hotcode.Bundle do
   `"Elixir.MyApp.Old"`, to delete on the target) and
   `:apps` (`%{module => app_name}`: which OTP application owns each module, so the node can
   attribute modules that are not in its `.app` files, and a later patch can remove them) and
+  `:new_apps` (`%{app_name => app_file_text}`: applications the patch adds, see
+  `Hotcode.NewApps`) and
   `:versions` (`%{app_name => version}`: the version of every application the patch changes
   modules of, so the node can classify a dependency bump by semver).
   """
@@ -61,12 +66,14 @@ defmodule Hotcode.Bundle do
         |> Keyword.get(:versions, %{})
         |> Map.new(fn {a, v} -> {to_string(a), to_string(v)} end),
       "modules" =>
-        Map.new(entries, fn {m, bin} -> {Atom.to_string(m), Hotcode.Hash.code(bin)} end)
+        Map.new(entries, fn {m, bin} -> {Atom.to_string(m), Hotcode.Hash.code(bin)} end),
+      "new_apps" => opts |> Keyword.get(:new_apps, %{}) |> Map.keys() |> Enum.sort()
     }
 
     files =
       [{"manifest.json", Hotcode.JSON.encode!(manifest)}] ++
-        for {m, bin} <- entries, do: {"ebin/#{m}.beam", bin}
+        for({m, bin} <- entries, do: {"ebin/#{m}.beam", bin}) ++
+        for {app, text} <- Keyword.get(opts, :new_apps, %{}), do: {"app/#{app}.app", text}
 
     pack(files)
   end
@@ -110,7 +117,8 @@ defmodule Hotcode.Bundle do
          # lists exactly the beams the archive holds
          :ok <- same_names(manifest, files),
          {:ok, modules} <- beams(files),
-         :ok <- check(manifest, modules) do
+         :ok <- check(manifest, modules),
+         {:ok, new_apps} <- new_apps(manifest, files) do
       {:ok,
        %__MODULE__{
          version: manifest["version"],
@@ -121,11 +129,26 @@ defmodule Hotcode.Bundle do
          removed: existing_atoms(manifest["removed"] || []),
          apps: apps_of(manifest, modules),
          versions: versions_of(manifest),
+         new_apps: new_apps,
          # as written in the manifest: what the signer must be shown, even for modules
          # that are not atoms on the signer's machine
          removed_names: Enum.filter(manifest["removed"] || [], &is_binary/1)
        }}
     end
+  end
+
+  @max_app_file 64 * 1024
+
+  # the `.app` files of the applications the patch adds: exactly those the manifest names. Kept
+  # as text: `Hotcode.NewApps` parses it, once the signatures are verified
+  defp new_apps(manifest, files) do
+    held = for {"app/" <> name, text} <- files, into: %{}, do: {Path.rootname(name), text}
+    named = manifest["new_apps"] || []
+
+    if is_list(named) and Enum.sort(named) == Enum.sort(Map.keys(held)) and
+         Enum.all?(held, fn {_, text} -> byte_size(text) <= @max_app_file end),
+       do: {:ok, held},
+       else: {:error, :manifest_mismatch}
   end
 
   defp versions_of(manifest) do

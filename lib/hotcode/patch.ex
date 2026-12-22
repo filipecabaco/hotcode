@@ -17,6 +17,15 @@ defmodule Hotcode.Patch do
   `dirs` is `[{app_name | :consolidated, ebin_dir}]`; consolidated beams win over
   the regular beam of the same protocol.
 
+  ## Dependencies ship whole
+
+  A build that needs an application the node does not have, or that would ship only part of a
+  dependency whose version changed, is refused with `{:error, {:dependencies, entries}}`
+  (`Hotcode.Dependencies`). `opts[:keep]` names applications to leave out entirely;
+  `opts[:own]` names the project's own applications. The summary lists every new or changed
+  application under `:dependencies`. `opts[:add]` names new applications to ship with their
+  `.app` files (`Hotcode.NewApps`); they are listed under `:new_apps`.
+
   ## Which module policy applies
 
   Two prefix lists can limit what ships: `opts[:allowed_prefixes]` (the builder's own
@@ -42,7 +51,8 @@ defmodule Hotcode.Patch do
   def build(remote, dirs, opts \\ []) do
     local = read(dirs)
     remote_modules = remote["modules"]
-    remote_apps = remote["apps"] |> Map.keys() |> MapSet.new()
+    add = Keyword.get(opts, :add, [])
+    remote_apps = remote["apps"] |> Map.keys() |> MapSet.new() |> MapSet.union(MapSet.new(add))
 
     local_apps =
       for {app, _} <- dirs, app != :consolidated, into: MapSet.new(), do: Atom.to_string(app)
@@ -67,20 +77,47 @@ defmodule Hotcode.Patch do
     # made of them: the manifest may come from anywhere (`--manifest FILE`).
     allowed? = allowed_fun([Keyword.get(opts, :allowed_prefixes, []), remote_prefixes(remote)])
 
+    # a kept application ships nothing at all, so it is never half old and half new
+    keep = Keyword.get(opts, :keep, [])
+    app_of = fn name -> app_name(local[name], remote_modules[name]) end
+    changed = Enum.reject(changed, &(app_of.(&1) in keep))
+    removed = Enum.reject(removed, &(app_of.(&1) in keep))
+
     {changed, skipped_changed} = Enum.split_with(changed, allowed?)
     {removed, skipped_removed} = Enum.split_with(removed, allowed?)
     skipped = Enum.sort(skipped_changed ++ skipped_removed)
     findings = not_shipped_impls(skipped_changed, local)
     warn(findings)
 
-    package(changed, removed, skipped, %{
-      local: local,
-      remote: remote,
-      dirs: dirs,
-      opts: opts,
-      findings: findings
-    })
+    dependencies =
+      Hotcode.Dependencies.report(dirs, remote["apps"],
+        shipped: Enum.group_by(changed ++ removed, app_of),
+        skipped: Enum.group_by(skipped, app_of),
+        keep: keep,
+        add: add,
+        from_build: remote["source"] == "build",
+        own: Keyword.get(opts, :own, [])
+      )
+
+    case Hotcode.Dependencies.blocked(dependencies) do
+      [] ->
+        package(changed, removed, skipped, %{
+          local: local,
+          remote: remote,
+          dirs: dirs,
+          opts: opts,
+          findings: findings,
+          dependencies: dependencies
+        })
+
+      blocked ->
+        {:error, {:dependencies, blocked}}
+    end
   end
+
+  # the application of a module: from the build, else (a removed module) from the node
+  defp app_name(%{app: app}, _remote), do: Atom.to_string(app)
+  defp app_name(nil, remote), do: remote["app"]
 
   defp package([], [], [], _ctx), do: :no_changes
   defp package([], [], skipped, _ctx), do: {:no_changes, skipped}
@@ -97,13 +134,21 @@ defmodule Hotcode.Patch do
 
     versions = app_versions(changed, local, dirs)
 
+    new_apps =
+      for %{status: :adds, app: app} <- ctx.dependencies,
+          {dir_app, dir} <- dirs,
+          Atom.to_string(dir_app) == app,
+          into: %{},
+          do: {app, File.read!(Path.join(dir, "#{app}.app"))}
+
     with {:ok, binary} <-
            Hotcode.Bundle.build(entries, version,
              removed: removed,
              apps: apps,
-             versions: versions
+             versions: versions,
+             new_apps: new_apps
            ) do
-      ctx = Map.merge(ctx, %{version: version, versions: versions})
+      ctx = Map.merge(ctx, %{version: version, versions: versions, new_apps: Map.keys(new_apps)})
       {:ok, binary, summary(binary, changed, removed, skipped, ctx)}
     end
   end
@@ -126,6 +171,8 @@ defmodule Hotcode.Patch do
       removed: Enum.sort(removed),
       skipped: skipped,
       findings: ctx.findings,
+      dependencies: ctx.dependencies,
+      new_apps: ctx.new_apps,
       bumps: bumps(ctx.versions, remote["apps"]),
       base: base,
       bytes: byte_size(binary)

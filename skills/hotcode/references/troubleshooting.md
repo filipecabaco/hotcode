@@ -41,6 +41,8 @@ mix hotcode.deploy TARGET --key K --dry-run
 | `:application_callback` | the patch changes a module with the `Application` behaviour: move that change to a normal release, or move the logic out of the Application module first (in a release) |
 | `:nif`, `:on_load` (replacing) | NIF and `@on_load` changes go out as a release, or as a new module beside the old one |
 | `:major_bump` | a dependency's major, `0.x` minor, downgrade or non-semver change: show the human the changelog; only they decide `--accept-major APP` |
+| "the dependencies cannot ship whole" (build) | a new dependency, or only part of one is allowed: show the human the list; they choose a release, the missing prefix, `--keep-dep APP` or `--add-app APP` |
+| `{:new_app, app, reason}`, `{:unsigned_new_apps, apps}` | an added application was refused or did not start; nothing changed. `:not_permitted` means the node's `allow_new_apps` (the human's decision); otherwise see Hotcode's troubleshooting guide |
 | `:no_rollback_binary` | the node's beams on disk differ from what is loaded (a dev node deploying from its own `_build`): deploy from another build directory, or restart the node onto a known release |
 | `:self_upgrade` | Hotcode itself changed: upgrade it with a normal release |
 | `:unloadable` | usually an OTP mismatch |

@@ -404,6 +404,9 @@ defmodule Hotcode.CLI do
     if info.restart_apps != [],
       do: say("  RESTARTS:    #{list.(info.restart_apps)} (in place)")
 
+    if info.add_apps != [],
+      do: say("  ADDS:        application #{list.(info.add_apps)}")
+
     if info.accept_major != [],
       do: say("  ACCEPTS:     breaking version changes of #{list.(info.accept_major)}")
 
@@ -746,6 +749,9 @@ defmodule Hotcode.CLI do
 
     for b <- Map.get(s, :bumps, []),
         do: say("  dependency #{b.app} #{b.from} -> #{b.to} (#{b.kind})")
+
+    for d <- Map.get(s, :dependencies, []),
+        do: say("  #{Hotcode.Dependencies.describe(d)}")
 
     for m <- s.changed ++ s.new, do: say("  ~ #{m}")
     for m <- s.removed, do: say("  - #{m}")

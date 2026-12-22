@@ -28,7 +28,7 @@ Add Hotcode to your deps:
 # mix.exs
 defp deps do
   [
-    {:hotcode, "~> 0.1.0"},
+    {:hotcode, "~> 0.2.0"},
     # only needed if you want the HTTP deploy endpoint
     {:plug, "~> 1.20"},
     {:bandit, "~> 1.12"}
