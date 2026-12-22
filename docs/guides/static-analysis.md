@@ -12,7 +12,7 @@ Credo is an optional dependency, so list it in your own project next to Hotcode:
 ```elixir
 # mix.exs
 {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
-{:hotcode, "~> 0.1.0"}
+{:hotcode, "~> 0.2.0"}
 ```
 
 **Run the rules once, with no configuration:**

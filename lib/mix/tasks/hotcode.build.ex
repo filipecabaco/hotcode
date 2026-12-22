@@ -2,7 +2,7 @@ defmodule Mix.Tasks.Hotcode.Build do
   @shortdoc "Builds an unsigned patch envelope against a live node or a saved manifest"
   @moduledoc """
       mix hotcode.build TARGET --out patch.hcp [--key FILE] [--force] [--ttl-minutes 15]
-        [--requires VERSION] [--auto-rollback-after 120s [--auto-rollback-attempts N]] [--json]
+        [--requires VERSION] [--keep-dep APP] [--add-app APP] [--auto-rollback-after 120s [--auto-rollback-attempts N]] [--json]
       mix hotcode.build --manifest manifest.json --out patch.hcp [--audience NAME] [...]
 
   Compiles, asks the node what it runs, and writes the smallest patch as an
@@ -24,6 +24,15 @@ defmodule Mix.Tasks.Hotcode.Build do
   `--accept-major APP` (repeatable) records that the signers accept a semver-major bump, a
   downgrade or a non-semver version of that application (usually a dependency). Without it
   the node refuses such a patch.
+
+  The build is refused when it needs an application the node does not have, or when a
+  dependency changes version but not all of its changed modules may ship
+  (`Hotcode.Dependencies`): add the prefix to `allowed_prefixes`, or cut a release.
+  `--add-app APP` (repeatable) ships a new application with its supervision tree and records it
+  in the signed statement; the node's operator must also list it in
+  `config :hotcode, allow_new_apps:` (`Hotcode.NewApps`).
+  `--keep-dep APP` (repeatable) leaves that application out instead: none of its modules ship.
+  For a new application that means code calling it fails.
 
   `--requires VERSION` (repeatable) makes the patch refuse to apply on a node, and a cluster roll
   refuse to start, unless that earlier release is live on EVERY node (a `--local` push or a direct
@@ -77,6 +86,8 @@ defmodule Mix.Tasks.Hotcode.Build do
               version: :string,
               restart_app: [:string, :keep],
               accept_major: [:string, :keep],
+              keep_dep: [:string, :keep],
+              add_app: [:string, :keep],
               requires: [:string, :keep],
               auto_rollback_after: :string,
               auto_rollback_attempts: :integer
@@ -152,7 +163,13 @@ defmodule Mix.Tasks.Hotcode.Build do
            Hotcode.Patch.build(
              remote,
              Hotcode.CLI.compile_dirs(),
-             Keyword.take(opts, [:version]) ++ [allowed_prefixes: local_prefixes()]
+             Keyword.take(opts, [:version]) ++
+               [
+                 allowed_prefixes: local_prefixes(),
+                 keep: Keyword.get_values(opts, :keep_dep),
+                 add: Keyword.get_values(opts, :add_app),
+                 own: own_apps()
+               ]
            ) do
       envelope =
         Hotcode.Envelope.build(bundle,
@@ -160,6 +177,7 @@ defmodule Mix.Tasks.Hotcode.Build do
           base: summary.base,
           force: opts[:force] || false,
           restart_apps: Keyword.get_values(opts, :restart_app),
+          add_apps: summary.new_apps,
           accept_major: Keyword.get_values(opts, :accept_major),
           requires: Keyword.get_values(opts, :requires),
           auto_rollback: Hotcode.CLI.auto_rollback_opt(opts),
@@ -171,8 +189,32 @@ defmodule Mix.Tasks.Hotcode.Build do
     else
       :no_changes -> :no_changes
       {:no_changes, skipped} -> {:no_changes, skipped}
+      {:error, {:dependencies, blocked} = reason} -> refuse_dependencies(blocked, reason)
       {:error, reason} -> Hotcode.CLI.fail_reason("hotcode", reason)
     end
+  end
+
+  # an umbrella's applications, else the project's one
+  defp own_apps do
+    apps =
+      case Mix.Project.apps_paths() do
+        nil -> [Mix.Project.config()[:app]]
+        paths -> Map.keys(paths)
+      end
+
+    Enum.map(apps, &to_string/1)
+  end
+
+  defp refuse_dependencies(blocked, reason) do
+    lines = Enum.map_join(blocked, "\n", &("  " <> Hotcode.Dependencies.describe(&1)))
+
+    Hotcode.CLI.fail(
+      :refused,
+      "hotcode: the dependencies cannot ship whole:\n#{lines}\n" <>
+        "Cut a release, allow the missing prefixes, or leave an application out with " <>
+        "--keep-dep APP, or add a new one with --add-app APP. Check MIX_ENV matches the node's.",
+      reason
+    )
   end
 
   defp remote_manifest(nil, opts) do

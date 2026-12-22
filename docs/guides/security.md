@@ -53,6 +53,7 @@ A deploy is a signed *statement* plus the patch it describes. The statement bind
 | `force` | overriding the analyzer's blocks without the signers saying so |
 | `restart_apps` | restarting an application in place without the signers saying so |
 | `accept_major` | a major bump, a downgrade or a non-semver version of an application without the signers saying so |
+| `add_apps` (only when the patch adds one) | a new application being loaded and started without the signers saying so. The node's `allow_new_apps` has to name it too |
 | `requires` | applying a release before the one it depends on |
 | `auto_rollback` (optional) | an automatic cluster-wide undo its signers did not authorize ([below](#the-deadman-rollback-and-a-stolen-key)) |
 | `rollout` (optional) | nodes spreading the release among themselves without the signers saying so, or outside the limits they set ([below](#the-rollout-policy-and-a-compromised-node)) |
@@ -403,6 +404,8 @@ the signers set.
 - [ ] alerting on audit events `rejected`, `lockout`, `node_locked`, `deploy_crashed`
 - [ ] `allow_app_restart` **empty** unless you have tested in-place restarts against your
       real application tree
+- [ ] `allow_new_apps` lists only applications you intend to add; an added application is new code
+      running its own processes, so review it like any dependency
 - [ ] `unsafe_allow_unsigned` **not** set (the node logs an error at boot if it is)
 - [ ] a documented procedure for revoking a key and for the [runbook](operations.md#runbook)
 

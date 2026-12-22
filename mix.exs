@@ -1,7 +1,7 @@
 defmodule Hotcode.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.2.0"
   @source_url "https://github.com/filipecabaco/hotcode"
   @description "Hot code upgrades for running Elixir applications: signed patches, state migration, cluster rollouts and rollback."
 
@@ -164,6 +164,8 @@ defmodule Hotcode.MixProject do
         "Entry points": [Hotcode, Hotcode.Semver],
         "Building patches": [
           Hotcode.Patch,
+          Hotcode.Dependencies,
+          Hotcode.NewApps,
           Hotcode.Manifest,
           Hotcode.Bundle,
           Hotcode.Hash,

@@ -87,6 +87,7 @@ It will not:
 
 * generate, read, move or commit private keys, or put one in config, an image or CI files;
 * weaken trust: no `--force`, `unsafe_allow_unsigned`, `insecure_http`, lower `threshold` or broad
-  `allowed_prefixes`, and no `allow_app_restart` or `--accept-major` decision on your behalf;
+  `allowed_prefixes`, and no `allow_app_restart`, `allow_new_apps`,
+  `--add-app` or `--accept-major` decision on your behalf;
 * deploy, restart or roll back a node, commit, branch or push, unless you ask for that action;
 * claim a hot deploy works without tests and a `--dry-run` against a real node.

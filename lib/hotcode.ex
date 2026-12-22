@@ -8,7 +8,7 @@ defmodule Hotcode do
   ## Setup
 
       # mix.exs
-      {:hotcode, "~> 0.1.0"}
+      {:hotcode, "~> 0.2.0"}
 
       # config/runtime.exs
       config :hotcode,

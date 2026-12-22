@@ -2,7 +2,7 @@
 
 A clustered Phoenix LiveView dashboard running as a StatefulSet on a local Kubernetes
 (OrbStack), with Postgres, and clients that call it from Docker containers outside the cluster. Each
-of its twelve releases has its own colour. You can watch a deploy roll across the pods while the
+of its thirteen releases has its own colour. You can watch a deploy roll across the pods while the
 websockets, Postgres connections and processes stay where they were.
 
 | on the dashboard | what it shows |
@@ -36,7 +36,7 @@ if it dies, started again at login, logging to `~/Library/Logs/hotcode-demo-pane
 is a detached process. `elixir ctl.exs panel` (re)starts it, `elixir ctl.exs panel stop` stops
 it, and `elixir ctl.exs stop` removes it along with the cluster.
 
-The control panel lists the twelve versions. Click one to move the cluster there, and watch the
+The control panel lists the thirteen versions. Click one to move the cluster there, and watch the
 real `mix hotcode.*` output. It also has buttons for status, reset demo (a clean console, and every
 counter back to 0 in place: no pod restarts, no client reconnects), scale (6/12/20) and bake. Every
 action runs `ctl.exs`, one at a time (a second one, from the panel or a terminal, is refused), so
@@ -49,6 +49,7 @@ elixir ctl.exs down         # undo the last deploy
 elixir ctl.exs goto 7       # up: ONE patch straight to v7, every migration step in between
 elixir ctl.exs goto 3       # down: signed rollbacks to exactly what ran before, then up if needed
 elixir ctl.exs status       # mix hotcode.status: one line per pod, consistent or not
+elixir ctl.exs apps         # v13: does :beacon run on each pod, and has the pod restarted?
 elixir ctl.exs reset-metrics  # errors, reconnects, lost pings back to 0, in place
 elixir ctl.exs reset-clients  # restart the client containers instead (spreads them after a scale-up)
 elixir ctl.exs kill         # delete a random pod: its replacement catches up before it is Ready
@@ -71,6 +72,7 @@ elixir ctl.exs stop
 | v10 | sequence numbers skip (red) | **caught**: the health check sees client errors on the first upgraded pod, and Hotcode rolls back every pod it upgraded. No other pod ever runs it |
 | v11 | the fix (emerald) | passes the health check on every pod, pod by pod |
 | v12 | how the UDP server is started (indigo) | a process **replaced** under traffic: it cannot change in place, so a new one takes its socket and its counts. Not one of the 16 devices loses a datagram, and the HTTP connections stay |
+| v13 | a new dependency, `:beacon` (`versions/v13/vendor/beacon`), with its own supervision tree (teal) | an **application added** to running pods: signed with `--add-app beacon`, allowed by `allow_new_apps`, started before any code is switched, and the health check requires it to tick. `elixir ctl.exs apps` asks every pod, and shows the pods were not restarted. Rolling back stops and removes it |
 
 ### Every protocol
 

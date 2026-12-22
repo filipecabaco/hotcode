@@ -51,6 +51,7 @@ defmodule Hotcode.Loader do
     Bundle,
     Guard,
     Hook,
+    NewApps,
     Store,
     StructMigrator,
     Supervision,
@@ -560,13 +561,17 @@ defmodule Hotcode.Loader do
           )
         )
 
+        # the old code is back, so nothing calls the added applications any more
+        added = Map.get(entry, :new_apps, [])
+        NewApps.uninstall(added)
+
         current =
-          Enum.reduce(entry.previous, st.current, fn
+          Enum.reduce(entry.previous, Map.drop(st.current, Enum.flat_map(added, & &1.modules)), fn
             {m, nil}, acc -> Map.delete(acc, m)
             {m, bin}, acc -> Map.put(acc, m, bin)
           end)
 
-        Store.drop_last()
+        Store.drop(entry[:stored], entry.seq)
         # a rolled-back patch must not come back from the store at the next boot
         if entry.seq, do: Store.revoke(entry.seq)
 
@@ -574,6 +579,7 @@ defmodule Hotcode.Loader do
         # it unloaded (those the undone patch had added)
         report =
           Map.merge(report, %{
+            removed_apps: Enum.map(added, & &1.app),
             modules: Enum.sort(entry.mods),
             unloaded:
               entry.previous
@@ -747,7 +753,7 @@ defmodule Hotcode.Loader do
   defp run_deploy(bundle, st, opts, ctx) do
     t0 = System.monotonic_time(:millisecond)
 
-    case guarded(fn -> do_deploy(bundle, st, opts, t0) end) do
+    case guarded(fn -> deploy_with_apps(bundle, st, opts, t0) end) do
       {:ok, report, st} ->
         telemetry(:deploy, t0, bundle.version, :ok)
 
@@ -765,6 +771,82 @@ defmodule Hotcode.Loader do
         Audit.record(:failed, %{version: bundle.version, reason: inspect(reason, limit: 8)})
         {:reply, error, st}
     end
+  end
+
+  # New applications are loaded and started before anything existing is touched (nothing calls
+  # them yet), then the rest of the patch deploys as usual. Whatever stops that removes them.
+  defp deploy_with_apps(bundle, st, opts, t0) do
+    case NewApps.split(bundle) do
+      {[], _} ->
+        do_deploy(bundle, st, opts, t0)
+
+      {_pending, rest} ->
+        with {:ok, added} <- NewApps.install(bundle) do
+          try do
+            do_deploy(rest, st, opts, t0)
+          catch
+            kind, reason ->
+              NewApps.uninstall(added)
+              :erlang.raise(kind, reason, __STACKTRACE__)
+          else
+            {:ok, report, st2} ->
+              {:ok, Map.put(report, :new_apps, Enum.map(added, & &1.app)),
+               record_apps(st, st2, added, bundle, opts)}
+
+            error ->
+              NewApps.uninstall(added)
+              error
+          end
+        end
+    end
+  end
+
+  # The added applications join the stack entry of this deploy, so that its rollback stops them.
+  # A patch that only adds applications changed no existing code: it gets an entry of its own.
+  defp record_apps(before, after_deploy, added, bundle, opts) do
+    modules = Enum.flat_map(added, & &1.modules)
+
+    {entry, rest} =
+      if after_deploy.stack == before.stack do
+        stored = persist(bundle, %{}, opts)
+        {Map.put(empty_entry(bundle, before, opts), :stored, stored), before.stack}
+      else
+        {hd(after_deploy.stack), tl(after_deploy.stack)}
+      end
+
+    st = %{
+      after_deploy
+      | current:
+          Map.merge(after_deploy.current, Map.new(modules, &{&1, bundle.modules[&1].binary})),
+        owners: Map.merge(after_deploy.owners, Map.take(bundle.apps, modules)),
+        versions: Map.merge(after_deploy.versions, bundle.versions),
+        stack: [Map.put(entry, :new_apps, added) | rest],
+        version: bundle.version
+    }
+
+    publish_modules(st)
+  end
+
+  defp empty_entry(bundle, st, opts) do
+    %{
+      version: bundle.version,
+      previous_version: st.version,
+      mods: [],
+      changed: [],
+      seq: opts[:seq],
+      requires: Keyword.get(opts, :requires, []),
+      auto_rollback: opts[:auto_rollback],
+      rollout: opts[:rollout],
+      applied_at: System.monotonic_time(:millisecond),
+      applied_at_wall: System.os_time(:millisecond),
+      owners_before: st.owners,
+      versions_before: st.versions,
+      restart: [],
+      previous: %{},
+      vsns: %{},
+      down: %{},
+      tables: []
+    }
   end
 
   # -- plan -----------------------------------------------------------------
@@ -1158,7 +1240,8 @@ defmodule Hotcode.Loader do
       tables: Hotcode.Table.describe(switch.tables)
     }
 
-    persisted = persist(bundle, switch.from, opts)
+    stored = persist(bundle, switch.from, opts)
+    entry = Map.put(entry, :stored, stored)
     loaded = for {m, b} <- new_bins, b != nil, into: %{}, do: {m, b}
 
     st = %{
@@ -1179,7 +1262,7 @@ defmodule Hotcode.Loader do
       "hotcode: deployed #{bundle.version}: #{length(plan.changed)} changed, #{length(plan.removed)} removed, #{migrated}/#{length(pids)} processes migrated"
     )
 
-    {:ok, report(plan, migrated, lingering, t0, persisted), st}
+    {:ok, report(plan, migrated, lingering, t0, stored != nil), st}
   end
 
   # A process could not be migrated, with the new code loaded.
@@ -1571,7 +1654,7 @@ defmodule Hotcode.Loader do
 
     # not when this patch was never stored (a replay at boot, a full disk): the last file on disk is
     # another release's
-    if persisted, do: Store.drop_last()
+    if persisted, do: Store.drop(entry[:stored], entry.seq)
 
     case undo_deploy(entry, stashes) do
       :ok ->
@@ -1775,7 +1858,11 @@ defmodule Hotcode.Loader do
   defp plan_checks(bundle, ctx, st) do
     with :ok <- check_base(ctx.statement, bundle),
          :ok <- check_requires(ctx.requires, st),
-         do: {:ok, build_plan(bundle, st, apps(ctx.restart_apps), false, ctx.accept_major)}
+         :ok <- NewApps.check(bundle) do
+      {pending, rest} = NewApps.split(bundle)
+      plan = build_plan(rest, st, apps(ctx.restart_apps), false, ctx.accept_major)
+      {:ok, Map.put(plan, :new_apps, Enum.map(pending, &elem(&1, 0)))}
+    end
   end
 
   defp check_hooks_and_purge(%{changed: [], removed: []}), do: :ok
@@ -2460,17 +2547,17 @@ defmodule Hotcode.Loader do
   defp unwrap_vsn(other), do: other
 
   defp persist(bundle, from, opts) do
-    if Keyword.get(opts, :store, true), do: save_patch(bundle, from, opts), else: false
+    if Keyword.get(opts, :store, true), do: save_patch(bundle, from, opts)
   end
 
   defp save_patch(bundle, from, opts) do
     case Store.save(bundle, from, opts[:envelope]) do
-      :ok ->
-        true
+      {:ok, file} ->
+        file
 
       :disabled ->
         Logger.warning("hotcode: no :store_dir configured, this patch will be lost on restart")
-        false
+        nil
     end
   rescue
     e ->
@@ -2478,7 +2565,7 @@ defmodule Hotcode.Loader do
       # into an error, or leave the node deployed but unrecorded
       Logger.error("hotcode: could not persist the patch: #{Exception.message(e)}")
       Audit.record(:persist_failed, %{reason: Exception.message(e)})
-      false
+      nil
   end
 
   # MD5 of what is loaded right now (nil if not loaded): the "from" side of a

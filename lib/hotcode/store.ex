@@ -97,10 +97,14 @@ defmodule Hotcode.Store do
   end
 
   defp write(ext, bytes) do
-    path = Path.join(dir(), "#{String.pad_leading(Integer.to_string(next_seq()), 6, "0")}.#{ext}")
+    path = numbered(ext)
     atomic_write(path, bytes)
-    :ok
+    {:ok, path}
   end
+
+  # the path of the next file: they are numbered in the order they are written
+  defp numbered(ext),
+    do: Path.join(dir(), "#{String.pad_leading(Integer.to_string(next_seq()), 6, "0")}.#{ext}")
 
   @doc "Highest accepted `seq`, kept on disk so a restart cannot reopen the replay window."
   # The path is `store_dir` (operator configuration) and a fixed file name.
@@ -260,11 +264,27 @@ defmodule Hotcode.Store do
   end
 
   @doc false
-  # The path is `store_dir` (operator configuration) and a file name listed from it.
+  # Removes the files of ONE rolled-back or undone patch: the one `save/3` wrote for it, and any
+  # that holds its `seq` (a patch replayed at boot was not written by this run). Never "the newest
+  # file": a patch that was not stored would take an earlier, still live one with it.
+  # The paths are `store_dir` (operator configuration) and file names listed from it.
   # sobelow_skip ["Traversal.FileModule"]
-  def drop_last do
-    if enabled?(), do: files() |> List.last() |> then(&(&1 && File.rm(&1)))
+  def drop(written, seq) do
+    if enabled?() do
+      for file <- files(), file == written or holds?(file, seq), do: File.rm(file)
+    end
+
     :ok
+  end
+
+  defp holds?(_file, nil), do: false
+
+  defp holds?(file, seq) do
+    case Path.extname(file) do
+      ".hcp" -> match?({:ok, %{seq: ^seq}}, label(file))
+      # unsigned: its number is its seq
+      ".patch" -> String.to_integer(Path.basename(file, ".patch")) == seq
+    end
   end
 
   @doc """
@@ -280,7 +300,9 @@ defmodule Hotcode.Store do
         Logger.warning("hotcode: node is locked; not replaying stored patches")
 
       true ->
-        do_reapply(sources(), 0, revoked())
+        sources = sources()
+        do_reapply(sources, 0, revoked())
+        if enabled?() and Enum.any?(sources, &match?({:fetched, _, _, _}, &1)), do: renumber()
     end
 
     :ok
@@ -288,6 +310,25 @@ defmodule Hotcode.Store do
     e ->
       Logger.error("hotcode: could not re-apply stored patches: #{Exception.message(e)}")
       :ok
+  end
+
+  # A fetched envelope is written after the local files, even when it is older than one of them.
+  # Without the fetch source the next boot replays in file order and would refuse it as out of
+  # order, so the file numbers are put back in seq order. Only after a replay that had fetched
+  # envelopes: a store someone reordered by hand is still refused.
+  # The paths are `store_dir` (operator configuration) and file names listed from it.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp renumber do
+    labelled =
+      for file <- files(), Path.extname(file) == ".hcp", {:ok, %{seq: seq}} <- [label(file)] do
+        {seq, file}
+      end
+
+    if labelled != Enum.sort(labelled) do
+      for {_, file} <- Enum.sort(labelled), do: File.rename!(file, numbered("hcp"))
+    end
+
+    :ok
   end
 
   @doc """
@@ -528,9 +569,7 @@ defmodule Hotcode.Store do
       Enum.reduce_while(all, %{}, fn source, acc ->
         case load(source) do
           {:ok, bundle, _force, _seq, _base, _apps, _major, _signed} ->
-            to = Map.new(bundle.modules, fn {m, %{md5: md5}} -> {Atom.to_string(m), md5} end)
-            to = Enum.reduce(bundle.removed, to, &Map.put(&2, Atom.to_string(&1), nil))
-            {:cont, Map.merge(acc, to)}
+            {:cont, Map.merge(acc, targets(bundle))}
 
           _ ->
             {:halt, :unknown}
@@ -567,7 +606,7 @@ defmodule Hotcode.Store do
 
   # a fetched envelope that applied is kept in store_dir too (when there is one), where peers
   # converging forward can pull it and where its rollback can be remembered
-  defp keep({:fetched, _, bin, _}), do: if(enabled?(), do: write("hcp", bin), else: :ok)
+  defp keep({:fetched, _, bin, _}), do: if(enabled?(), do: write("hcp", bin))
   defp keep(_), do: :ok
 
   # -> {:ok, bundle, force, seq, base}  where base: %{module_name => md5 | nil}
@@ -647,13 +686,16 @@ defmodule Hotcode.Store do
   # A patch fits while every module it touches is still at the statement's `base`,
   # or already at the patch's own version.
   defp stale?(bundle, base) do
-    to = Map.new(bundle.modules, fn {m, %{md5: md5}} -> {Atom.to_string(m), md5} end)
-    to = Enum.reduce(bundle.removed, to, &Map.put(&2, Atom.to_string(&1), nil))
-
-    Enum.any?(to, fn {name, target} ->
+    Enum.any?(targets(bundle), fn {name, target} ->
       current = current_md5(name)
       current != target and current != base[name]
     end)
+  end
+
+  # what a patch leaves each module it touches at: its md5, or nil when it removes it
+  defp targets(bundle) do
+    to = Map.new(bundle.modules, fn {m, %{md5: md5}} -> {Atom.to_string(m), md5} end)
+    Enum.reduce(bundle.removed, to, &Map.put(&2, Atom.to_string(&1), nil))
   end
 
   # Loaded code if any, else whatever the code path would load at first use.

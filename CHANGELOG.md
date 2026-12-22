@@ -6,6 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+Upgrading Hotcode itself needs a normal release, as always.
+
+### Added
+
+- Dependencies ship whole or the build is refused (`Hotcode.Dependencies`): a new application
+  the running ones need, or a version change whose modules are only partly inside
+  `allowed_prefixes`, stops `mix hotcode.build` and `deploy`. Before, a new application's
+  modules were left out without a word. `--keep-dep APP` leaves one out on purpose.
+- A patch can add a new application and start its supervision tree: `--add-app APP`, named in the
+  signed statement and allowed by each node's `config :hotcode, allow_new_apps: [...]`. A rollback
+  stops and removes it. No `priv/`, NIFs or `@on_load`. Every node needs 0.2.0: 0.1.0 would load
+  the modules without starting the application.
+
+### Fixed
+
+- A rollback removes the stored file of the patch it undoes, not the newest one. When that patch
+  had not been written (a full disk), an earlier, still live patch was deleted and lost at the
+  next restart.
+- A patch from `store_fetch` that is older than one in `store_dir` no longer breaks the next boot
+  without the fetch source: it was refused as out of order, together with the files after it.
+
 ## [0.1.0] - 2026-12-10
 
 The first release. Hotcode deploys changed modules to a running Elixir application and keeps its

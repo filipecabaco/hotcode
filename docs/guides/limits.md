@@ -19,6 +19,10 @@ are in [How it works](how-it-works.md#pitfalls-it-does-not-solve).
   Hotcode does not replace the list, because the call release upgrades use
   (`change_application_data` of `:application_controller`) also drops environment values set at
   runtime.
+* A patch adds an application only when asked to (`--add-app`) and allowed by the node
+  (`allow_new_apps`), and never one with `priv/`, a NIF, `@on_load` or included applications,
+  or one that depends on Hotcode. Without that the build refuses a new dependency
+  (see [Adding an application](operations.md#adding-an-application)).
 * A dependency bump does not change that dependency's `.app` file or `priv/`. The node keeps
   reporting the version it booted with (Hotcode tracks the deployed one), and a rolling restart
   brings it onto the new `mix.lock`. See [Dependency bumps](operations.md#dependency-bumps).

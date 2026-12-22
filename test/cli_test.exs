@@ -196,6 +196,7 @@ defmodule Hotcode.CLITest do
         expires_at: nil,
         force: true,
         restart_apps: [evil],
+        add_apps: [evil],
         accept_major: [evil],
         requires: [evil],
         versions: [{evil, "1"}],

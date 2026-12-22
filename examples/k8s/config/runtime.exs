@@ -34,7 +34,9 @@ if public_key = System.get_env("HOTCODE_PUBKEY") do
   config :hotcode,
     trusted_keys: [%{name: "operator", public: public_key}],
     audience: System.get_env("HOTCODE_AUDIENCE", "demo-k8s"),
-    allowed_prefixes: ["Demo", "DemoWeb"],
+    allowed_prefixes: ["Demo", "DemoWeb", "Beacon"],
+    # v13 adds this application to the running pods: the operator has to name it here
+    allow_new_apps: [:beacon],
     # v12 changes this child's spec, so the process is replaced: keep its state and UDP socket
     retain_state: [Demo.Udp],
     # one PersistentVolume per pod (volumeClaimTemplates): patches survive a pod restart

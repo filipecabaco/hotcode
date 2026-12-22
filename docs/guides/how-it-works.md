@@ -25,9 +25,12 @@ compile  ──▶  GET /manifest  ──▶  diff  ──▶  pack  ──▶  
 * **Diff** (`Hotcode.Patch`): a module ships when its digest differs from the node's, or
   when the node does not have it but a running application owns it. A module is removed when
   its application is part of your build and the module is gone. Hotcode itself and
-  applications the node is not running are never shipped.
+  applications the node is not running are never shipped, except an application you add with
+  `--add-app`.
+* **Dependencies** (`Hotcode.Dependencies`): a dependency ships whole or the build stops and says
+  why: a new application, or a version change with modules outside `allowed_prefixes`.
 * **Pack** (`Hotcode.Bundle`): a `.tar.gz` of the changed beams plus a manifest of their
-  digests.
+  digests, and the `.app` file of each added application.
 * **Envelope** (`Hotcode.Envelope`): the patch plus a *statement* about it (audience, expiry,
   the code it replaces, flags) plus signatures over that statement.
 
@@ -219,13 +222,20 @@ on the old code.
 A locked node refuses every deploy until an operator has looked and called
 `Hotcode.unlock/0`. See the [runbook](operations.md#runbook).
 
+### Added applications
+
+An application the patch adds (`Hotcode.NewApps`) is loaded and started before step 1 of the
+switch above touches anything existing: nothing calls its modules yet and no process is suspended.
+If it does not start, or the rest of the deploy fails, it is stopped and removed. The rest of the
+patch then goes through the steps as usual.
+
 ## Rollback
 
 A rollback is a signed statement that names the version it undoes. The node downgrades state
 first (while the new code is still loaded), then reloads the old binaries, lets each changed
 supervisor re-read its child specs from the old code, and reconciles its children. It first
 checks that the old code *can* be put back, so it never downgrades state it cannot then match
-with code.
+with code. Applications the deploy added are stopped and removed last, once the old code is back.
 
 ## After a restart
 
@@ -238,6 +248,7 @@ only while it still fits:
 * one whose modules are at neither its base nor its version (the release moved on) is
   discarded, along with every later patch. They are logged as `superseded` when the release
   already contains the code they lead to, and as `rejected` otherwise;
+* an added application is added again, unless the release the node booted already has it;
 * a rolled-back patch is recorded in a revoked set and never replayed;
 * a node started locked replays nothing.
 
@@ -260,6 +271,7 @@ joined the cluster (your `mix` task, a remote shell) are not deploy targets.
 | `Hotcode.Loader` | the deploy/rollback state machine |
 | `Hotcode.Trust`, `Envelope`, `Guard`, `Audit` | authorization, brakes, trail |
 | `Hotcode.Patch`, `Manifest`, `Bundle`, `Hash` | building and diffing |
+| `Hotcode.Dependencies`, `NewApps` | what ships of each dependency; adding an application |
 | `Hotcode.Analyzer` | preflight findings |
 | `Hotcode.StructMigrator`, `Versioned`, `Table`, `Shadow` | state and table migration, checks on copies |
 | `Hotcode.Holder`, `Handoff`, `UDP`, `Swap`, `Supervision`, `AppSwap` | replacing processes without losing state or sockets |

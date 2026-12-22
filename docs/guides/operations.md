@@ -20,6 +20,7 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `server` | none | `[port: 4747, ip: {127,0,0,1}, tls: [certfile: "...", keyfile: "..."]]` |
 | `public_urls` | `[]` | the URLs operators and CI use to reach THIS node (`["https://node-a.internal:4747", "https://10.0.0.5:4747"]`, as written in `--targets`). Every request signs the address it was sent to; with this set the node refuses a request signed for any other address, so a hostile fleet target cannot relay an operator's signed request to it. Empty: any address is accepted. See [The HTTP endpoint](security.md#the-http-endpoint) |
 | `allow_app_restart` | `[]` | applications that may be restarted in place (the signers must also ask) |
+| `allow_new_apps` | `[]` | applications a patch may add and start (the signers must also ask). See [Adding an application](#adding-an-application) |
 | `retain_state` | `[]` | supervisor child ids whose state survives a spec change |
 | `supervision` | `:auto` | `:report` reports child changes instead of applying them |
 | `carriers` | `[]` | modules **outside** `allowed_prefixes` whose processes hold *your* structs and should be struct-migrated too |
@@ -69,7 +70,7 @@ and alerts after `attempts` pulls, `backoff_ms` apart and doubling.
 | task | purpose |
 |---|---|
 | `mix hotcode.gen_key NAME` | create an Ed25519 key pair (private key `0600`, never overwritten) |
-| `mix hotcode.build TARGET --out FILE` | diff your build against the live node and write an unsigned envelope. Options: `--restart-app APP` (repeatable), `--accept-major APP` (repeatable), `--requires VERSION` (repeatable), `--force`, `--ttl-minutes N`, `--version V`, `--auto-rollback-after D`, the `--rollout-*` flags and `--require-promote` ([Rolling out to a large cluster](epidemic-rollout.md#the-signed-policy)), `--cacert PEM`, `--json` |
+| `mix hotcode.build TARGET --out FILE` | diff your build against the live node and write an unsigned envelope. Options: `--restart-app APP` (repeatable), `--accept-major APP` (repeatable), `--add-app APP` (repeatable, [adds an application](#adding-an-application)), `--keep-dep APP` (repeatable, leaves a dependency out), `--requires VERSION` (repeatable), `--force`, `--ttl-minutes N`, `--version V`, `--auto-rollback-after D`, the `--rollout-*` flags and `--require-promote` ([Rolling out to a large cluster](epidemic-rollout.md#the-signed-policy)), `--cacert PEM`, `--json` |
 | `mix hotcode.build --manifest FILE --out FILE` | the same, against a manifest saved at release time instead of a live node ([Building without reaching the node](ci.md#building-without-reaching-the-node)) |
 | `mix hotcode.manifest --out FILE` | save the manifest of a build or of an assembled release (`--release DIR`), for `build --manifest` |
 | `mix hotcode.sign FILE --key K` | show what it authorizes, ask, add a signature. `--yes` skips the question |
@@ -423,8 +424,51 @@ and recipes for Fly.io, ECS and an SSH tunnel are in
 
 Bumping a dependency is an ordinary deploy: `mix deps.update`, `mix hotcode.deploy`. The build
 diffs every application in `_build`, so the changed modules of the dependency are shipped
-together with your own, and re-consolidated protocols travel with them. Three things decide
-whether it is allowed:
+together with your own, and re-consolidated protocols travel with them.
+
+**A dependency ships whole, or the build is refused.** Before anything is signed,
+`mix hotcode.build` lists every application that is new or changes version and refuses:
+
+* **a new application** the running ones need (by the `applications` of their `.app` files): the
+  code using it would fail on the node. [Add it](#adding-an-application), or cut a release.
+* **a partial update**: the version changes but some changed modules are outside
+  `allowed_prefixes`, so old and new code of the dependency would run together. Allow the
+  missing prefix, or cut a release.
+
+`--keep-dep APP` leaves an application out on purpose: none of its modules ship. The node's
+version stays behind, so later builds need the flag too until a release brings it up. A new
+application kept out means the code calling it fails. Your own applications are never refused
+as partial. Against a manifest saved from a build, a new OTP or Elixir application is not
+detected: that manifest lists only the applications in `_build`.
+
+### Adding an application
+
+A patch can add a new dependency to the running nodes and start its supervision tree:
+
+1. On each node, the operator allows it, and its prefix:
+   `config :hotcode, allow_new_apps: [:beacon]` with `"Beacon"` in `allowed_prefixes`. This is
+   node configuration, so it has to be in the release the node booted.
+2. Deploy with `--add-app beacon` (once for each application). The name is part of the signed
+   statement, and `mix hotcode.sign` shows it.
+
+The node loads the modules, loads the `.app` file and starts the application before any existing
+code is switched. If it does not start, the deploy fails and nothing has changed. A rollback
+restores the old code, then stops and removes the application. A restarted pod adds it again when
+it replays its stored patches.
+
+Limits:
+
+* No `priv/`, NIF, `@on_load` or included applications, and no dependency on `:hotcode`.
+* Its configuration is the `env` of its `.app` file: the node's release was built without it, so
+  no `config/*.exs` value from your new build reaches it. Persistent environment the node already
+  holds for it wins over the `.app` defaults.
+* It starts as `:temporary`: an exit does not take the node down, and nothing restarts it.
+* Every node needs Hotcode 0.2.0 or later. 0.1.0 ignores the added
+  application and would load its modules without starting it.
+
+The `examples/k8s` demo does this in v13.
+
+Three things decide whether a change that can ship is allowed:
 
 1. **`allowed_prefixes`.** A dependency's modules are shipped only if their prefix is listed
    (`"Phoenix.LiveView"`, `"Jason"`). Otherwise they are reported as *not shipped* and the node

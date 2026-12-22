@@ -15,6 +15,7 @@
 #                              pings, in place: nothing restarts, nothing reconnects
 #   elixir ctl.exs kill        delete a random pod: its replacement boots the image's release,
 #                              catches up with its peers (convergence), and only then is Ready
+#   elixir ctl.exs apps        ask every pod whether the added :beacon application runs (v13)
 #   elixir ctl.exs bake        build an image of the version the cluster runs and roll it out
 #                              (what CI should do after every hot deploy)
 #   elixir ctl.exs panel       (re)start the control panel at http://localhost:4100 as a service
@@ -73,7 +74,9 @@ defmodule Ctl do
   @builder "hotcode-demo-builder"
   @swarm_label "hotcode-demo=swarm"
   @swarm_size 4
-  @last 12
+  @last 13
+  # the applications a version adds to the running pods: the signers have to name them
+  @adds %{13 => ["beacon"]}
   # releases the cluster is expected to stop, and what stops them; never part of another
   # version's code (v11 is built on v8)
   @bad %{
@@ -102,7 +105,9 @@ defmodule Ctl do
     11 =>
       "the FIX for v10: healthy, so it rolls out pod by pod past every health check (emerald)",
     12 =>
-      "the UDP server's PROCESS is replaced: same socket, same counts, no datagram lost (indigo)"
+      "the UDP server's PROCESS is replaced: same socket, same counts, no datagram lost (indigo)",
+    13 =>
+      "a NEW dependency with a supervision tree (:beacon), added and started on every pod (teal)"
   }
 
   def main(["start" | _]), do: start()
@@ -114,6 +119,7 @@ defmodule Ctl do
     if File.exists?(run_file()), do: status(read_run()), else: fail("not started")
   end
 
+  def main(["apps" | _]), do: apps()
   def main(["versions" | _]), do: versions()
   def main(["reset-clients" | _]), do: with_run(fn _ -> reset_clients() end)
   def main(["scale", n | _]), do: with_run(fn _ -> scale(n) end)
@@ -126,7 +132,7 @@ defmodule Ctl do
 
   def main(_) do
     IO.puts(
-      "usage: elixir ctl.exs start | up | down | goto N | status | versions | scale N | kill | reset-clients | reset-metrics | bake | panel [stop] | stop"
+      "usage: elixir ctl.exs start | up | down | goto N | status | versions | scale N | kill | apps | reset-clients | reset-metrics | bake | panel [stop] | stop"
     )
 
     System.halt(2)
@@ -265,7 +271,13 @@ defmodule Ctl do
     step("up: v#{run["current"]} -> v#{v}  #{@changes[v]}")
     install(v)
     t0 = System.monotonic_time(:millisecond)
-    {out, status} = exec_live(["mix", "hotcode.deploy", @target, "--key", key()])
+
+    adds =
+      for o <- chain(v), o > run["current"], app <- Map.get(@adds, o, []), do: ["--add-app", app]
+
+    {out, status} =
+      exec_live(["mix", "hotcode.deploy", @target, "--key", key()] ++ Enum.concat(adds))
+
     ms = System.monotonic_time(:millisecond) - t0
 
     if status != 0 do
@@ -286,20 +298,62 @@ defmodule Ctl do
     IO.puts(
       "cluster now on v#{v} (#{ms} ms: compile, build, sign, port-forward, roll over every pod)"
     )
+
+    if adds != [], do: apps()
+  end
+
+  # Proof that an added application really runs: asked of every pod, beside its restart count
+  # (0 means the pod was never replaced, so the application was started in the running VM).
+  defp apps do
+    step(":beacon on every pod")
+
+    expr =
+      ~S|started = List.keymember?(Application.started_applications(), :beacon, 0); | <>
+        ~S|ticks = if started, do: apply(Beacon, :ticks, []), else: "-"; | <>
+        ~S|IO.puts("BEACON started=#{started} ticks=#{ticks}")|
+
+    for pod <- pods() do
+      out = sh!("kubectl", ["-n", @ns, "exec", pod, "-c", "demo", "--", "bin/demo", "rpc", expr])
+      [state] = Regex.run(~r/BEACON .*/, out) || ["?"]
+      restarts = pod_field(pod, "{.status.containerStatuses[0].restartCount}")
+      IO.puts("  #{pod}  restarts=#{restarts}  #{state}")
+    end
+  end
+
+  defp pods do
+    sh!("kubectl", [
+      "-n",
+      @ns,
+      "get",
+      "pods",
+      "-l",
+      "app=demo",
+      "-o",
+      "jsonpath={.items[*].metadata.name}"
+    ])
+    |> String.split()
   end
 
   # The builder's sources = the base, then each overlay up to v, in order. `docker cp` keeps
   # old modification times, and lib/demo.ex is the same size in most versions: without the touch,
   # Mix takes it for the file it already compiled, and the patch leaves it out.
   defp install(v) do
-    exec!(["rm", "-rf", "/build/app/lib"])
+    exec!(["rm", "-rf", "/build/app/lib", "/build/app/vendor"])
     sh!("docker", ["cp", Path.join(@root, "lib"), "#{@builder}:/build/app/lib"])
+    sh!("docker", ["cp", Path.join(@root, "mix.exs"), "#{@builder}:/build/app/mix.exs"])
 
     for o <- chain(v) do
-      overlay = Path.join(@root, "versions/v#{o}/lib") <> "/."
-      sh!("docker", ["cp", overlay, "#{@builder}:/build/app/lib/"])
+      version = Path.join(@root, "versions/v#{o}")
+      sh!("docker", ["cp", "#{version}/lib/.", "#{@builder}:/build/app/lib/"])
+
+      # a version that changes the dependencies also brings its mix.exs and the new sources
+      for extra <- ["mix.exs", "vendor"],
+          path = Path.join(version, extra),
+          File.exists?(path),
+          do: sh!("docker", ["cp", path, "#{@builder}:/build/app/"])
     end
 
+    exec!(~w(touch /build/app/mix.exs))
     exec!(~w(find /build/app/lib -name *.ex -exec touch {} +))
   end
 
