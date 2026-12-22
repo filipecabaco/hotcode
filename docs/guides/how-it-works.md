@@ -353,7 +353,7 @@ source.
   second deploy of their module (telemetry logs it). Attach with `&Mod.handle/4`.
 * **A worker that traps exits must check `Hotcode.Swap.swapping?/0` in `terminate/2`.** A
   `terminate/2` that closes its socket during a swap drops the connection its replacement was about
-  to get ([example](restart-free.md#terminate-2-of-a-swapped-process-check-swapping-0)).
+  to get ([example](restart-free.md#terminate2-of-a-swapped-process-check-swapping0)).
 * **`Swap` does not buffer what is sent by name during the gap.** For a moment a cast by name is
   dropped, a `send/2` to the name raises and a call exits. A call already waiting in the old
   mailbox is run by the new process, but its caller has exited, so a caller that retries runs it
