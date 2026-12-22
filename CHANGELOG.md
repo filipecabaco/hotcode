@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
 ### Added
 
 - The build says when the node still runs a dependency you removed: no patch unloads it.

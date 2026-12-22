@@ -133,7 +133,7 @@ The full list is in [Limits](docs/guides/limits.md).
 Hotcode needs Elixir 1.17 or later and OTP 26 to 29. On Elixir 1.17, also add `{:jason, "~> 1.4"}`.
 
 ```elixir
-{:hotcode, "~> 0.2.0"},
+{:hotcode, "~> 0.2.1"},
 {:plug, "~> 1.20"}, {:bandit, "~> 1.12"}      # only for the HTTP endpoint
 ```
 
