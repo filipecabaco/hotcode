@@ -1,6 +1,6 @@
 # UDP, HTTP/3 and other datagram protocols
 
-TCP gives each client its own socket. A UDP server usually binds one port and receives every
+TCP gives each client its own socket ([its guide](tcp.md)). A UDP server usually binds one port and receives every
 client's datagrams there, so replacing the process that owns it affects every client at once. This
 guide covers that process, HTTP/3, and which other protocols it matters for.
 

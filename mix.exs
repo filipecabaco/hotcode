@@ -97,6 +97,7 @@ defmodule Hotcode.MixProject do
           title: "Restart-free replacement",
           filename: "restart-free"
         ],
+        "docs/guides/tcp.md": [title: "TCP servers and clients", filename: "tcp"],
         "docs/guides/udp.md": [title: "UDP and HTTP/3", filename: "udp"],
         "docs/guides/clusters.md": [title: "Clusters and mixed versions", filename: "clusters"],
         "docs/guides/epidemic-rollout.md": [

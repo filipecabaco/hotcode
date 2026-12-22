@@ -168,7 +168,8 @@ defmodule Mix.Tasks.Hotcode.Build do
                  allowed_prefixes: local_prefixes(),
                  keep: Keyword.get_values(opts, :keep_dep),
                  add: Keyword.get_values(opts, :add_app),
-                 own: own_apps()
+                 own: own_apps(),
+                 project: project_apps()
                ]
            ) do
       envelope =
@@ -203,6 +204,14 @@ defmodule Mix.Tasks.Hotcode.Build do
       end
 
     Enum.map(apps, &to_string/1)
+  end
+
+  # The project's applications and dependencies as mix.exs has them now: `_build` may still hold a
+  # removed one. An application inside an umbrella (it sets `build_path`) does not know its
+  # siblings, so there `_build` decides.
+  defp project_apps do
+    if Mix.Project.config()[:build_path] == nil,
+      do: own_apps() ++ Enum.map(Mix.Project.deps_apps(), &to_string/1)
   end
 
   defp refuse_dependencies(blocked, reason) do

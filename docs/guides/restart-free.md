@@ -41,7 +41,7 @@ connections.
 | `{:quic_connections, _}` | so is a QUIC or HTTP/3 connection of the `quic` package |
 
 A UDP server on a fixed port must open it with `Hotcode.UDP.open/2`, or its replacement cannot
-bind it: see [UDP and HTTP/3](udp.md).
+bind it: see [UDP and HTTP/3](udp.md). For connections and listeners see [TCP](tcp.md).
 
 The check does not prove a handoff safe: a state can still reference an ETS table or a monitor
 owned by the old process. Handoff is therefore opt-in for ordinary use (see below).

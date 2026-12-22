@@ -263,9 +263,10 @@ Terms used here:
 ## hosted_behaviour
 
 * Find: `use GenStage`, `use Broadway`, `@behaviour :gen_event`, `use Postgrex.ReplicationConnection`,
-  `:ranch_protocol`, `ThousandIsland.Handler`, `:gen_smtp_server_session`, `:gen_server.enter_loop`.
+  `:ranch_protocol`, `:gen_smtp_server_session`, `:gen_server.enter_loop`.
 * Why: the process runs the library's loop and reports the library's initial call, so a deploy
   that changes your module does not find it: no `code_change`, no struct migration.
+* Not this: `use ThousandIsland.Handler` makes a GenServer of the user's own module, found as is.
 * Fix: `config :hotcode, hosts: [GenStage, :gen_event]` (built in). For another `gen_server`
   host with a map state: `{Host, :mod_key, :state_key}`. Otherwise `{Host, {MyApp.Hosts, :read}}`
   where `read/1` gets the host's state and returns the user module, `{module, state}` or `nil`.

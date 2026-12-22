@@ -157,6 +157,7 @@ To have a coding agent do the adoption, give it the skill in `skills/hotcode/` (
 | [How it works](docs/guides/how-it-works.md) | each step of a deploy, and what happens when one fails |
 | [State migration](docs/guides/state-migration.md) | structs, `Hotcode.Versioned`, `code_change/3`, ETS tables |
 | [Restart-free replacement](docs/guides/restart-free.md) | swap, supervision changes, in-place application restart, NIFs |
+| [TCP servers and clients](docs/guides/tcp.md) | connections, listeners, TLS, and what happens to each when a process is replaced |
 | [UDP and HTTP/3](docs/guides/udp.md) | UDP servers, QUIC, and which other datagram protocols it matters for |
 | [Clusters and mixed versions](docs/guides/clusters.md) | rolls, message format changes, convergence, deadman rollback |
 | [Rolling out to a large cluster](docs/guides/epidemic-rollout.md) | canaries, then the nodes spread a release among themselves |

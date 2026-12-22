@@ -20,9 +20,10 @@ defmodule Hotcode.Patch do
   ## Dependencies ship whole
 
   A build that needs an application the node does not have, or that would ship only part of a
-  dependency whose version changed, is refused with `{:error, {:dependencies, entries}}`
+  changed dependency, is refused with `{:error, {:dependencies, entries}}`
   (`Hotcode.Dependencies`). `opts[:keep]` names applications to leave out entirely;
-  `opts[:own]` names the project's own applications. The summary lists every new or changed
+  `opts[:own]` names the project's own applications, `opts[:project]` every
+  application it has now, dependencies included. The summary lists every new, changed or removed
   application under `:dependencies`. `opts[:add]` names new applications to ship with their
   `.app` files (`Hotcode.NewApps`); they are listed under `:new_apps`.
 
@@ -96,6 +97,9 @@ defmodule Hotcode.Patch do
         keep: keep,
         add: add,
         from_build: remote["source"] == "build",
+        project: opts[:project],
+        proven:
+          Enum.filter(changed ++ removed ++ skipped, &proven?(local[&1], remote_modules[&1])),
         own: Keyword.get(opts, :own, [])
       )
 
@@ -114,6 +118,12 @@ defmodule Hotcode.Patch do
         {:error, {:dependencies, blocked}}
     end
   end
+
+  # Does the code of a module in the diff certainly differ? It is new, or gone, or the node knew
+  # the code digest it was compared by. An MD5 alone also differs when only the build path does.
+  defp proven?(nil, _remote), do: true
+  defp proven?(_local, nil), do: true
+  defp proven?(_local, remote), do: is_binary(remote["hash"])
 
   # the application of a module: from the build, else (a removed module) from the node
   defp app_name(%{app: app}, _remote), do: Atom.to_string(app)

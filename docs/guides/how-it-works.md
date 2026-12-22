@@ -27,8 +27,8 @@ compile  ──▶  GET /manifest  ──▶  diff  ──▶  pack  ──▶  
   its application is part of your build and the module is gone. Hotcode itself and
   applications the node is not running are never shipped, except an application you add with
   `--add-app`.
-* **Dependencies** (`Hotcode.Dependencies`): a dependency ships whole or the build stops and says
-  why: a new application, or a version change with modules outside `allowed_prefixes`.
+* **Dependencies** (`Hotcode.Dependencies`): checked application by application before anything
+  is packed. See [Dependencies](#dependencies).
 * **Pack** (`Hotcode.Bundle`): a `.tar.gz` of the changed beams plus a manifest of their
   digests, and the `.app` file of each added application.
 * **Envelope** (`Hotcode.Envelope`): the patch plus a *statement* about it (audience, expiry,
@@ -49,6 +49,71 @@ Debug info, line tables and `@external_resource` paths are excluded from the cod
 because they record *where* a module was built, not what it does. The VM only exposes MD5
 for loaded modules, so MD5 appears where a loaded module is compared with a beam; it is
 never used to authenticate anything.
+
+## Dependencies
+
+A dependency is diffed like your own code: every application in `_build` is compared with what
+the node runs, module by module. On top of that diff, the build judges each dependency **as a
+whole application** (`Hotcode.Dependencies`), because half of a library is not a version of it.
+
+| you | what the build does | on the node |
+|---|---|---|
+| [upgrade](#upgrading) one | ships its changed modules, or refuses if only some may ship | new code loads with yours, in one atomic switch |
+| [add](#adding) one | refuses, unless you pass `--add-app` | the application is loaded and started first |
+| [remove](#removing) one | tells you it is not removed | it stays loaded and running until a release |
+
+### Upgrading
+
+`mix deps.update`, then deploy as usual. Changed modules ship, modules the new version dropped are
+unloaded, and re-consolidated protocols travel with them.
+
+* **All or nothing.** If some of its changed modules are outside `allowed_prefixes`, the build
+  refuses. Allow the missing prefix, cut a release, or leave the whole application out with
+  `--keep-dep APP`.
+* **Breaking versions need a signature.** A major bump, a `0.x` minor bump, a downgrade or a
+  version that is not semver is blocked unless signed with `--accept-major APP`. The rules are in
+  [Dependency bumps](operations.md#dependency-bumps).
+* **State follows.** Processes of your code that hold a struct the dependency changed are migrated
+  even though your module did not change.
+* **What does not change:** the dependency's `.app` file (the node keeps reporting the version it
+  booted with), its `priv/`, and a loaded NIF.
+* **A change without a version bump** (a git or path dependency) follows the same rule when some of
+  its modules ship and others may not. If none may ship, the node keeps the old code whole and
+  the build lists the modules as not shipped.
+
+### Adding
+
+A new dependency is refused unless you name it: `mix hotcode.deploy ... --add-app beacon`, with
+`config :hotcode, allow_new_apps: [:beacon]` and its prefix in `allowed_prefixes` on the node. Its
+own new dependencies need naming too.
+
+The node loads the modules and the `.app` file and starts the application **before** it touches any
+existing code: nothing calls the new modules yet and no process is suspended. If it does not start,
+or the rest of the deploy fails, it is stopped and removed. A rollback does the reverse, old code
+first. A restarted node adds it again when it replays its stored patches, unless the release it
+booted already has it.
+
+It cannot have `priv/`, a NIF, `@on_load` or included applications, or depend on Hotcode. Those
+need a release. So does an OTP or Elixir application the node has not loaded: it is not part of your
+build, so `--add-app` refuses it. Settings and limits are in
+[Adding an application](operations.md#adding-an-application).
+
+### Removing
+
+There is no hot removal. An application that is no longer one of your dependencies is left as it
+is: its modules stay loaded and its processes keep running. Every build that ships something says
+so, until a release drops it:
+
+```
+old_lib 1.4.0: no longer a dependency, but NOT removed: it stays loaded and running on the node until a release
+```
+
+Your new code no longer calls it, and if your own supervision tree stopped starting one of its
+processes, that child is stopped [as usual](#9-resume-reconcile-persist). The application itself
+goes with the next release.
+
+Run `mix deps.clean --unused` after removing one. A stale directory in `_build` is still diffed,
+so its modules can ship if they differ from what the node runs.
 
 ## The node side: a deploy, step by step
 
@@ -221,13 +286,6 @@ on the old code.
 
 A locked node refuses every deploy until an operator has looked and called
 `Hotcode.unlock/0`. See the [runbook](operations.md#runbook).
-
-### Added applications
-
-An application the patch adds (`Hotcode.NewApps`) is loaded and started before step 1 of the
-switch above touches anything existing: nothing calls its modules yet and no process is suspended.
-If it does not start, or the rest of the deploy fails, it is stopped and removed. The rest of the
-patch then goes through the steps as usual.
 
 ## Rollback
 

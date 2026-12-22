@@ -7,6 +7,21 @@ defmodule Hotcode.HandoffTest do
   alias Hotcode.{Handoff, Holder, Loader, Swap}
   alias Hotcode.Demo.{Box, Echo}
 
+  # connects in init/1, like many protocol clients
+  defmodule Dialer do
+    use GenServer
+    def start_link(port), do: GenServer.start_link(__MODULE__, port)
+    def say(pid, line), do: GenServer.call(pid, {:say, line})
+
+    def init(port) do
+      {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: true])
+      {:ok, %{sock: sock}}
+    end
+
+    def handle_call({:say, line}, _from, st), do: {:reply, :gen_tcp.send(st.sock, line), st}
+    def handle_info(_msg, st), do: {:noreply, st}
+  end
+
   setup_all do
     bundles()
     :ok
@@ -55,6 +70,22 @@ defmodule Hotcode.HandoffTest do
       # the client never reconnected, and the counter carried over
       assert ask(client, "x") == "n=3"
       assert [] = Holder.keys()
+    end
+
+    test "a TCP client keeps its connection, and the one the new init/1 opened is closed" do
+      {:ok, l} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(l)
+      child = %{id: :dialer, start: {Dialer, :start_link, [port]}}
+      {:ok, sup} = Supervisor.start_link([child], strategy: :one_for_one)
+      {:ok, first} = :gen_tcp.accept(l, 1_000)
+
+      assert {:ok, new} = Swap.child(sup, :dialer)
+      {:ok, second} = :gen_tcp.accept(l, 1_000)
+
+      assert {:error, :closed} = :gen_tcp.recv(second, 0, 1_000)
+      assert :ok = Dialer.say(new, "hello")
+      assert {:ok, "hello"} = :gen_tcp.recv(first, 5, 1_000)
+      assert [_only] = Handoff.owned_ports(new)
     end
 
     test "bytes sent while the process is being replaced are not lost or reordered" do

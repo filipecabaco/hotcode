@@ -1,7 +1,7 @@
 defmodule Hotcode.DependenciesTest do
   use ExUnit.Case, async: true
 
-  alias Hotcode.Patch
+  alias Hotcode.{Dependencies, Patch}
 
   @moduletag :tmp_dir
 
@@ -105,5 +105,68 @@ defmodule Hotcode.DependenciesTest do
 
     assert {:ok, _, %{skipped: ["Elixir.DtSameExtra"], dependencies: []}} =
              Patch.build(node, dirs, version: "x", allowed_prefixes: ["DtSame"])
+  end
+
+  test "the same version refuses too when digests prove that only half of the change ships", %{
+    tmp_dir: tmp
+  } do
+    dirs = [app(tmp, :dt_git, "1.0.0", [DtGit.A, DtGitExtra])]
+
+    node =
+      %{"dt_git" => "1.0.0"}
+      |> node_runs([{DtGit.A, "dt_git"}, {DtGitExtra, "dt_git"}])
+      |> update_in(["modules"], fn mods ->
+        Map.new(mods, fn {name, entry} -> {name, Map.put(entry, "hash", "OLD")} end)
+      end)
+
+    opts = [version: "x", allowed_prefixes: ["DtGit"]]
+
+    assert {:error, {:dependencies, [%{status: :partial, from: "1.0.0", to: "1.0.0"} = entry]}} =
+             Patch.build(node, dirs, opts)
+
+    assert Dependencies.describe(entry) =~ "1.0.0 (same version): BLOCKED"
+    assert :no_changes = Patch.build(node, dirs, opts ++ [keep: ["dt_git"]])
+
+    # nothing of it may ship: the node keeps the old version whole
+    assert {:no_changes, [_, _]} =
+             Patch.build(node, dirs, version: "x", allowed_prefixes: ["DtOther"])
+  end
+
+  test "adding an application that is not in the build is refused, not claimed", %{tmp_dir: tmp} do
+    dirs = [app(tmp, :dt_inets, "1", [DtInets.A], applications: [:kernel, :inets])]
+    node = node_runs(%{"dt_inets" => "1", "kernel" => "10"}, [{DtInets.A, "dt_inets"}])
+
+    assert {:error, {:dependencies, [%{app: "inets", status: :new} = entry]}} =
+             Patch.build(node, dirs, version: "x", add: ["inets"])
+
+    assert Dependencies.describe(entry) =~ "not in your build"
+
+    # a misspelled name is refused as well
+    assert {:error, {:dependencies, [%{app: "becon"}, %{app: "inets", status: :new}]}} =
+             Patch.build(node, dirs, version: "x", add: ["becon"])
+  end
+
+  test "an added application no .app file asks for ships as an application", %{tmp_dir: tmp} do
+    dirs = [app(tmp, :dt_main, "1", [DtMain.A]), app(tmp, :dt_side, "1.0.0", [DtSide.A])]
+    node = node_runs(%{"dt_main" => "1"}, [{DtMain.A, "dt_main"}])
+
+    assert {:ok, _, %{new_apps: ["dt_side"], dependencies: [%{status: :adds, shipped: 1}]}} =
+             Patch.build(node, dirs, version: "x", add: ["dt_side"])
+  end
+
+  test "a removed dependency is reported, and nothing of it is unloaded", %{tmp_dir: tmp} do
+    dirs = [app(tmp, :dt_app, "2", [DtApp.A]), app(tmp, :dt_gone, "1.0.0", [])]
+    apps = %{"dt_app" => "2", "dt_gone" => "1.0.0", "kernel" => "10", "mix" => "1"}
+    node = node_runs(apps, [{DtApp.A, "dt_app"}])
+
+    # still in _build, no longer in mix.exs
+    assert {:ok, _, %{removed: [], dependencies: [%{app: "dt_gone", status: :gone} = entry]}} =
+             Patch.build(node, dirs, version: "x", project: ["dt_app"])
+
+    assert Dependencies.describe(entry) =~ "NOT removed"
+
+    # a clean _build, and no list of the project's applications
+    assert {:ok, _, %{removed: [], dependencies: [%{app: "dt_gone", status: :gone}]}} =
+             Patch.build(node, [hd(dirs)], version: "x")
   end
 end
