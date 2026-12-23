@@ -179,7 +179,7 @@ defmodule Hotcode.Trust do
          {:ok, bundle} <- Hotcode.Bundle.unpack(env.bundle),
          :ok <- check_version(bundle, st),
          :ok <- check_new_apps(bundle, st),
-         :ok <- check_policy(bundle) do
+         :ok <- check_policy(bundle, mode) do
       {:ok, %{bundle | trust: :verified},
        %{
          statement: st,
@@ -188,6 +188,7 @@ defmodule Hotcode.Trust do
          force: st["force"] == true,
          restart_apps: st["restart_apps"] || [],
          accept_major: st["accept_major"] || [],
+         remove_apps: st["remove_apps"] || %{},
          requires: st["requires"] || [],
          auto_rollback: auto_rollback(st["auto_rollback"]),
          rollout: Hotcode.Spread.Policy.normalize(st["rollout"])
@@ -488,7 +489,7 @@ defmodule Hotcode.Trust do
   defp deploy_fields_ok?(st) do
     base_ok?(st["base"]) and restart_ok?(st["restart_apps"]) and
       restart_ok?(st["accept_major"]) and restart_ok?(st["requires"]) and
-      restart_ok?(st["add_apps"]) and
+      restart_ok?(st["add_apps"]) and remove_ok?(st["remove_apps"]) and
       auto_rollback_ok?(st["auto_rollback"]) and Hotcode.Spread.Policy.valid?(st["rollout"])
   end
 
@@ -511,6 +512,14 @@ defmodule Hotcode.Trust do
 
   defp attempts_ok?(attempts),
     do: is_integer(attempts) and attempts >= 1 and attempts <= @auto_rollback_max_attempts
+
+  # optional: %{app_name => version}
+  defp remove_ok?(nil), do: true
+
+  defp remove_ok?(apps) when is_map(apps),
+    do: Enum.all?(apps, fn {app, vsn} -> is_binary(app) and is_binary(vsn) end)
+
+  defp remove_ok?(_), do: false
 
   defp restart_ok?(nil), do: true
   defp restart_ok?(apps) when is_list(apps), do: Enum.all?(apps, &is_binary/1)
@@ -580,14 +589,25 @@ defmodule Hotcode.Trust do
 
   # -- policy ---------------------------------------------------------------
 
-  defp check_policy(bundle) do
-    touched = Map.keys(bundle.modules) ++ bundle.removed
+  defp check_policy(bundle, mode) do
+    # the signers' word is enough for an application the patch adds, but only for names that are
+    # free here (a stored patch met this rule when it was deployed)
+    added? = fn mod ->
+      Hotcode.RemovedApps.allowed?() and is_map_key(bundle.modules, mod) and
+        is_map_key(bundle.new_apps, bundle.apps[mod]) and module_allowed?(mod, ["*"]) and
+        (mode == :stored or free?(mod))
+    end
+
+    touched = Enum.reject(Map.keys(bundle.modules) ++ bundle.removed, added?)
     prefixes = Application.get_env(:hotcode, :allowed_prefixes, [])
     core = core_modules()
 
     denied = for m <- touched, denied?(m, prefixes, core), do: m
     if denied == [], do: :ok, else: {:error, {:policy_denied, Enum.sort(denied)}}
   end
+
+  defp free?(mod),
+    do: :code.is_loaded(mod) == false and :application.get_application(mod) == :undefined
 
   @doc """
   Would the module policy let a patch touch `mod`? The same rule the node applies,

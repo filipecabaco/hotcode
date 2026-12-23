@@ -369,6 +369,27 @@ defmodule Hotcode.CLI do
     if json?(), do: false, else: yes?(IO.gets("#{question} [Yn] "))
   end
 
+  @doc "As `confirm?/1`, but the default is no and a script without a terminal never waits for an answer."
+  def agree?(question) do
+    if json?() or not terminal?(),
+      do: false,
+      else: typed_yes?(IO.gets("#{question} [y/N] "))
+  end
+
+  defp typed_yes?(answer),
+    do: is_binary(answer) and String.downcase(String.trim(answer)) in ["y", "yes"]
+
+  # OTP before 28 has no `:stdin`, and a device that says neither is asked
+  defp terminal? do
+    case :io.getopts() do
+      opts when is_list(opts) ->
+        Keyword.get(opts, :stdin, Keyword.get(opts, :terminal, true))
+
+      _ ->
+        true
+    end
+  end
+
   defp yes?(:eof), do: false
   defp yes?({:error, _}), do: false
   defp yes?(answer), do: String.downcase(String.trim(answer)) in ["", "y", "yes"]
@@ -406,6 +427,9 @@ defmodule Hotcode.CLI do
 
     if info.add_apps != [],
       do: say("  ADDS:        application #{list.(info.add_apps)}")
+
+    if info.remove_apps != [],
+      do: say("  REMOVES:     application #{list.(info.remove_apps)}")
 
     if info.accept_major != [],
       do: say("  ACCEPTS:     breaking version changes of #{list.(info.accept_major)}")
@@ -764,6 +788,28 @@ defmodule Hotcode.CLI do
       )
     end
   end
+
+  @doc "Says which dependencies a node (or each node of a roll) was asked to remove and kept."
+  def print_kept(result) do
+    for {app, why} <- result |> kept_apps() |> Enum.uniq() |> Enum.sort(),
+        do: say("  - #{safe(app)} kept: #{safe(why)}")
+
+    :ok
+  end
+
+  defp kept_apps(%_{}), do: []
+
+  defp kept_apps(%{} = map) do
+    Enum.flat_map(map, fn {key, value} ->
+      if key in [:kept_apps, "kept_apps"] and is_map(value),
+        do: Map.to_list(value),
+        else: kept_apps(value)
+    end)
+  end
+
+  defp kept_apps(list) when is_list(list), do: Enum.flat_map(list, &kept_apps/1)
+  defp kept_apps(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> kept_apps()
+  defp kept_apps(_other), do: []
 
   def print_plan(plan) do
     get = fn m, k -> Map.get(m, k) || Map.get(m, Atom.to_string(k)) end

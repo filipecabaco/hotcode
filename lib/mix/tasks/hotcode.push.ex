@@ -200,6 +200,7 @@ defmodule Mix.Tasks.Hotcode.Push do
     case Hotcode.Client.deploy(client, envelope, deploy_opts) do
       {:ok, result} ->
         Hotcode.CLI.say("deployed: #{Hotcode.CLI.show(result)}")
+        Hotcode.CLI.print_kept(result)
         record.()
         Hotcode.CLI.ok(%{status: :deployed, plan: plan, result: result})
 

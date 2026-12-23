@@ -180,8 +180,10 @@ config :hotcode,
   namespace the audit printed (`MyAppWeb`, `MyAppDatabase`, path-dependency apps), or use a plain
   string prefix with a trailing `*` (`"MyApp*"`). Leave dependencies out: their bumps then need a
   release, the safe default. A dependency change that cannot ship whole fails the build: show the
-  human the report, and let them choose a release, a prefix, `--keep-dep APP` or `--add-app APP`
-  (a new dependency; the node also needs `allow_new_apps`). OTP, Elixir and Hotcode are always refused.
+  human the report, and let them choose a release, a prefix, `--keep-dep APP` or `--sync-deps`
+  (adds the new dependencies and removes the ones no longer in `mix.exs`; `--add-app APP` adds only
+  one; the node also needs `sync_deps: :signed`, or `allow_new_apps` for additions). One that is
+  still used is kept and the output says why. OTP, Elixir and Hotcode are always refused.
 * `server`: loopback by default. Off loopback it needs `tls:`; plain HTTP is refused. Without
   `:bandit` loaded the server does not start (a warning is logged).
 * `public_urls`: the URLs clients use to reach this node, each with its scheme. Requests signed
@@ -390,8 +392,8 @@ Rules:
 
 * Never weaken trust config: no `--force`, `unsafe_allow_unsigned`, `insecure_http`, lower
   `threshold`, or broader `allowed_prefixes` than the code needs, and no unsigned-deploy flags in
-  production config. Only the human decides `--accept-major`, `allow_app_restart`, `--add-app` and
-  `allow_new_apps`.
+  production config. Only the human decides `--accept-major`, `allow_app_restart`, `--sync-deps`,
+  `--add-app`, `allow_new_apps` and `sync_deps`.
 * Never commit, print or move a private key. Never add one to a repository, an image or a server.
 * Make no git commits, branches or pushes unless the human asked. If asked, keep each commit small
   and reviewable (dependency and config; each conversion; tests; CI).

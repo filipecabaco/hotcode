@@ -52,6 +52,7 @@ defmodule Hotcode.Loader do
     Guard,
     Hook,
     NewApps,
+    RemovedApps,
     Store,
     StructMigrator,
     Supervision,
@@ -107,6 +108,10 @@ defmodule Hotcode.Loader do
   @doc false
   # application versions a deploy has shipped (the `.app` file of a running app cannot change)
   def versions, do: GenServer.call(__MODULE__, :versions)
+
+  @doc false
+  # %{app_name => why} of the dependencies the last deploy was asked to remove and did not
+  def kept, do: GenServer.call(__MODULE__, :kept)
 
   @doc false
   def tracked, do: GenServer.call(__MODULE__, :tracked)
@@ -259,7 +264,7 @@ defmodule Hotcode.Loader do
     opts =
       if match?(%Bundle{trust: :verified}, bundle),
         do: opts,
-        else: Keyword.drop(opts, [:auto_rollback, :rollout])
+        else: Keyword.drop(opts, [:auto_rollback, :rollout, :remove_apps])
 
     case trusted?(bundle) do
       true -> run_deploy(bundle, st, opts, %{})
@@ -286,6 +291,7 @@ defmodule Hotcode.Loader do
           seq: ctx.seq,
           restart_apps: apps(ctx.restart_apps),
           accept_major: ctx.accept_major,
+          remove_apps: ctx.remove_apps,
           # kept in the stack entry: what this release depends on, and the deadman policy the
           # same signatures authorized
           requires: ctx.requires,
@@ -335,6 +341,7 @@ defmodule Hotcode.Loader do
   def handle_call(:tracked, _from, st), do: {:reply, st.current, st}
   def handle_call(:owners, _from, st), do: {:reply, st.owners, st}
   def handle_call(:versions, _from, st), do: {:reply, st.versions, st}
+  def handle_call(:kept, _from, st), do: {:reply, Map.get(st, :kept, %{}), st}
 
   # Remote rollbacks are authorized exactly like deploys: a signed statement naming
   # the version it undoes, signed by `threshold` trusted keys. (A manual lock still
@@ -415,6 +422,7 @@ defmodule Hotcode.Loader do
        history: Enum.map(st.stack, & &1.version),
        releases: configured_releases(),
        modules: st.current |> Map.keys() |> Enum.sort(),
+       dependencies: dependencies(st),
        persisted: Store.enabled?(),
        last_seq: st.last_seq,
        accepting: Trust.configured?() and Guard.check() == :ok,
@@ -432,6 +440,21 @@ defmodule Hotcode.Loader do
 
     st = %{current: %{}, stack: [], version: nil, last_seq: 0, owners: %{}, versions: %{}}
     {:reply, :ok, publish_modules(st)}
+  end
+
+  # what patches did to the applications of this node
+  defp dependencies(st) do
+    gone = for %{removed_apps: removed} <- st.stack, %{app: app} <- removed, do: app
+    added = for %{new_apps: new} <- st.stack, %{app: app} <- new, do: app
+
+    loaded =
+      for {app, _, _} <- Application.loaded_applications(), not RemovedApps.removed?(app), do: app
+
+    %{
+      added: Enum.sort(for app <- Enum.uniq(added), app in loaded, do: app),
+      removed: Enum.sort(Enum.uniq(gone) -- loaded),
+      kept: Map.get(st, :kept, %{})
+    }
   end
 
   defp head_of([]), do: nil
@@ -546,6 +569,10 @@ defmodule Hotcode.Loader do
 
   defp rollback_now(%{stack: [entry | rest]} = st, opts, ctx) do
     t0 = System.monotonic_time(:millisecond)
+    # the old code calls them
+    gone = Map.get(entry, :removed_apps, [])
+    not_started = RemovedApps.restore(gone)
+    {st, entry} = put_apps_back(st, entry)
 
     case guarded(fn -> do_rollback(entry, opts) end) do
       {:ok, report} ->
@@ -580,6 +607,8 @@ defmodule Hotcode.Loader do
         report =
           Map.merge(report, %{
             removed_apps: Enum.map(added, & &1.app),
+            restored_apps: Enum.map(gone, & &1.app),
+            not_started_apps: not_started,
             modules: Enum.sort(entry.mods),
             unloaded:
               entry.previous
@@ -606,6 +635,24 @@ defmodule Hotcode.Loader do
         telemetry(:rollback, t0, entry.version, :error)
         {:reply, error, st}
     end
+  end
+
+  # The applications this entry removed are running again, whether or not its code can be undone.
+  defp put_apps_back(st, entry) do
+    removed = Map.get(entry, :removed_apps, [])
+    names = for %{app: app} <- removed, do: Atom.to_string(app)
+    modules = for %{modules: code} <- removed, {mod, _, _} <- code, do: mod
+    entry = Map.put(entry, :removed_apps, [])
+
+    st = %{
+      st
+      | current: Map.merge(st.current, Map.get(entry, :removed_code, %{})),
+        owners: Map.merge(st.owners, Map.take(entry.owners_before, modules)),
+        versions: Map.merge(st.versions, Map.take(entry.versions_before, names)),
+        stack: [entry | tl(st.stack)]
+    }
+
+    {Map.put(st, :kept, %{}), entry}
   end
 
   # -- trust ----------------------------------------------------------------
@@ -753,7 +800,7 @@ defmodule Hotcode.Loader do
   defp run_deploy(bundle, st, opts, ctx) do
     t0 = System.monotonic_time(:millisecond)
 
-    case guarded(fn -> deploy_with_apps(bundle, st, opts, t0) end) do
+    case guarded(fn -> deploy_and_remove(bundle, st, opts, t0) end) do
       {:ok, report, st} ->
         telemetry(:deploy, t0, bundle.version, :ok)
 
@@ -770,6 +817,69 @@ defmodule Hotcode.Loader do
         telemetry(:deploy, t0, bundle.version, :error)
         Audit.record(:failed, %{version: bundle.version, reason: inspect(reason, limit: 8)})
         {:reply, error, st}
+    end
+  end
+
+  # The dependencies the project no longer has go once the new code is live. That never fails the
+  # deploy: one that may still be needed is kept, and the report says why.
+  defp deploy_and_remove(bundle, st, opts, t0) do
+    wanted = opts[:remove_apps] || %{}
+
+    case deploy_with_apps(bundle, st, opts, t0) do
+      {:ok, report, st2} when map_size(wanted) > 0 ->
+        {removed, kept} =
+          RemovedApps.remove(wanted, %{
+            current: st2.current,
+            owners: st2.owners,
+            versions: Hotcode.Manifest.app_versions(st2.versions),
+            boot: Keyword.get(opts, :boot, false)
+          })
+
+        for {app, why} <- kept, do: Logger.warning("hotcode: kept application #{app}: #{why}")
+        st3 = record_removed(st, st2, {removed, kept}, bundle, opts)
+
+        {:ok,
+         Map.merge(report, %{
+           removed_apps: Enum.map(removed, & &1.app),
+           kept_apps: kept,
+           persisted: hd(st3.stack)[:stored] != nil
+         }), st3}
+
+      other ->
+        other
+    end
+  end
+
+  defp record_removed(before, after_deploy, {removed, kept}, bundle, opts) do
+    names = for %{app: app} <- removed, do: Atom.to_string(app)
+    modules = for %{modules: code} <- removed, {mod, _, _} <- code, do: mod
+    {entry, rest} = own_entry(before, after_deploy, bundle, opts)
+
+    entry =
+      Map.merge(entry, %{
+        removed_apps: removed,
+        removed_code: Map.take(after_deploy.current, modules)
+      })
+
+    %{
+      after_deploy
+      | current: Map.drop(after_deploy.current, modules),
+        owners: Map.drop(after_deploy.owners, modules),
+        versions: Map.drop(after_deploy.versions, names),
+        stack: [entry | rest],
+        version: bundle.version
+    }
+    |> Map.put(:kept, kept)
+    |> publish_modules()
+  end
+
+  # The stack entry of this deploy. One that changed no existing code gets an entry of its own.
+  defp own_entry(before, after_deploy, bundle, opts) do
+    if after_deploy.stack == before.stack do
+      stored = persist(bundle, %{}, opts)
+      {Map.put(empty_entry(bundle, before, opts), :stored, stored), before.stack}
+    else
+      {hd(after_deploy.stack), tl(after_deploy.stack)}
     end
   end
 
@@ -802,17 +912,10 @@ defmodule Hotcode.Loader do
   end
 
   # The added applications join the stack entry of this deploy, so that its rollback stops them.
-  # A patch that only adds applications changed no existing code: it gets an entry of its own.
   defp record_apps(before, after_deploy, added, bundle, opts) do
     modules = Enum.flat_map(added, & &1.modules)
 
-    {entry, rest} =
-      if after_deploy.stack == before.stack do
-        stored = persist(bundle, %{}, opts)
-        {Map.put(empty_entry(bundle, before, opts), :stored, stored), before.stack}
-      else
-        {hd(after_deploy.stack), tl(after_deploy.stack)}
-      end
+    {entry, rest} = own_entry(before, after_deploy, bundle, opts)
 
     st = %{
       after_deploy
@@ -1861,7 +1964,12 @@ defmodule Hotcode.Loader do
          :ok <- NewApps.check(bundle) do
       {pending, rest} = NewApps.split(bundle)
       plan = build_plan(rest, st, apps(ctx.restart_apps), false, ctx.accept_major)
-      {:ok, Map.put(plan, :new_apps, Enum.map(pending, &elem(&1, 0)))}
+
+      {:ok,
+       Map.merge(plan, %{
+         new_apps: Enum.map(pending, &elem(&1, 0)),
+         remove_apps: ctx.remove_apps |> Map.keys() |> Enum.sort()
+       })}
     end
   end
 

@@ -5,9 +5,9 @@ defmodule Hotcode.Dependencies do
   A dependency change ships whole or the build is refused. Two changes cannot ship whole:
 
     * `:new`: the build needs an application the node does not have, so the deployed code would
-      raise `UndefinedFunctionError`. `--add-app APP` ships it (`Hotcode.NewApps`), with status
-      `:adds`, unless it has a `priv/` directory or is not part of the build (an OTP
-      application).
+      raise `UndefinedFunctionError`. Adding it (`Hotcode.NewApps`) gives it the status
+      `:adds`: `mix hotcode.build` asks, or takes `--sync-deps` or `--add-app APP`.
+      Refused if it has a `priv/` directory or is not part of the build (an OTP application).
     * `:partial`: a dependency changes but some of its changed modules are outside
       `allowed_prefixes`, so old and new code of it would run together. When its version stays
       the same (a git or path dependency) this needs proof that the code differs, by code
@@ -20,8 +20,11 @@ defmodule Hotcode.Dependencies do
   from the applications the node already runs. Optional applications, `runtime: false`
   dependencies and build tooling lying in `_build` are in none of those lists.
 
-  A dependency the node runs and the project no longer has is `:gone`. No patch removes an
-  application, so it stays loaded and running until a release. It is reported, not refused.
+  A dependency the node runs and the project no longer has is `:removes` when the build asks the
+  node to remove it (`Hotcode.RemovedApps`), else `:gone`: it stays loaded and running until a
+  release. Neither refuses a build. `--keep-dep` keeps it, with what it needs.
+  `by` lists the applications that needed it when none of them stays. One that `mix.exs` still
+  has, but for another environment, is `:other_env`: the build has the wrong `MIX_ENV`.
 
   Mix tasks do not run on a node, so leaving them out does not make an update partial.
 
@@ -37,7 +40,8 @@ defmodule Hotcode.Dependencies do
           app: String.t(),
           from: String.t() | nil,
           to: String.t() | nil,
-          status: :ships | :adds | :new | :partial | :kept | :gone,
+          status: :ships | :adds | :new | :partial | :kept | :gone | :removes | :other_env,
+          by: [String.t()],
           shipped: non_neg_integer(),
           skipped: [String.t()],
           priv: boolean()
@@ -49,8 +53,9 @@ defmodule Hotcode.Dependencies do
   `dirs` is `[{app, ebin_dir}]`, `running` the node's `%{app_name => version}`. Options:
   `:shipped` and `:skipped` (`%{app => [module_name]}`), `:keep`, `:add` and `:own` (application names),
   `:proven` (the module names whose code certainly differs), `:project` (every application the
-  project has now; default: those in `dirs`) and `:from_build` (`running` came from a build, not a
-  node).
+  project has now; default: those in `dirs`), `:elsewhere` (dependencies `mix.exs` has for another
+  environment only), `:remove` (ask the node to remove what is gone), `:requires` (the node's `%{app => [required]}`) and `:from_build` (`running` came
+  from a build, not a node).
   """
   @spec report([{atom(), Path.t()}], %{String.t() => String.t()}, keyword()) :: [entry()]
   def report(dirs, running, opts \\ []) do
@@ -72,6 +77,11 @@ defmodule Hotcode.Dependencies do
   @spec blocked([entry()]) :: [entry()]
   def blocked(entries), do: Enum.filter(entries, &(&1.status in [:new, :partial]))
 
+  @doc "The names of the blocked entries that adding them as new applications could unblock."
+  @spec addable([entry()]) :: [String.t()]
+  def addable(blocked),
+    do: for(%{status: :new, priv: false, to: to, app: app} when to != nil <- blocked, do: app)
+
   @doc "One line about an entry, for the build's output."
   @spec describe(entry()) :: String.t()
   def describe(%{status: :new, priv: true} = e),
@@ -85,15 +95,25 @@ defmodule Hotcode.Dependencies do
   def describe(%{status: :new} = e),
     do:
       "#{e.app} (new) #{e.to}: BLOCKED, the node does not have this application " <>
-        "(--add-app #{e.app} adds it)"
+        "(--sync-deps or --add-app #{e.app} adds it)"
 
   def describe(%{status: :adds} = e),
     do: "#{e.app} (new) #{e.to}: ADDED and started, #{e.shipped} module(s)"
 
   def describe(%{status: :gone} = e),
     do:
-      "#{e.app} #{e.from}: no longer a dependency, but NOT removed: it stays loaded and running " <>
-        "on the node until a release"
+      "#{e.app} #{e.from}: no longer a dependency#{only_for(e.by)}, but NOT removed: it stays " <>
+        "loaded and running on the node until a release"
+
+  def describe(%{status: :removes} = e),
+    do:
+      "#{e.app} #{e.from}: no longer a dependency#{only_for(e.by)}: REMOVED, unless something " <>
+        "on the node still uses it"
+
+  def describe(%{status: :other_env} = e),
+    do:
+      "#{e.app} #{e.from}: the node runs it, but mix.exs has it only for another environment. " <>
+        "Check MIX_ENV matches the node's"
 
   def describe(%{status: :partial} = e),
     do:
@@ -107,6 +127,9 @@ defmodule Hotcode.Dependencies do
     priv = if e.priv, do: ". Its priv/ is not shipped", else: ""
     "#{e.app} #{e.from} -> #{e.to}: ships #{e.shipped} module(s)#{priv}"
   end
+
+  defp only_for([]), do: ""
+  defp only_for(apps), do: " (only #{Enum.join(apps, ", ")} needed it)"
 
   defp change(%{from: same, to: same}), do: "#{same} (same version)"
   defp change(e), do: "#{e.from || "(new)"} -> #{e.to}"
@@ -188,9 +211,49 @@ defmodule Hotcode.Dependencies do
     project = opts[:project] || for {app, _} <- dirs, do: Atom.to_string(app)
     expected = MapSet.new(["hotcode" | project] ++ platform())
 
-    for {app, from} <- running, app not in expected do
-      entry(app, from, nil, :gone, opts, nil)
+    requires = Keyword.get(opts, :requires, %{})
+    elsewhere = Enum.reject(Keyword.get(opts, :elsewhere, []), &(&1 in expected))
+    elsewhere = closure(elsewhere, requires, MapSet.new())
+
+    {other_env, gone} =
+      running
+      |> Enum.reject(fn {app, _} -> app in expected end)
+      |> Enum.split_with(fn {app, _} -> app in elsewhere end)
+
+    names = for {app, _} <- gone, do: app
+    # one that is kept keeps what it needs
+    keep =
+      closure(Enum.filter(Keyword.get(opts, :keep, []), &(&1 in names)), requires, MapSet.new())
+
+    for({app, from} <- other_env, do: entry(app, from, nil, :other_env, opts, nil)) ++
+      for {app, from} <- gone do
+        %{
+          entry(app, from, nil, gone_status(app, keep, opts), opts, nil)
+          | by: needed_by(app, requires, names)
+        }
+      end
+  end
+
+  defp gone_status(app, keep, opts) do
+    cond do
+      app in keep -> :kept
+      Keyword.get(opts, :remove, false) -> :removes
+      true -> :gone
     end
+  end
+
+  defp closure([], _requires, seen), do: seen
+
+  defp closure([app | rest], requires, seen) do
+    if app in seen,
+      do: closure(rest, requires, seen),
+      else: closure(Map.get(requires, app, []) ++ rest, requires, MapSet.put(seen, app))
+  end
+
+  # who needed it on the node, if they are all gone too
+  defp needed_by(app, requires, gone) do
+    by = for {other, list} <- requires, app in list, do: other
+    if by -- gone == [], do: Enum.sort(by), else: []
   end
 
   # The applications of OTP and Elixir, by their directories: names from a manifest are never made
@@ -215,6 +278,7 @@ defmodule Hotcode.Dependencies do
       from: from,
       to: to,
       status: status,
+      by: [],
       shipped: length(modules(opts, :shipped, app)),
       skipped: Enum.sort(modules(opts, :skipped, app)),
       priv: priv?(spec)

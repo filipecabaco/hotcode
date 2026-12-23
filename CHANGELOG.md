@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- A dependency added to `mix.exs`, and the new ones it brings, are found by the build: it lists them
+  and asks whether to add and start them. `--sync-deps` answers yes for CI. `--add-app` still adds only
+  what you name.
+- A dependency taken out of `mix.exs` is removed from the running nodes, with what only it needed:
+  stopped, unloaded and purged once the new code is live (`Hotcode.RemovedApps`). One that is still
+  used is kept and the deploy says why; a removal never fails a deploy. A rollback starts it again.
+- `config :hotcode, sync_deps: :signed`: one setting that lets signed patches add and remove
+  dependencies, instead of naming each in `allow_new_apps` and `allowed_prefixes` beforehand. Off by
+  default.
+- `mix hotcode.status` lists the dependencies patches added, removed and kept.
+- The build says when a dependency is missing only because of `MIX_ENV`.
+
+### Fixed
+
+- `mix hotcode.status` cut its output after 15 items and could hide the last nodes of a cluster.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added

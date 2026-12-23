@@ -59,8 +59,28 @@ whole application** (`Hotcode.Dependencies`), because half of a library is not a
 | you | what the build does | on the node |
 |---|---|---|
 | [upgrade](#upgrading) one | ships its changed modules, or refuses if only some may ship | new code loads with yours, in one atomic switch |
-| [add](#adding) one | refuses, unless you pass `--add-app` | the application is loaded and started first |
-| [remove](#removing) one | tells you it is not removed | it stays loaded and running until a release |
+| [add](#adding) one | finds it and asks, or takes `--sync-deps` | the application is loaded and started first |
+| [remove](#removing) one | finds it and asks, or takes `--sync-deps` | your new code goes live, then the application is stopped and unloaded |
+
+The build compares the project as `mix.exs` has it now with the applications the node runs, so there
+is nothing to list by hand:
+
+```
+mix.exs changed since the node's release:
+  + beacon 1.0.0, 4 module(s)
+  - old_lib 1.4.0
+Add (+) and remove (-) these on the node? [y/N]
+```
+
+Adding and removing need one setting on the nodes, in the release they boot:
+
+```elixir
+# config/runtime.exs
+config :hotcode, sync_deps: :signed
+```
+
+The node then takes the signers' word for which dependencies come and go. In CI, pass `--sync-deps`
+to every deploy.
 
 ### Upgrading
 
@@ -83,9 +103,11 @@ unloaded, and re-consolidated protocols travel with them.
 
 ### Adding
 
-A new dependency is refused unless you name it: `mix hotcode.deploy ... --add-app beacon`, with
-`config :hotcode, allow_new_apps: [:beacon]` and its prefix in `allowed_prefixes` on the node. Its
-own new dependencies need naming too.
+Add it to `mix.exs` and deploy. The build finds it and the new dependencies it brings, lists them and
+asks. Without a terminal or with `--json` it refuses instead, unless you pass `--sync-deps` (yes to
+all) or `--add-app APP` (only those you name). Your yes is not enough: the names go into the signed
+statement, and the node has to allow it, with `sync_deps: :signed` or
+[name by name](operations.md#adding-an-application).
 
 The node loads the modules and the `.app` file and starts the application **before** it touches any
 existing code: nothing calls the new modules yet and no process is suspended. If it does not start,
@@ -95,22 +117,47 @@ booted already has it.
 
 It cannot have `priv/`, a NIF, `@on_load` or included applications, or depend on Hotcode. Those
 need a release. So does an OTP or Elixir application the node has not loaded: it is not part of your
-build, so `--add-app` refuses it. Settings and limits are in
+build, so the build refuses it. Settings and limits are in
 [Adding an application](operations.md#adding-an-application).
 
 ### Removing
 
-There is no hot removal. An application that is no longer one of your dependencies is left as it
-is: its modules stay loaded and its processes keep running. Every build that ships something says
-so, until a release drops it:
+Take it out of `mix.exs` and deploy. The build finds it, and the ones only it needed, and asks. The
+names and versions go into the signed statement, and the node has to run with `sync_deps: :signed`.
+
+The node switches to your new code first. Then it stops the application, unloads it and purges its
+modules, before the health check of a roll. A rollback loads and starts it again before your old code
+comes back: with the configuration it had, but with fresh processes. A restarted node starts from
+its release, which still has the dependency, and removes it again when it replays its stored patches.
+
+**A removal never fails a deploy.** A dependency that may still be needed is kept whole and running,
+and the output says why:
+
+```
+  - old_lib kept: MyApp.Legacy still refers to it
+```
+
+It is kept when a loaded module refers to it, configuration names it, a process of another
+application runs its code, another kept application needs it, it has a NIF, `@on_load` or included
+applications, or Hotcode itself needs it. `mix hotcode.status` lists what each node added, removed
+and kept. The next deploy that ships something tries again, and the next release drops it anyway.
+
+Two limits. A function of the dependency held in the state of another process, or in a table, is not
+seen, and calling it fails afterwards: let the health check cover it. And an empty application keeps
+the name (its description is "removed by hotcode") while your own `.app` file, which cannot change,
+still lists it.
+
+Without `--sync-deps`, a terminal, or the node's setting, the deploy goes on and the dependency
+stays:
 
 ```
 old_lib 1.4.0: no longer a dependency, but NOT removed: it stays loaded and running on the node until a release
 ```
 
-Your new code no longer calls it, and if your own supervision tree stopped starting one of its
-processes, that child is stopped [as usual](#9-resume-reconcile-persist). The application itself
-goes with the next release.
+`--keep-dep old_lib` keeps it on purpose, with what it needs. If `mix.exs` still has the dependency
+for another environment, it is never removed and the build says so: the `MIX_ENV` of your build is
+probably not the node's. Deploy an umbrella from its root: from one of its applications the others
+are not known, and nothing is removed.
 
 Run `mix deps.clean --unused` after removing one. A stale directory in `_build` is still diffed,
 so its modules can ship if they differ from what the node runs.
@@ -293,7 +340,8 @@ A rollback is a signed statement that names the version it undoes. The node down
 first (while the new code is still loaded), then reloads the old binaries, lets each changed
 supervisor re-read its child specs from the old code, and reconciles its children. It first
 checks that the old code *can* be put back, so it never downgrades state it cannot then match
-with code. Applications the deploy added are stopped and removed last, once the old code is back.
+with code. Applications the deploy removed are started again first, and those it added are stopped
+and removed last, once the old code is back.
 
 ## After a restart
 

@@ -10,7 +10,10 @@ defmodule Hotcode.NewApps do
 
   Three parties have to agree: the builder (`mix hotcode.build --add-app NAME`), the signers
   (`add_apps` in the statement) and the node's operator, who lists it in
-  `config :hotcode, allow_new_apps: [:name]` and its modules in `allowed_prefixes`.
+  `config :hotcode, allow_new_apps: [:name]` and its modules in `allowed_prefixes`. Or, once for
+  every dependency, `config :hotcode, sync_deps: :signed`: the signers' word is then enough, but
+  the application's modules must have names that are free on the node. `Hotcode.RemovedApps` is
+  the other direction.
 
   Refused:
 
@@ -26,7 +29,7 @@ defmodule Hotcode.NewApps do
 
   require Logger
 
-  alias Hotcode.{Audit, Bundle}
+  alias Hotcode.{Audit, Bundle, RemovedApps}
 
   @type installed :: %{app: atom(), modules: [module()]}
 
@@ -71,6 +74,9 @@ defmodule Hotcode.NewApps do
         :code.delete(mod)
         :code.purge(mod)
       end
+
+      # an earlier patch may have removed one of this name that others still list
+      RemovedApps.placeholder(app, :temporary)
     end
 
     :ok
@@ -80,6 +86,7 @@ defmodule Hotcode.NewApps do
 
   defp install([%{app: app, modules: modules, spec: spec} | rest], bundle, done) do
     added = %{app: app, modules: modules}
+    RemovedApps.clear(app)
 
     with :ok <- load_modules(modules, bundle),
          :ok <- :application.load(spec),
@@ -127,7 +134,7 @@ defmodule Hotcode.NewApps do
   defp spec(name, text, bundle) do
     modules = for {mod, ^name} <- bundle.apps, is_map_key(bundle.modules, mod), do: mod
 
-    with :ok <- permitted(name),
+    with :ok <- permitted(name, bundle),
          {:ok, {:application, app, props} = spec} <- parse(text),
          true <- Atom.to_string(app) == name or {:error, :name_mismatch},
          true <- Enum.sort(props[:modules] || []) == Enum.sort(modules) or {:error, :modules},
@@ -138,9 +145,13 @@ defmodule Hotcode.NewApps do
   end
 
   # before the file is parsed: parsing creates its atoms
-  defp permitted(name) do
-    allowed = Application.get_env(:hotcode, :allow_new_apps, [])
-    if Enum.any?(allowed, &(to_string(&1) == name)), do: :ok, else: {:error, :not_permitted}
+  defp permitted(name, bundle) do
+    listed = Application.get_env(:hotcode, :allow_new_apps, [])
+    signed? = bundle.trust == :verified and RemovedApps.allowed?()
+
+    if signed? or Enum.any?(listed, &(to_string(&1) == name)),
+      do: :ok,
+      else: {:error, :not_permitted}
   end
 
   # the .app file of a patch whose signatures were verified
@@ -222,6 +233,9 @@ defmodule Hotcode.NewApps do
     end
   end
 
-  defp loaded?(name),
-    do: Enum.any?(Application.loaded_applications(), &(Atom.to_string(elem(&1, 0)) == name))
+  defp loaded?(name) do
+    Enum.any?(Application.loaded_applications(), fn {app, _, _} ->
+      Atom.to_string(app) == name and not RemovedApps.removed?(app)
+    end)
+  end
 end

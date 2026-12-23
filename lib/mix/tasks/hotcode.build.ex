@@ -2,7 +2,7 @@ defmodule Mix.Tasks.Hotcode.Build do
   @shortdoc "Builds an unsigned patch envelope against a live node or a saved manifest"
   @moduledoc """
       mix hotcode.build TARGET --out patch.hcp [--key FILE] [--force] [--ttl-minutes 15]
-        [--requires VERSION] [--keep-dep APP] [--add-app APP] [--auto-rollback-after 120s [--auto-rollback-attempts N]] [--json]
+        [--requires VERSION] [--keep-dep APP] [--sync-deps] [--add-app APP] [--auto-rollback-after 120s [--auto-rollback-attempts N]] [--json]
       mix hotcode.build --manifest manifest.json --out patch.hcp [--audience NAME] [...]
 
   Compiles, asks the node what it runs, and writes the smallest patch as an
@@ -28,11 +28,15 @@ defmodule Mix.Tasks.Hotcode.Build do
   The build is refused when it needs an application the node does not have, or when a
   dependency changes version but not all of its changed modules may ship
   (`Hotcode.Dependencies`): add the prefix to `allowed_prefixes`, or cut a release.
-  `--add-app APP` (repeatable) ships a new application with its supervision tree and records it
-  in the signed statement; the node's operator must also list it in
-  `config :hotcode, allow_new_apps:` (`Hotcode.NewApps`).
-  `--keep-dep APP` (repeatable) leaves that application out instead: none of its modules ship.
-  For a new application that means code calling it fails.
+  A dependency you added to `mix.exs` is found by itself, with the new ones it needs, and so is one
+  you took out: the build lists them and asks. `--sync-deps` answers yes. Without it, a build with
+  `--json` or without a terminal is refused when a dependency is new, and leaves alone the ones you
+  took out. Each application is recorded in the signed statement. The node's operator allows this
+  once, with `config :hotcode, sync_deps: :signed`, or lists the new ones in `allow_new_apps:`
+  (`Hotcode.NewApps`). The node keeps a dependency that something still uses, and says why
+  (`Hotcode.RemovedApps`). `--add-app APP` (repeatable) adds only the applications you name.
+  `--keep-dep APP` (repeatable) leaves that application as it is instead: none of its modules ship,
+  and it is not removed. For a new application that means code calling it fails.
 
   `--requires VERSION` (repeatable) makes the patch refuse to apply on a node, and a cluster roll
   refuse to start, unless that earlier release is live on EVERY node (a `--local` push or a direct
@@ -88,6 +92,7 @@ defmodule Mix.Tasks.Hotcode.Build do
               accept_major: [:string, :keep],
               keep_dep: [:string, :keep],
               add_app: [:string, :keep],
+              sync_deps: :boolean,
               requires: [:string, :keep],
               auto_rollback_after: :string,
               auto_rollback_attempts: :integer
@@ -159,19 +164,7 @@ defmodule Mix.Tasks.Hotcode.Build do
     with {:ok, remote} <- remote_manifest(target, opts),
          audience when is_binary(audience) <-
            opts[:audience] || remote["audience"] || no_audience(target),
-         {:ok, bundle, summary} <-
-           Hotcode.Patch.build(
-             remote,
-             Hotcode.CLI.compile_dirs(),
-             Keyword.take(opts, [:version]) ++
-               [
-                 allowed_prefixes: local_prefixes(),
-                 keep: Keyword.get_values(opts, :keep_dep),
-                 add: Keyword.get_values(opts, :add_app),
-                 own: own_apps(),
-                 project: project_apps()
-               ]
-           ) do
+         {:ok, bundle, summary} <- patch(remote, opts) do
       envelope =
         Hotcode.Envelope.build(bundle,
           audience: audience,
@@ -179,6 +172,7 @@ defmodule Mix.Tasks.Hotcode.Build do
           force: opts[:force] || false,
           restart_apps: Keyword.get_values(opts, :restart_app),
           add_apps: summary.new_apps,
+          remove_apps: summary.remove_apps,
           accept_major: Keyword.get_values(opts, :accept_major),
           requires: Keyword.get_values(opts, :requires),
           auto_rollback: Hotcode.CLI.auto_rollback_opt(opts),
@@ -193,6 +187,86 @@ defmodule Mix.Tasks.Hotcode.Build do
       {:error, {:dependencies, blocked} = reason} -> refuse_dependencies(blocked, reason)
       {:error, reason} -> Hotcode.CLI.fail_reason("hotcode", reason)
     end
+  end
+
+  # What `mix.exs` changed is worked out first and asked about once. A no builds the patch without
+  # it, which a new dependency then refuses.
+  defp patch(remote, opts) do
+    case patch_syncing(remote, opts) do
+      {:ok, _, %{dependencies: dependencies}} = built ->
+        asked = Keyword.get_values(opts, :add_app)
+
+        if Enum.any?(dependencies, &sync?(&1, asked)) and not agreed?(dependencies, opts),
+          do: patch(remote, opts, add: [], remove: false),
+          else: built
+
+      other ->
+        if other == :no_changes, do: say_kept(remote)
+        other
+    end
+  end
+
+  defp sync?(%{status: :removes}, _asked), do: true
+  defp sync?(%{status: :adds, app: app}, asked), do: app not in asked
+  defp sync?(_dependency, _asked), do: false
+
+  # A dependency new in `mix.exs` refuses the patch. Built again with it added: if that does not
+  # ship either, its reason says more than "new".
+  defp patch_syncing(remote, opts) do
+    with {:error, {:dependencies, blocked}} = refused <-
+           patch(remote, opts, add: [], remove: true) do
+      case Hotcode.Dependencies.addable(blocked) do
+        [] -> refused
+        apps -> patch(remote, opts, add: apps, remove: true)
+      end
+    end
+  end
+
+  defp say_kept(remote), do: Hotcode.CLI.print_kept(Map.take(remote, ["kept_apps"]))
+
+  defp patch(remote, opts, sync) do
+    Hotcode.Patch.build(
+      remote,
+      Hotcode.CLI.compile_dirs(),
+      Keyword.take(opts, [:version]) ++
+        [
+          allowed_prefixes: local_prefixes(),
+          keep: Keyword.get_values(opts, :keep_dep),
+          add: Keyword.get_values(opts, :add_app) ++ sync[:add],
+          # inside an umbrella the siblings are not known, and would look removed
+          remove: sync[:remove] and project_apps() != nil,
+          own: own_apps(),
+          project: project_apps(),
+          elsewhere: declared_deps()
+        ]
+    )
+  end
+
+  # a dry run changes nothing, so it shows what a yes would do
+  defp agreed?(dependencies, opts) do
+    opts[:sync_deps] == true or opts[:dry_run] == true or ask(dependencies)
+  end
+
+  defp ask(dependencies) do
+    Hotcode.CLI.say("mix.exs changed since the node's release:")
+
+    for %{status: status} = d <- dependencies do
+      case status do
+        :adds ->
+          Hotcode.CLI.say("  + #{d.app} #{d.to}, #{d.shipped} module(s)")
+
+        :removes ->
+          Hotcode.CLI.say("  - #{d.app} #{d.from}")
+
+        s when s in [:gone, :other_env] ->
+          Hotcode.CLI.say("  - #{Hotcode.Dependencies.describe(d)}")
+
+        _ ->
+          :ok
+      end
+    end
+
+    Hotcode.CLI.agree?("Add (+) and remove (-) these on the node?")
   end
 
   # an umbrella's applications, else the project's one
@@ -214,6 +288,18 @@ defmodule Mix.Tasks.Hotcode.Build do
       do: own_apps() ++ Enum.map(Mix.Project.deps_apps(), &to_string/1)
   end
 
+  # every dependency `mix.exs` declares, for any environment
+  defp declared_deps do
+    configs =
+      for {app, path} <- Mix.Project.apps_paths() || %{},
+          do: Mix.Project.in_project(app, path, fn _ -> Mix.Project.config() end)
+
+    for config <- [Mix.Project.config() | configs],
+        dep <- config[:deps] || [],
+        uniq: true,
+        do: dep |> elem(0) |> to_string()
+  end
+
   defp refuse_dependencies(blocked, reason) do
     lines = Enum.map_join(blocked, "\n", &("  " <> Hotcode.Dependencies.describe(&1)))
 
@@ -221,7 +307,7 @@ defmodule Mix.Tasks.Hotcode.Build do
       :refused,
       "hotcode: the dependencies cannot ship whole:\n#{lines}\n" <>
         "Cut a release, allow the missing prefixes, or leave an application out with " <>
-        "--keep-dep APP, or add a new one with --add-app APP. Check MIX_ENV matches the node's.",
+        "--keep-dep APP, or add the new ones with --sync-deps. Check MIX_ENV matches the node's.",
       reason
     )
   end

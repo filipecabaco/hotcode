@@ -211,4 +211,52 @@ defmodule Hotcode.E2E.WorkflowTest do
 
   defp free_http(ctx),
     do: ctx.node_env |> List.keyfind("DEPLOY_PORT", 0) |> elem(1) |> String.to_integer()
+
+  @tag allowed: "DepApp,Fxdep,Lamp,Bulb"
+  test "a dependency added to mix.exs, and the one it brings, are found; so is their removal",
+       ctx do
+    mix_exs = Path.join(ctx.dev, "mix.exs")
+    source = Path.join(ctx.dev, "lib/dep_app.ex")
+    before = for file <- [mix_exs, source], do: {file, File.read!(file)}
+    on_exit(fn -> for {file, text} <- before, do: File.write!(file, text) end)
+
+    dev = Path.join(ctx.work, "dev")
+    library(dev, "bulb", "[]")
+    library(dev, "lamp", ~s|[{:bulb, path: "../bulb"}]|)
+
+    File.write!(
+      mix_exs,
+      String.replace(
+        File.read!(mix_exs),
+        "{:fxdep,",
+        ~s|{:lamp, path: "../lamp"},\n      {:fxdep,|
+      )
+    )
+
+    File.write!(
+      source,
+      File.read!(source) <> "\ndefmodule DepApp.Lit, do: def(v, do: Lamp.v())\n"
+    )
+
+    # nobody to ask: refused, with the way out
+    {out, status} = deploy(ctx)
+    assert status == 4
+    assert out =~ "lamp (new) 1.0.0"
+    assert out =~ "--sync-deps"
+
+    # a dry run shows what would be added, and adds nothing
+    {out, 0} = deploy(ctx, ["--dry-run"])
+    assert out =~ "lamp (new) 1.0.0: ADDED"
+
+    {out, 0} = deploy(ctx, ["--sync-deps"])
+    assert out =~ "bulb (new) 1.0.0: ADDED"
+    assert out =~ "lamp (new) 1.0.0: ADDED"
+
+    for {file, text} <- before, do: File.write!(file, text)
+    File.write!(source, File.read!(source) <> "\ndefmodule DepApp.Dark, do: def(v, do: 1)\n")
+
+    {out, 0} = deploy(ctx)
+    assert out =~ "lamp 1.0.0: no longer a dependency, but NOT removed"
+    assert out =~ "bulb 1.0.0: no longer a dependency (only lamp needed it)"
+  end
 end

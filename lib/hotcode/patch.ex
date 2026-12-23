@@ -23,9 +23,13 @@ defmodule Hotcode.Patch do
   changed dependency, is refused with `{:error, {:dependencies, entries}}`
   (`Hotcode.Dependencies`). `opts[:keep]` names applications to leave out entirely;
   `opts[:own]` names the project's own applications, `opts[:project]` every
-  application it has now, dependencies included. The summary lists every new, changed or removed
+  application it has now, dependencies included, and `opts[:elsewhere]` the dependencies
+  `mix.exs` has for another environment only. The summary lists every new, changed or removed
   application under `:dependencies`. `opts[:add]` names new applications to ship with their
-  `.app` files (`Hotcode.NewApps`); they are listed under `:new_apps`.
+  `.app` files (`Hotcode.NewApps`); they are listed under `:new_apps`. `opts[:remove]` (default
+  `false`) asks the node to remove the ones the project no longer has (`Hotcode.RemovedApps`), if
+  the manifest says the node allows it; they are listed, with their versions, under
+  `:remove_apps`.
 
   ## Which module policy applies
 
@@ -35,6 +39,10 @@ defmodule Hotcode.Patch do
   is present allows it, so a manifest (which may be a file anyone handed you) can narrow what a
   build contains but never widen it. Module names from the manifest are compared as strings and
   never turned into atoms on the build machine.
+
+  One exception: when the manifest says the node takes the signers' word for dependencies
+  (`sync_deps`), an application named in `opts[:add]` ships whatever its prefix, with only modules
+  the node does not have.
 
   ## Protocol implementations that cannot ship
 
@@ -77,6 +85,8 @@ defmodule Hotcode.Patch do
     # can only narrow what ships, never widen it. Names are tested as strings, BEFORE any atom is
     # made of them: the manifest may come from anywhere (`--manifest FILE`).
     allowed? = allowed_fun([Keyword.get(opts, :allowed_prefixes, []), remote_prefixes(remote)])
+    added? = added_fun(remote, local, add)
+    allowed? = &(allowed?.(&1) or added?.(&1))
 
     # a kept application ships nothing at all, so it is never half old and half new
     keep = Keyword.get(opts, :keep, [])
@@ -96,8 +106,11 @@ defmodule Hotcode.Patch do
         skipped: Enum.group_by(skipped, app_of),
         keep: keep,
         add: add,
+        remove: remote["sync_deps"] == true and Keyword.get(opts, :remove, false),
         from_build: remote["source"] == "build",
         project: opts[:project],
+        elsewhere: Keyword.get(opts, :elsewhere, []),
+        requires: remote_requires(remote),
         proven:
           Enum.filter(changed ++ removed ++ skipped, &proven?(local[&1], remote_modules[&1])),
         own: Keyword.get(opts, :own, [])
@@ -129,10 +142,22 @@ defmodule Hotcode.Patch do
   defp app_name(%{app: app}, _remote), do: Atom.to_string(app)
   defp app_name(nil, remote), do: remote["app"]
 
-  defp package([], [], [], _ctx), do: :no_changes
-  defp package([], [], skipped, _ctx), do: {:no_changes, skipped}
+  defp package(changed, removed, skipped, ctx) do
+    remove =
+      for %{status: :removes, app: app, from: vsn} <- ctx.dependencies, into: %{}, do: {app, vsn}
 
-  defp package(changed, removed, skipped, %{local: local, dirs: dirs, opts: opts} = ctx) do
+    # what the node was asked before and kept is not worth a patch of its own
+    kept = ctx.remote["kept_apps"] || %{}
+    idle? = changed == [] and removed == [] and Enum.all?(remove, &is_map_key(kept, elem(&1, 0)))
+
+    cond do
+      not idle? -> pack(changed, removed, skipped, Map.put(ctx, :remove_apps, remove))
+      skipped == [] -> :no_changes
+      true -> {:no_changes, skipped}
+    end
+  end
+
+  defp pack(changed, removed, skipped, %{local: local, dirs: dirs, opts: opts} = ctx) do
     entries = for name <- changed, do: {local[name].module, local[name].binary}
     version = Keyword.get_lazy(opts, :version, &default_version/0)
 
@@ -183,6 +208,7 @@ defmodule Hotcode.Patch do
       findings: ctx.findings,
       dependencies: ctx.dependencies,
       new_apps: ctx.new_apps,
+      remove_apps: ctx.remove_apps,
       bumps: bumps(ctx.versions, remote["apps"]),
       base: base,
       bytes: byte_size(binary)
@@ -193,6 +219,26 @@ defmodule Hotcode.Patch do
     do: Enum.filter(list, &is_binary/1)
 
   defp remote_prefixes(_remote), do: []
+
+  # absent from the manifest of a node older than 0.3.0
+  defp remote_requires(%{"requires" => %{} = requires}) do
+    for {app, list} <- requires, is_list(list), into: %{} do
+      {app, Enum.filter(list, &is_binary/1)}
+    end
+  end
+
+  defp remote_requires(_remote), do: %{}
+
+  # Where a node takes the signers' word for dependencies, an added one ships whatever its prefix,
+  # as long as the node has no module of the name.
+  defp added_fun(%{"sync_deps" => true, "modules" => remote_modules}, local, add) do
+    fn name ->
+      not is_map_key(remote_modules, name) and Atom.to_string(local[name].app) in add and
+        Hotcode.Trust.module_allowed?(local[name].module, ["*"])
+    end
+  end
+
+  defp added_fun(_remote, _local, _add), do: fn _name -> false end
 
   # A name passes when every non-empty prefix list allows it (no list at all: everything
   # passes, as before). A name that is not an atom here (a module the node reports and the local

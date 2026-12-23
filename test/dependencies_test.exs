@@ -169,4 +169,93 @@ defmodule Hotcode.DependenciesTest do
     assert {:ok, _, %{removed: [], dependencies: [%{app: "dt_gone", status: :gone}]}} =
              Patch.build(node, [hd(dirs)], version: "x")
   end
+
+  test "a removed dependency takes along what only it needed", %{tmp_dir: tmp} do
+    dirs = [app(tmp, :dt_top, "2", [DtTop.A], applications: [:dt_shared])]
+    dirs = [app(tmp, :dt_shared, "1.0.0", []) | dirs]
+    apps = %{"dt_top" => "2", "dt_old" => "1.0.0", "dt_sub" => "1.0.0", "dt_shared" => "1.0.0"}
+
+    node =
+      apps
+      |> node_runs([{DtTop.A, "dt_top"}])
+      |> Map.put("requires", %{
+        "dt_top" => ["kernel", "dt_old"],
+        "dt_old" => ["dt_sub", "dt_shared"]
+      })
+
+    opts = [version: "x", own: ["dt_top"], project: ["dt_top", "dt_shared"]]
+
+    assert {:ok, _, %{dependencies: [old, sub]}} = Patch.build(node, dirs, opts)
+    assert %{app: "dt_old", status: :gone, by: []} = old
+    assert %{app: "dt_sub", status: :gone, by: ["dt_old"]} = sub
+    assert Dependencies.describe(sub) =~ "(only dt_old needed it)"
+
+    # mix.exs still has it, for another environment: a wrong MIX_ENV, not a removal
+    assert {:ok, _, %{dependencies: [%{status: :other_env} = old, %{status: :other_env}]}} =
+             Patch.build(node, dirs, opts ++ [elsewhere: ["dt_top", "dt_old"]])
+
+    assert Dependencies.describe(old) =~ "MIX_ENV"
+  end
+
+  test "a dependency that stays does not vouch for what it no longer needs", %{tmp_dir: tmp} do
+    dirs = [app(tmp, :dt_stay, "2", [DtStay.A])]
+
+    node =
+      %{"dt_stay" => "2", "dt_dropped" => "1.0.0"}
+      |> node_runs([{DtStay.A, "dt_stay"}])
+      |> Map.put("requires", %{"dt_stay" => ["dt_dropped"]})
+
+    assert {:ok, _, %{dependencies: [%{app: "dt_dropped", status: :gone, by: []}]}} =
+             Patch.build(node, dirs, version: "x", project: ["dt_stay"], elsewhere: ["dt_stay"])
+  end
+
+  test "only a new application of the build can be added", %{tmp_dir: tmp} do
+    dirs = [
+      app(tmp, :dt_ask, "1", [DtAsk.A], applications: [:dt_fresh, :dt_native, :inets]),
+      app(tmp, :dt_fresh, "1.0.0", [DtFresh.A]),
+      app(tmp, :dt_native, "1.0.0", [DtNative.A])
+    ]
+
+    File.mkdir_p!(Path.join(tmp, "dt_native/priv/x"))
+    node = node_runs(%{"dt_ask" => "1"}, [{DtAsk.A, "dt_ask"}])
+
+    assert {:error, {:dependencies, [_, _, _] = blocked}} = Patch.build(node, dirs, version: "x")
+    assert Dependencies.addable(blocked) == ["dt_fresh"]
+  end
+
+  test "what is gone is removed when the node allows it, and kept with what it needs on request",
+       %{
+         tmp_dir: tmp
+       } do
+    dirs = [app(tmp, :dt_app, "1", [DtApp.A])]
+
+    node =
+      %{"dt_app" => "1", "dt_old" => "2", "dt_deep" => "3", "dt_other" => "4"}
+      |> node_runs([{DtApp.A, "dt_app"}])
+      |> Map.merge(%{"sync_deps" => true, "requires" => %{"dt_old" => ["dt_deep"]}})
+
+    same = File.read!(Path.join(dirs[:dt_app], "Elixir.DtApp.A.beam"))
+    node = put_in(node, ["modules", "Elixir.DtApp.A", "hash"], Hotcode.Hash.code(same))
+
+    # nothing else changed: the removal is a patch of its own
+    assert {:ok, _, %{changed: [], remove_apps: remove, dependencies: entries}} =
+             Patch.build(node, dirs, version: "x", remove: true)
+
+    assert remove == %{"dt_old" => "2", "dt_deep" => "3", "dt_other" => "4"}
+    assert Enum.find(entries, &(&1.app == "dt_deep")).by == ["dt_old"]
+
+    assert Enum.map_join(entries, &Dependencies.describe/1) =~
+             "dt_old 2: no longer a dependency: REMOVED"
+
+    assert {:ok, _, %{remove_apps: %{"dt_other" => "4"} = only}} =
+             Patch.build(node, dirs, version: "x", remove: true, keep: ["dt_old"])
+
+    assert map_size(only) == 1
+
+    # not asked for, or not allowed by the node
+    assert :no_changes = Patch.build(node, dirs, version: "x")
+
+    assert :no_changes =
+             Patch.build(%{node | "sync_deps" => false}, dirs, version: "x", remove: true)
+  end
 end

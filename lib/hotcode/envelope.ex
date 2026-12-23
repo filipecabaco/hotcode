@@ -23,6 +23,7 @@ defmodule Hotcode.Envelope do
   | `restart_apps` | restarting an application in place without the signers saying so (see `Hotcode.AppSwap`) |
   | `accept_major` | a major version bump the signers did not accept (see `Hotcode.Semver`) |
   | `add_apps` (optional) | a new application started without the signers saying so (see `Hotcode.NewApps`) |
+  | `remove_apps` (optional) | a dependency removed without the signers saying so, by name and version (see `Hotcode.RemovedApps`) |
   | `auto_rollback` (optional) | an automatic cluster-wide undo the signers did not authorize (see "Deadman rollback" in `Hotcode.Cluster.Members`) |
   | `rollout` (optional) | nodes spreading a release among themselves without the signers saying so, or outside the limits they set (see `Hotcode.Spread.Policy`) |
 
@@ -36,7 +37,7 @@ defmodule Hotcode.Envelope do
   @doc """
   Builds an unsigned envelope. Options: `:audience` (required), `:base`
   (`%{module_name => md5 | nil}`), `:ttl_ms`, `:force`, `:add_apps` (applications the patch adds, see
-  `Hotcode.NewApps`), `:requires` (bundle versions that must
+  `Hotcode.NewApps`), `:remove_apps` (`%{name => version}`, see `Hotcode.RemovedApps`), `:requires` (bundle versions that must
   already be live on EVERY node, see `Hotcode.Cluster`), `:auto_rollback`
   (`[after_ms: ms, attempts: n]`, the signed deadman policy), `:rollout` (the signed rollout
   policy, see `Hotcode.Spread.Policy.field/1`), `:restart_apps`, `:accept_major` (application
@@ -67,6 +68,13 @@ defmodule Hotcode.Envelope do
       case opts |> Keyword.get(:add_apps, []) |> Enum.map(&to_string/1) do
         [] -> statement
         apps -> Map.put(statement, "add_apps", apps)
+      end
+
+    # only when it removes one
+    statement =
+      case Keyword.get(opts, :remove_apps, %{}) do
+        none when map_size(none) == 0 -> statement
+        apps -> Map.put(statement, "remove_apps", apps)
       end
 
     # only when asked for: a statement without a policy has no such field
@@ -177,6 +185,8 @@ defmodule Hotcode.Envelope do
            force: st["force"] == true,
            restart_apps: st["restart_apps"] || [],
            add_apps: st["add_apps"] || [],
+           # as signed, whatever its shape: the signer has to see it
+           remove_apps: describe_remove_apps(st["remove_apps"]),
            accept_major: st["accept_major"] || [],
            requires: st["requires"] || [],
            auto_rollback: describe_auto_rollback(st["auto_rollback"]),
@@ -211,6 +221,13 @@ defmodule Hotcode.Envelope do
       _ -> %{}
     end
   end
+
+  defp describe_remove_apps(nil), do: []
+
+  defp describe_remove_apps(%{} = apps),
+    do: apps |> Enum.map(fn {app, vsn} -> "#{app} #{inspect(vsn)}" end) |> Enum.sort()
+
+  defp describe_remove_apps(other), do: [inspect(other)]
 
   # shown as it is signed, whatever its shape: the node judges the shape, the signer reads it
   defp describe_auto_rollback(nil), do: nil

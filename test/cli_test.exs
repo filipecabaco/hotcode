@@ -197,6 +197,7 @@ defmodule Hotcode.CLITest do
         force: true,
         restart_apps: [evil],
         add_apps: [evil],
+        remove_apps: [evil],
         accept_major: [evil],
         requires: [evil],
         versions: [{evil, "1"}],
@@ -503,5 +504,25 @@ defmodule Hotcode.CLITest do
       assert code == {:shutdown, 2}
       assert err =~ "not a readable envelope"
     end
+  end
+
+  test "status shows every node of a cluster, however many" do
+    node = %{"dependencies" => %{"kept" => %{}}, "history" => ["a", "b"], "modules" => ["M"]}
+    status = %{"nodes" => Map.new(1..20, &{"node#{&1}@h", node})}
+    out = Mix.Tasks.Hotcode.Status.show(status)
+    for n <- 1..20, do: assert(out =~ "node#{n}@h")
+  end
+
+  test "agree? takes a typed yes only" do
+    ask = fn input ->
+      capture_io([input: input], fn -> send(self(), Hotcode.CLI.agree?("Add?")) end)
+      receive do: (answer -> answer)
+    end
+
+    assert ask.("y\n")
+    assert ask.("YES\n")
+    refute ask.("\n")
+    refute ask.("n\n")
+    refute ask.("")
   end
 end

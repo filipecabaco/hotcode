@@ -84,17 +84,44 @@ defmodule Hotcode.E2E do
     }
   end
 
-  @doc "Starts `mix run --no-halt` in `dir`; returns a handle for `stop_node/1`."
-  def start_node(dir, extra_env, ports) do
+  @doc "A path dependency with a supervision tree, written under `dir`."
+  def library(dir, name, deps) do
+    mod = Macro.camelize(name)
+    File.mkdir_p!(Path.join([dir, name, "lib"]))
+
+    File.write!(Path.join([dir, name, "mix.exs"]), """
+    defmodule #{mod}.MixProject do
+      use Mix.Project
+      def project, do: [app: :#{name}, version: "1.0.0", deps: #{deps}]
+      def application, do: [mod: {#{mod}, []}]
+    end
+    """)
+
+    File.write!(Path.join([dir, name, "lib/#{name}.ex"]), """
+    defmodule #{mod} do
+      use Application
+      def start(_, _), do: Supervisor.start_link([], strategy: :one_for_one)
+      def v, do: 1
+    end
+    """)
+  end
+
+  @doc """
+  Starts `mix run --no-halt` in `dir`, or the program given (`{path, args}`); returns a handle for
+  `stop_node/1`.
+  """
+  def start_node(dir, extra_env, ports, program \\ nil) do
+    {exe, args} = program || {System.find_executable("mix"), ["run", "--no-halt"]}
+
     env =
       Enum.map(env() ++ extra_env, fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)
 
     port =
-      Port.open({:spawn_executable, System.find_executable("mix")}, [
+      Port.open({:spawn_executable, exe}, [
         :binary,
         :exit_status,
         :stderr_to_stdout,
-        args: ["run", "--no-halt"],
+        args: args,
         cd: dir,
         env: env
       ])

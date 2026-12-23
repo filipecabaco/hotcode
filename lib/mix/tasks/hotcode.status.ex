@@ -82,12 +82,20 @@ defmodule Mix.Tasks.Hotcode.Status do
   defp history(target, opts) do
     case target |> Hotcode.CLI.client(opts) |> Hotcode.Client.status() do
       {:ok, status} ->
-        Hotcode.CLI.say(Hotcode.CLI.show(status))
+        Hotcode.CLI.say(show(status))
         Hotcode.CLI.ok(%{status: status})
 
       {:error, reason} ->
         Hotcode.CLI.fail_reason("status failed", reason)
     end
+  end
+
+  # `inspect` counts its limit over the whole term: a fixed one would drop the last nodes
+  @doc false
+  def show(status) do
+    nodes = get(status, :nodes)
+    count = if is_map(nodes) or is_list(nodes), do: max(Enum.count(nodes), 1), else: 1
+    inspect(status, pretty: true, limit: 40 * count, printable_limit: 200 * count)
   end
 
   defp spread(target, opts) do
