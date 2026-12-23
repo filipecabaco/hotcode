@@ -406,13 +406,23 @@ defmodule Hotcode.RemovedApps do
   # The release still has its files. Off the code path, they cannot be taken for what the node runs.
   defp forget(%{app: app, type: type} = candidate, ctx) do
     path = with dir when is_list(dir) <- :code.lib_dir(app), do: :filename.join(dir, ~c"ebin")
-    path = if is_list(path) and :code.del_path(path) == true, do: path
+    path = if is_list(path) and off_path?(path), do: path
 
     _ = Application.unload(app)
     placeholder(app, type, ctx.boot)
     Audit.record(:app_removed, %{app: app})
     Logger.info("hotcode: removed application #{app}")
     candidate |> Map.delete(:names) |> Map.put(:path, path)
+  end
+
+  # On OTP 26 the code server also looks where the boot script loaded from, which in a release is
+  # every application's directory.
+  defp off_path?(path) do
+    if :code.del_path(path) == true do
+      {:ok, boot} = :erl_prim_loader.get_path()
+      :ok = :erl_prim_loader.set_path(List.delete(boot, path))
+      true
+    end
   end
 
   defp stop_all([], _done), do: :ok
