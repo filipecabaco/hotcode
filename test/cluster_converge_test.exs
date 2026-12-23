@@ -163,8 +163,10 @@ defmodule Hotcode.ClusterConvergeTest do
     end
   end
 
-  test "an expired envelope is reported as :expired at once, not retried", %{tmp_dir: dir} do
-    [a, b] = start([:a, :b], store: dir, env: env([:a, :b], after_ms: 2_500))
+  test "expired: :refuse holds a catch-up to the deadline: refused at once, not retried", %{
+    tmp_dir: dir
+  } do
+    [a, b] = start([:a, :b], store: dir, env: env([:a, :b], after_ms: 2_500, expired: :refuse))
     meshed([a, b])
 
     # the signers' deadline passes before b's grace does

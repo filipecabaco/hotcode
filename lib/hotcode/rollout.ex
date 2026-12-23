@@ -13,20 +13,31 @@ defmodule Hotcode.Rollout do
   that one node would refuse never runs on the others, not even briefly. Only a failure the
   preflight cannot predict (a health check, a crash while loading) rolls nodes back.
 
+  **Only over nodes on the same code.** A patch is built against one node and only names the modules
+  it touches, so it could fit a node that missed an earlier patch, which would then carry the new
+  release's name without the earlier one's code. After the preflight every target compares the
+  modules the live patches touched, and if any differs the roll is refused before anything is
+  touched: `{:error, %{stage: :plan, reason: {:nodes_differ, %{versions: %{node => version},
+  modules: %{node => [module]}}}}}`. With `convergence: [mode: :converge]` the node that is behind
+  catches up by itself; then roll again. `allow_uneven: true` rolls anyway.
+
   **One roll at a time.** A roll holds a cluster-wide lock (`:global.set_lock/3` on the
   coordinator and every connected target) from its preflight to its last health check or undo.
   A second roll started meanwhile, from any node that shares a target, tries for a moment
   (a tie between rolls that start together is settled by a random pause) and then does not wait: it
   returns `{:error, %{stage: :plan, reason: :roll_in_progress, node: coordinator, rolled_back: []}}`
   before touching anything (its preflight would be stale by the time the first one finished).
-  The lock is released when the roll returns, or when the coordinating process dies. Signed
+  The lock is released when the roll returns, or when the coordinating process dies (every target
+  watches that process, see `Hotcode.Cluster.Members`). Signed
   rollbacks (`rollback_cluster/2`) do not take it: undoing an incident must never wait for a roll.
 
   **The undo targets this roll's patch.** When a roll fails, each node it changed is rolled back
   with `Hotcode.Loader.rollback(target_version: v, target_seq: seq)`. If something else is on top
   of that node's stack by then (a patch deployed there by another path), nothing is undone on that
   node: it is listed under `needs_attention`, and its entry in `rolled_back` is
-  `{:error, {:not_top, v, top}}`.
+  `{:error, {:not_top, v, top}}`. A node that was not a target but got the release while the roll
+  ran (it joined and caught up from a peer) is undone too, or it would give the release back to
+  the others.
 
   A node that does not answer in time is not skipped: it stays a target and its silence is a
   refusal. A node that answers but slowly (its loader busy) is the same: the target probe does not
@@ -34,7 +45,7 @@ defmodule Hotcode.Rollout do
   `:plan`. (Whether `force` applies is the signers' decision, in the signed statement.)
 
   Options: `:scope` (`:cluster` default, or
-  `:local`), `:health` (`fn node -> :ok | {:error, term}`), `:settle` (ms to wait
+  `:local`), `:allow_uneven` (default false), `:health` (`fn node -> :ok | {:error, term}`), `:settle` (ms to wait
   before the health check, default `config :hotcode, settle: 0`), `:wait_for_old_code` (ms,
   default `config :hotcode, wait_for_old_code: 0`, at most 10 minutes): before the preflight,
   every target verifies the envelope and then waits up to that long for the processes that still
@@ -48,6 +59,7 @@ defmodule Hotcode.Rollout do
   defp call_timeout, do: Application.get_env(:hotcode, :node_timeout, 600_000)
 
   @probe_timeout 5_000
+  @ask_timeout 10_000
 
   @doc """
   Entry point used by the HTTP endpoint and the CLI: rolls across this node and its peers.
@@ -151,9 +163,72 @@ defmodule Hotcode.Rollout do
 
     # Nothing is touched until EVERY node has said it would accept the patch. Otherwise the
     # nodes before a refusing one would run the new code for a while and then be put back.
-    case preflight(nodes, binary) do
-      :ok -> do_roll(nodes, [], binary, {deploy_opts, health, settle, target})
-      {:error, failure} -> {:error, failure}
+    with :ok <- preflight(nodes, binary),
+         :ok <- same_code(nodes, Keyword.get(opts, :allow_uneven, false)) do
+      ctx = %{
+        binary: binary,
+        deploy_opts: deploy_opts,
+        health: health,
+        settle: settle,
+        target: target,
+        before: holders(target)
+      }
+
+      do_roll(nodes, [], ctx)
+    end
+  end
+
+  # Does every target run the same code in the modules that live patches touched? Asked with each
+  # distinct set of live patches (one, on a cluster that is even). A target on an older Hotcode
+  # cannot say, and is left out.
+  defp same_code([_], _allow), do: :ok
+  defp same_code(_nodes, true), do: :ok
+
+  defp same_code(nodes, _allow) do
+    live =
+      for {n, {:ok, entries}} <- ask(nodes, Hotcode.Loader, :live, []),
+          is_list(entries),
+          do: {n, entries}
+
+    differ =
+      for code <- live |> Enum.map(fn {_, e} -> Hotcode.Live.final(e) end) |> Enum.uniq(),
+          code != %{},
+          {n, {:ok, [_ | _] = modules}} <-
+            ask(Enum.map(live, &elem(&1, 0)), Hotcode.Live, :differing_here, [code]),
+          reduce: %{} do
+        acc -> Map.update(acc, n, modules, &Enum.uniq(&1 ++ modules))
+      end
+
+    if differ == %{} do
+      :ok
+    else
+      versions =
+        Map.new(live, fn {n, e} -> {n, e |> List.last(%{version: nil}) |> Map.get(:version)} end)
+
+      node = differ |> Map.keys() |> Enum.min()
+      reason = {:nodes_differ, %{versions: versions, modules: differ}}
+      {:error, %{node: node, stage: :plan, reason: reason, rolled_back: []}}
+    end
+  end
+
+  # [{node, {:ok, answer} | error}], all at once
+  defp ask(nodes, mod, fun, args),
+    do: Enum.zip(nodes, :erpc.multicall(nodes, mod, fun, args, @ask_timeout))
+
+  # The nodes of the cluster, targets or not, by whether this roll's patch is live on them:
+  # `:holds`, `:free`, or `:unknown` for one that does not answer.
+  defp holders([]), do: %{}
+
+  defp holders(target) do
+    {version, seq} = {target[:target_version], target[:target_seq]}
+
+    for {n, answer} <- ask([node() | Node.list()], Hotcode.Loader, :status, []),
+        into: %{} do
+      case answer do
+        {:ok, %{head: %{version: ^version, seq: ^seq}}} -> {n, :holds}
+        {:ok, _} -> {n, :free}
+        _ -> {n, :unknown}
+      end
     end
   end
 
@@ -166,13 +241,14 @@ defmodule Hotcode.Rollout do
 
     if acquire(lock, lock_nodes, 5) do
       # every node's member table is told, so none of them reads the roll as a stall
-      Hotcode.Cluster.Members.rolling(lock_nodes, true)
+      # and each watches this process: if it dies the roll is over
+      Hotcode.Cluster.Members.rolling(lock_nodes, true, self())
 
       try do
         fun.()
       after
         :global.del_lock(lock, lock_nodes)
-        Hotcode.Cluster.Members.rolling(lock_nodes, false)
+        Hotcode.Cluster.Members.rolling(lock_nodes, false, self())
       end
     else
       {:error, %{node: node(), stage: :plan, reason: :roll_in_progress, rolled_back: []}}
@@ -246,39 +322,48 @@ defmodule Hotcode.Rollout do
     end)
   end
 
-  defp do_roll([], done, _, _), do: {:ok, Enum.reverse(done)}
+  defp do_roll([], done, _ctx), do: {:ok, Enum.reverse(done)}
 
-  defp do_roll([node | rest], done, binary, {deploy_opts, health, settle, target} = ctx) do
-    case call(node, Hotcode.Loader, :deploy_binary, [binary, deploy_opts]) do
+  defp do_roll([node | rest], done, ctx) do
+    case call(node, Hotcode.Loader, :deploy_binary, [ctx.binary, ctx.deploy_opts]) do
       {:ok, report} ->
         done = [{node, report} | done]
-        if settle > 0, do: Process.sleep(settle)
-        health.(node) |> healthy(node, rest, done, binary, ctx)
+        if ctx.settle > 0, do: Process.sleep(ctx.settle)
+        ctx.health.(node) |> healthy(node, rest, done, ctx)
 
       # The node may still be working, and may finish and commit. Rolling it back
       # blindly could undo a deploy we have not seen the result of, so it is reported
       # for the operator instead and only the nodes that definitely finished are undone.
       {:error, {:erpc, :timeout}} ->
-        {:error, failure} = fail(node, :timeout, :timed_out_state_unknown, done, target)
+        {:error, failure} = fail(node, :timeout, :timed_out_state_unknown, done, ctx)
         {:error, Map.update(failure, :needs_attention, [node], &[node | &1])}
 
       {:error, reason} ->
-        fail(node, :deploy, reason, done, target)
+        fail(node, :deploy, reason, done, ctx)
     end
   end
 
-  defp healthy(:ok, _node, rest, done, binary, ctx), do: do_roll(rest, done, binary, ctx)
+  defp healthy(:ok, _node, rest, done, ctx), do: do_roll(rest, done, ctx)
 
-  defp healthy({:error, reason}, node, _rest, done, _binary, {_, _, _, target}),
-    do: fail(node, :health, reason, done, target)
+  defp healthy({:error, reason}, node, _rest, done, ctx),
+    do: fail(node, :health, reason, done, ctx)
 
   # Only nodes where something actually changed have anything to roll back, and only THIS roll's
   # patch may be undone: a node where another patch is on top is left alone and reported.
-  defp fail(node, stage, reason, done, target) do
+  defp fail(node, stage, reason, done, %{target: target} = ctx) do
+    changed = for {n, %{changed: c, removed: r}} <- done, c != [] or r != [], do: n
+    # `node` is in `done` when it deployed; otherwise it kept its code, or its state is unknown
+    known = [node | Enum.map(done, &elem(&1, 0))]
+
+    # it runs the release now and did not when the roll started
+    others =
+      for {n, :holds} <- holders(target),
+          n not in known,
+          Map.get(ctx.before, n, :free) == :free,
+          do: n
+
     rolled_back =
-      for {n, %{changed: changed, removed: removed}} <- done, changed != [] or removed != [] do
-        {n, call(n, Hotcode.Loader, :rollback, [target])}
-      end
+      for n <- changed ++ others, do: {n, call(n, Hotcode.Loader, :rollback, [target])}
 
     failure = %{node: node, stage: stage, reason: reason, rolled_back: rolled_back}
 

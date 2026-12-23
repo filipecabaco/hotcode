@@ -27,7 +27,15 @@ rules:
     verbs: [create]
   - apiGroups: [apps]
     resources: [statefulsets]
-    verbs: [get, patch] # annotate the deployed release on the workload
+    verbs: [get] # read only: patch would let a deployer run any image
+  # the record of the last deploy, demo-hotcode-release (RBAC cannot limit create by name)
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [demo-hotcode-release]
+    verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -6,6 +6,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A pod that started more than 15 minutes after a hot deploy could never catch up: the patch had
+  expired. A node now catches up with a patch that a peer runs, whatever its expiry; every other check
+  stays. `convergence: [expired: :refuse]` keeps the old behaviour.
+- A pod whose image already contains the hot-deployed code tried to pull it anyway and never turned
+  Ready, unless the image declared it. It now compares its code with its peers'. An image with newer
+  code than the patch must still declare `releases:`.
+- A node that missed a patch could get a later one and then look up to date, with old code. A roll is
+  refused when its targets do not run the same patched code (`:nodes_differ`; `--allow-uneven`), and
+  a node in that state is reported and not ready.
+- When the node running a roll died in the middle of it, the others waited up to 15 minutes before
+  they did anything about it. They notice at once.
+- A node that joined during a roll that then failed could keep the release, and give it back to the
+  others. It waits for the roll to end, and a failed roll is undone there too.
+- "Nothing to deploy" was decided by asking one node. If another one lacks a patch, the command names
+  it and exits 4.
+- `mix hotcode.rollback` exited 4 ("nothing changed") when only some nodes refused. It exits 5.
+
+### Added
+
+- `--forward-only` on `deploy` and `build`: refuses unless the commit the node runs is an ancestor of
+  `HEAD`, so an older pipeline job that runs late cannot put older code back. `config :hotcode,
+  commit:` names the image's commit.
+- A deploy to a `k8s://` workload is refused while it rolls out another image (`--during-rollout`).
+- `mix hotcode.gen.k8s`: several trusted keys, an audience per environment, the image's commit and
+  releases, a health check, and `--service-account`.
+- Guide: [hot deploys in a pipeline](docs/guides/containers.md#in-a-pipeline), beside the one that
+  builds images.
+
+### Changed
+
+- The release is recorded in the ConfigMap `NAME-hotcode-release`, no longer in annotations on the
+  workload. The deployer's Role had to be allowed to patch the workload for that, which let a
+  deployer run any image. **Update the Role** (see the guide), then remove the old annotations:
+  `kubectl annotate statefulset/NAME hotcode.dev/version- hotcode.dev/at-`.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

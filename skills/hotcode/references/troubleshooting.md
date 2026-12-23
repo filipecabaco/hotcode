@@ -29,6 +29,10 @@ mix hotcode.deploy TARGET --key K --dry-run
 | `{:base_mismatch, modules}` | the node runs other code than the patch was built against: someone deployed, or nodes differ. Rebuild against the node as it is now; on a fleet, find the odd node |
 | `{:policy_denied, modules}` | the patch touches modules outside `allowed_prefixes`. If they are yours (a missed `MyAppWeb`), propose adding the prefix to the human; if they are a dependency's or OTP's, do not widen the policy: ship with a release |
 | `{:requires_not_applied, names}` | a required release is not live on some node: deploy it first |
+| `{:nodes_differ, _}` | a node missed an earlier patch: `hotcode status`, wait until it caught up, deploy again. Do not pass `--allow-uneven` without the human |
+| `... is rolling out another image` | wait for the rollout, then deploy. Do not pass `--during-rollout` without the human |
+| `--forward-only: ...` | the node runs a commit that is not an ancestor of `HEAD`: a newer deploy won. In CI check `fetch-depth: 0` and `config :hotcode, commit:` |
+| "nothing to deploy ... but not every node does" | another node lacks a patch; it is named. Wait for it to catch up and run again |
 | `:locked`, `{:locked_out, ms}` | the kill switch or the failure lockout: report to the human, do not unlock it yourself |
 | HTTP 401 with no detail | key not in `trusted_keys`, or the URL is not in the node's `public_urls` (a `k8s://`/`ssh://`/`cmd:` tunnel never is), or a load balancer sent the challenge and the request to two nodes |
 | HTTP 423 | the node is locked (`Hotcode.lock/0`, or it locked itself): report to the human, do not unlock it yourself |
@@ -95,8 +99,10 @@ A signed `--force` overrides blocks. Only the human may add it, after reading wh
   `readiness: [settle_ms: ...]` (15 s by default). `not ready: behind` means convergence has not
   caught it up. Ask someone who may exec into the pod to run
   `bin/APP rpc 'IO.inspect(Hotcode.Cluster.Members.report().converge)'` and read `last_error`:
-  `:no_stored_envelope` (give every pod a `store_dir`), `:expired` (redeploy or bake). A pod on an
-  image baked with the head release must declare it (`releases:`). Do not force readiness.
+  `:no_stored_envelope` (give every pod a `store_dir`), `{:base_mismatch, _}` on a new image (it
+  contains newer code and does not declare its `releases:`). If `Members.lineage().partial` lists
+  the pod, it lacks an earlier patch and cannot catch up: the human deletes the pod, with its
+  volume. Do not force readiness.
 * `k8s://` exits 3 at once: the tunnel did not open. The message is kubectl's (wrong name or
   context, missing `pods/portforward`). Report it; do not give deployers `pods/exec`.
 * `superseded` at boot is expected after a bake: the image contains those patches.

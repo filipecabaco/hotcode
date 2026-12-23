@@ -32,7 +32,7 @@ replacing them: keep their image, resources, database and ingress. Check, in the
 | item | must be |
 |---|---|
 | Hotcode endpoint | loopback (`server: [port: 4747]`, no `ip:`), no Service for 4747 |
-| Role for deployers | `pods` get/list, `pods/portforward` create, the workload get/patch. **Never `pods/exec`** |
+| Role for deployers | `pods` get/list, `pods/portforward` create, the workload get, `configmaps` create, `NAME-hotcode-release` get/patch. **Never `pods/exec`, never patch on the workload** |
 | headless Service | `publishNotReadyAddresses: true` (a pod joins the cluster before it is Ready) |
 | node name | `RELEASE_NODE=app@$POD_IP`; distribution port pinned for `start`/`daemon` only |
 | NetworkPolicy | EPMD and the pinned port between the app's own pods only |
@@ -46,8 +46,12 @@ replacing them: keep their image, resources, database and ingress. Check, in the
 ```elixir
 # config/runtime.exs, only where the public key is set (the pods)
 config :hotcode,
-  trusted_keys: [%{name: "deployer", public: System.fetch_env!("HOTCODE_PUBKEY")}],
-  audience: "NS",
+  # the generator prints the parsing of HOTCODE_PUBKEYS (NAME:KEY,NAME:KEY), so a key can be replaced
+  trusted_keys: trusted_keys,
+  # different per environment, or a patch signed for staging loads in production
+  audience: System.fetch_env!("HOTCODE_AUDIENCE"),
+  commit: System.get_env("HOTCODE_COMMIT"),
+  releases: String.split(System.get_env("HOTCODE_RELEASES") || ""),
   allowed_prefixes: ["MyApp", "MyAppWeb"],
   store_dir: System.get_env("HOTCODE_STORE"),
   server: [port: 4747],
@@ -82,35 +86,37 @@ mix hotcode.rollback k8s://NS/statefulset/APP --key deployer.key
   `statefulset` (`sts`) or `deployment` (`deploy`).
 * Build in the image's own build stage (same OTP, Elixir, paths). A Dockerfile stage `deploy`
   (the build stage plus kubectl) is the CI job's image.
-* Each deploy and rollback annotates the workload (`hotcode.dev/version`, `hotcode.dev/at`); tell
-  the human that Argo CD and Flux otherwise see only the image tag. `--no-record` skips it.
+* In a pipeline add `--version $(git rev-parse --short=12 HEAD) --forward-only`, with the full git
+  history. The command also refuses during an image rollout and over pods on different patches.
+* Each deploy and rollback writes the ConfigMap `NAME-hotcode-release` (`version`, `at`). It is what
+  the last command did, not what runs: `mix hotcode.status` asks the pods. `--no-record` skips it.
 * Exit 3 at once with kubectl's message: the tunnel did not open (name, context, RBAC).
 * Do not set `public_urls` on the pods: the tunnel's requests are signed for `127.0.0.1` and a
   random port, and the node would answer 401.
 
 ## Bake
 
-After a hot deploy, the change must reach the next image. Tell the human, and set it up:
+After a hot deploy, the change must reach the next image, and an undo is a rollback **and** a `git
+revert`. Hot deploys and image rollouts share one lock in the pipeline. Never deploy hot from an Argo
+CD hook. Tell the human, and set it up ("In a pipeline" in `docs/guides/containers.md`):
 
 1. merge the change to the branch the image is built from; build and roll out the image as usual;
-2. declare in the image the hot releases it now contains. Otherwise its pods count as behind the
-   peers that still run those releases as hot patches: they try to pull them, their own replay
-   counter refuses them, and they never turn Ready:
+2. declare in **every** image what it contains. Otherwise the first new pod of a rollout counts as
+   behind the peers that still run those releases as hot patches: it tries to pull patches that no
+   longer fit, never turns Ready, and the rollout stops:
 
    ```dockerfile
-   ARG HOTCODE_RELEASES=""
-   RUN mix release && echo "$HOTCODE_RELEASES" > _build/prod/rel/APP/HOTCODE_RELEASES
+   ARG HOTCODE_COMMIT
+   ARG HOTCODE_RELEASES
+   ENV HOTCODE_COMMIT=$HOTCODE_COMMIT HOTCODE_RELEASES=$HOTCODE_RELEASES
    ```
 
-   ```elixir
-   releases:
-     (case File.read(Path.join(System.get_env("RELEASE_ROOT", "/app"), "HOTCODE_RELEASES")) do
-        {:ok, text} -> String.split(text)
-        _ -> []
-      end)
+   ```
+   docker build --build-arg HOTCODE_COMMIT=$(git rev-parse --short=12 HEAD) \
+     --build-arg HOTCODE_RELEASES="$(git log -n 200 --abbrev=12 --format=%h | xargs)" .
    ```
 
-   with the names the pods report (`mix hotcode.status`, the `history`);
+   The names match because patches are named after their commit (`--version` above);
 3. a new image tag per build: the same tag does not change the workload and restarts nothing.
 
 Stored patches the new image contains are dropped as `superseded` at boot, at info level. That is
@@ -120,7 +126,8 @@ not an error.
 
 * A pod that is deleted comes back, logs `caught up with the cluster`, and only then turns Ready
   (`kubectl get pod POD -o jsonpath='{.status.conditions}'`: Ready after the catch-up line).
-* `kubectl get statefulset APP -o jsonpath='{.metadata.annotations}'` shows the deployed release.
+* The same more than 15 minutes after the deploy: a pod catches up after the envelope expired too.
+* `kubectl get configmap APP-hotcode-release -o jsonpath='{.data}'` shows the deployed release.
 * A deliberately failing health check (in a scratch namespace) stops a roll and rolls it back.
 
 ## Stop and ask when

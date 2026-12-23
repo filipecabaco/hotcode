@@ -221,6 +221,28 @@ defmodule Hotcode.Cluster do
   def declared_releases,
     do: :hotcode |> Application.get_env(:releases, []) |> Enum.map(&to_string/1)
 
+  @verified {__MODULE__, :verified_releases}
+
+  @doc """
+  The releases this node runs without having hot-deployed them: those its image declares
+  (`declared_releases/0`), and those a comparison with its peers' live patches showed it has: every
+  module those patches touched is the same code here. `Hotcode.Cluster.Members` makes that
+  comparison when a peer runs a patch this node does not list, so an image that contains exactly
+  the hot-deployed code needs no declaration.
+  """
+  @spec contained_releases() :: [String.t()]
+  def contained_releases,
+    do: Enum.uniq(declared_releases() ++ verified_releases())
+
+  @doc false
+  def verified_releases, do: :persistent_term.get(@verified, [])
+
+  @doc false
+  def put_verified(versions) do
+    if versions != verified_releases(), do: :persistent_term.put(@verified, versions)
+    :ok
+  end
+
   defp expected, do: Application.get_env(:hotcode, :expected_nodes, [])
 end
 

@@ -220,6 +220,12 @@ defmodule Hotcode.Fixtures do
     result
   end
 
+  @doc "Runs ON a node: a roll of `envelope` over `nodes` whose health check never ends. Its pid."
+  def roll_hanging(envelope, nodes) do
+    health = fn _node -> Process.sleep(:infinity) end
+    spawn(fn -> Hotcode.Rollout.roll(envelope, nodes, health: health) end)
+  end
+
   @doc """
   A health check that, while the roll waits on it, has a second patch land on `other_node` by
   another path (a direct deploy), then fails: the interleaving of two operators, made exact.

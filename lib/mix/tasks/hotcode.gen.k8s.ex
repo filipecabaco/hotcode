@@ -2,13 +2,15 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
   @shortdoc "Generates Kubernetes manifests and release settings for hot upgrades"
   @moduledoc """
       mix hotcode.gen.k8s [--name NAME] [--namespace NS] [--image IMAGE] [--http-port 4000]
-                          [--udp-port 4433] [--replicas 3] [--out k8s] [--force]
+                          [--udp-port 4433] [--replicas 3] [--service-account NAME]
+                          [--out k8s] [--force]
 
   Writes:
 
     * `OUT/hotcode.yaml`: a StatefulSet, a headless Service for clustering, a Service for HTTP,
       a NetworkPolicy that keeps Erlang distribution between your own pods, a
-      PodDisruptionBudget, and a Role for deployers (port-forward, never exec);
+      PodDisruptionBudget, and a Role for deployers (port-forward, never exec, and nothing that
+      can change the workload);
     * `rel/env.sh.eex` (unless it exists): node name from the pod IP and a pinned distribution
       port, so the NetworkPolicy can name it.
 
@@ -20,6 +22,9 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
 
   Defaults: `--name` is the Mix app name (`_` becomes `-`), `--namespace` the name,
   `--image NAME:REPLACE-ME`.
+
+  `--service-account NAME` (or `NAMESPACE/NAME`) gives the deployer Role to that ServiceAccount, for
+  a pipeline that runs in the cluster; by default it goes to the group `hotcode-deployers`.
 
   `--udp-port` (may be repeated) opens a UDP port on the pod, the Service and the NetworkPolicy:
   HTTP/3, DNS, or any other UDP protocol the app serves. A port without a protocol is TCP in all
@@ -40,6 +45,7 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
           http_port: :integer,
           udp_port: :keep,
           replicas: :integer,
+          service_account: :string,
           out: :string,
           force: :boolean
         ]
@@ -60,6 +66,8 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
       dist: @dist_port
     }
 
+    a = Map.put(a, :subject, subject(opts[:service_account], a.ns))
+
     out = opts[:out] || "k8s"
     write!(Path.join(out, "hotcode.yaml"), manifest(a), opts[:force])
 
@@ -75,6 +83,20 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
     end
 
     Mix.shell().info(next_steps(a))
+  end
+
+  defp subject(nil, _ns),
+    do: "{apiGroup: rbac.authorization.k8s.io, kind: Group, name: hotcode-deployers}"
+
+  defp subject(account, ns) do
+    {ns, name} =
+      case String.split(account, "/") do
+        [name] -> {ns, name}
+        [ns, name] -> {ns, name}
+        _ -> Mix.raise("--service-account expects NAME or NAMESPACE/NAME, got: #{account}")
+      end
+
+    "{kind: ServiceAccount, name: #{name}, namespace: #{ns}}"
   end
 
   defp udp_port!(text) do
@@ -126,13 +148,28 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
 
     2. config/runtime.exs:
 
-         if public_key = System.get_env("HOTCODE_PUBKEY") do
+         # NAME:KEY,NAME:KEY,...: to replace a key, trust the new one beside the old one first
+         if public_keys = System.get_env("HOTCODE_PUBKEYS") do
+           trusted_keys =
+             for entry <- String.split(public_keys, [",", "\\n"], trim: true) do
+               [name, key] = String.split(entry, ":", parts: 2)
+               %{name: String.trim(name), public: String.trim(key)}
+             end
+
            config :hotcode,
-             trusted_keys: [%{name: "deployer", public: public_key}],
-             audience: "#{a.ns}",
+             trusted_keys: trusted_keys,
+             # what a patch is signed for: must differ between staging and production
+             audience: System.fetch_env!("HOTCODE_AUDIENCE"),
              allowed_prefixes: ["YourApp", "YourAppWeb"],
              store_dir: System.get_env("HOTCODE_STORE"),
              server: [port: 4747],          # loopback: reached with kubectl port-forward
+             # what this image was built from (step 5)
+             commit: System.get_env("HOTCODE_COMMIT"),
+             releases: String.split(System.get_env("HOTCODE_RELEASES") || ""),
+             # asked on every pod after the patch, before the next pod: without it a roll only
+             # stops when the patch does not load. {:error, reason} undoes the roll
+             health_check: {YourApp.Health, :check, []},
+             settle: 5_000,                 # ms between the patch and that check
              # a pod started from the image pulls its peers' patches (and is not Ready until
              # then, see Hotcode.Readiness); 10 s instead of 60 keeps a scale-up short
              convergence: [mode: :converge, after_ms: 10_000]
@@ -147,14 +184,29 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
          mix hotcode.gen_key deployer
          kubectl -n #{a.ns} create secret generic #{a.name}-hotcode \\
            --from-literal=RELEASE_COOKIE=$(openssl rand -hex 32) \\
-           --from-literal=HOTCODE_PUBKEY=$(cat deployer.pub)
+           --from-literal=HOTCODE_PUBKEYS=deployer:$(cat deployer.pub)
 
-    5. Deploy, from where kubectl and your build toolchain (same OTP/Elixir as the image) are:
+    5. EVERY image says what it was built from, so its pods know which hot deploys they contain.
+       In the Dockerfile's last stage:
 
-         MIX_ENV=prod mix hotcode.deploy k8s://#{a.ns}/statefulset/#{a.name} --key deployer.key
+         ARG HOTCODE_COMMIT
+         ARG HOTCODE_RELEASES
+         ENV HOTCODE_COMMIT=$HOTCODE_COMMIT HOTCODE_RELEASES=$HOTCODE_RELEASES
+
+       and where it is built (a full clone; the names are those `--version` gives in step 6):
+
+         docker build \\
+           --build-arg HOTCODE_COMMIT=$(git rev-parse --short=12 HEAD) \\
+           --build-arg HOTCODE_RELEASES="$(git log -n 200 --abbrev=12 --format=%h | xargs)" .
+
+    6. Deploy a commit of your main branch, from where kubectl and your build toolchain (same
+       OTP/Elixir as the image) are:
+
+         MIX_ENV=prod mix hotcode.deploy k8s://#{a.ns}/statefulset/#{a.name} --key deployer.key \\
+           --version $(git rev-parse --short=12 HEAD) --forward-only
          MIX_ENV=prod mix hotcode.status k8s://#{a.ns}/statefulset/#{a.name} --key deployer.key
 
-       then bake the same code into your next image.
+       then roll out an image of the same commit.
     """
   end
 
@@ -180,14 +232,22 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
       - apiGroups: [apps]
         resources: [statefulsets]
         resourceNames: [#{a.name}]
-        verbs: [get, patch] # annotate the deployed release on the workload
+        verbs: [get] # read only: patch would let a deployer run any image
+      # the record of the last deploy, #{a.name}-hotcode-release (RBAC cannot limit create by name)
+      - apiGroups: [""]
+        resources: [configmaps]
+        verbs: [create]
+      - apiGroups: [""]
+        resources: [configmaps]
+        resourceNames: [#{a.name}-hotcode-release]
+        verbs: [get, patch]
     ---
     apiVersion: rbac.authorization.k8s.io/v1
     kind: RoleBinding
     metadata: {name: hotcode-deployers, namespace: #{a.ns}}
     roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: hotcode-deployer}
     subjects:
-      - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: hotcode-deployers}
+      - #{a.subject}
     ---
     # Erlang distribution (EPMD + the pinned port) between this app's pods only: with the
     # cookie it is full remote code execution. Add a default-deny policy for the namespace too.
@@ -273,7 +333,9 @@ defmodule Mix.Tasks.Hotcode.Gen.K8s do
                 - {name: RELEASE_MODE, value: interactive}
                 - {name: ERL_FLAGS, value: "+S 1:1 +SDcpu 1:1 +SDio 1 +A 1 +sbwt none +sbwtdcpu none +sbwtdio none"}
                 - {name: RELEASE_COOKIE, valueFrom: {secretKeyRef: {name: #{a.name}-hotcode, key: RELEASE_COOKIE}}}
-                - {name: HOTCODE_PUBKEY, valueFrom: {secretKeyRef: {name: #{a.name}-hotcode, key: HOTCODE_PUBKEY}}}
+                - {name: HOTCODE_PUBKEYS, valueFrom: {secretKeyRef: {name: #{a.name}-hotcode, key: HOTCODE_PUBKEYS}}}
+                # patches are signed for this name: give every environment its own
+                - {name: HOTCODE_AUDIENCE, value: #{a.ns}}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

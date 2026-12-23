@@ -12,7 +12,9 @@ defmodule Mix.Tasks.Hotcode.Rollback do
   with `--file FILE`. `TARGET` takes the same forms as for `mix hotcode.push`, `k8s://`
   included (`--no-record` to skip recording the release).
 
-  Exit codes: 0 ok, 2 usage, 3 node unreachable, 4 refused, 5 failed. See the CI guide.
+  Exit codes: 0 every node rolled back, 2 usage, 3 node unreachable, 4 refused (nothing changed),
+  5 failed: some nodes were rolled back and others were not, or a node did not answer in time. The
+  cluster is then on two releases; the output names the nodes. See the CI guide.
   """
   use Mix.Task
 
@@ -56,11 +58,14 @@ defmodule Mix.Tasks.Hotcode.Rollback do
 
     # the cluster answers with one result per node: a refusal is in there, not in the status
     if refused = refused_nodes(result) do
-      Hotcode.CLI.fail(
-        :refused,
-        "rollback refused by: #{Hotcode.CLI.show_failure(refused)}",
-        result
-      )
+      kind = kind(result, refused)
+
+      what =
+        if kind == :refused,
+          do: "rollback refused by",
+          else: "the cluster is on two releases now: NOT rolled back on"
+
+      Hotcode.CLI.fail(kind, "#{what}: #{Hotcode.CLI.show_failure(refused)}", result)
     end
 
     record.()
@@ -71,10 +76,25 @@ defmodule Mix.Tasks.Hotcode.Rollback do
     do: Hotcode.CLI.fail_reason("rollback failed", reason)
 
   @doc false
-  def refused_nodes(result) do
-    nodes = if is_map(result), do: Map.get(result, "nodes", result), else: %{}
+  # refused: every node said no, so nothing changed. Anything else that is not a success is
+  # `:failed`: some nodes changed, or one that gave no answer may have
+  def kind(result, refused) do
+    nodes = nodes(result)
+    unknown? = Enum.any?(nodes, fn {_, res} -> no_answer?(res) end)
+    if length(refused) == map_size(nodes) and not unknown?, do: :refused, else: :failed
+  end
 
-    case for {node, res} <- nodes, failed?(res), do: node do
+  defp no_answer?({:error, {:erpc, _}}), do: true
+  # over HTTP a reason that is not a string or an atom is its inspected text
+  defp no_answer?(%{"error" => "{:erpc, " <> _}), do: true
+  defp no_answer?(_), do: false
+
+  defp nodes(result) when is_map(result), do: Map.get(result, "nodes", result)
+  defp nodes(_), do: %{}
+
+  @doc false
+  def refused_nodes(result) do
+    case for {node, res} <- nodes(result), failed?(res), do: node do
       [] -> nil
       bad -> bad
     end

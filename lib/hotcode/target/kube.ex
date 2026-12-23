@@ -6,14 +6,23 @@ defmodule Hotcode.Target.Kube do
       mix hotcode.status k8s://shop/pod/web-2 --key alice.key
 
   `KIND` is `pod`, `statefulset` (`sts`) or `deployment` (`deploy`). For a workload, kubectl
-  picks one pod and that pod rolls the patch over its peers. After a deploy or a rollback the
-  workload's metadata records what runs (`hotcode.dev/version`, `hotcode.dev/at`; `--no-record`
-  to skip), so GitOps tools and `kubectl describe` see that the pods run more than the image.
-  The pod template is never touched, so nothing restarts.
+  picks one pod and that pod rolls the patch over its peers.
+
+  After a deploy or a rollback the ConfigMap `NAME-hotcode-release` records what runs (`version`,
+  `at`, `workload`; `--no-record` to skip):
+
+      kubectl -n shop get configmap web-hotcode-release -o jsonpath='{.data.version}'
+
+  It says what the last command left, not what runs now: a pod that failed to catch up, or a new
+  image, does not change it. `mix hotcode.status` asks the pods. The workload itself is never
+  written, so a deployer needs no permission that could change its image.
+
+  A deploy is refused while the workload is rolling out another image: its pods run different code,
+  and the ones being replaced would take the patch with them. `--during-rollout` deploys anyway.
 
   Needs `kubectl` on the PATH (or `HOTCODE_KUBECTL`). RBAC for a deployer: `pods` get/list,
-  `pods/portforward` create, get/patch on the workload. Never `pods/exec`: it runs anything,
-  with no signature checked.
+  `pods/portforward` create, get on the workload, `configmaps` create, and get/patch on that one
+  ConfigMap. Never `pods/exec`: it runs anything, with no signature checked.
   """
   @behaviour Hotcode.Target
 
@@ -61,21 +70,70 @@ defmodule Hotcode.Target.Kube do
 
   def record(t, version) do
     at = DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+    data = %{"version" => version || "release", "at" => at, "workload" => "#{t.kind}/#{t.name}"}
+    name = "#{t.name}-hotcode-release"
+    patch = Hotcode.JSON.encode!(%{"data" => data})
 
-    args =
-      base_args(t) ++
-        [
-          "annotate",
-          "#{t.kind}/#{t.name}",
-          "--overwrite",
-          "hotcode.dev/version=#{version || "release"}",
-          "hotcode.dev/at=#{at}"
-        ]
-
-    case System.cmd(kubectl(), args, stderr_to_stdout: true) do
+    case kubectl(t, ["patch", "configmap", name, "--type", "merge", "-p", patch]) do
       {_, 0} -> :recorded
-      {out, _} -> {:error, String.trim(out)}
+      {out, _} -> if out =~ "NotFound", do: create(t, name, data), else: {:error, out}
     end
+  end
+
+  defp create(t, name, data) do
+    literals = for {k, v} <- data, do: "--from-literal=#{k}=#{v}"
+
+    case kubectl(t, ["create", "configmap", name] ++ literals) do
+      {_, 0} -> :recorded
+      {out, _} -> {:error, out}
+    end
+  end
+
+  @impl true
+  def ready(%{kind: "pod"}), do: :ok
+
+  def ready(t) do
+    with {out, 0} <- kubectl(t, ["get", "#{t.kind}/#{t.name}", "-o", "json"]),
+         # kubectl may print warnings before the object
+         [json] <- Regex.run(~r/^\{.*/ms, out),
+         {:ok, %{} = workload} <- Hotcode.JSON.decode(json) do
+      rolled_out(workload)
+    else
+      {out, code} when is_integer(code) -> {:unknown, out}
+      _ -> {:unknown, "kubectl did not print the workload"}
+    end
+  end
+
+  @doc false
+  # is every replica of the workload on its latest pod template?
+  def rolled_out(workload) do
+    status = workload["status"] || %{}
+    wanted = count(get_in(workload, ["spec", "replicas"]), 1)
+    # absent when 0
+    updated = count(status["updatedReplicas"], 0)
+    total = count(status["replicas"], 0)
+    generation = count(get_in(workload, ["metadata", "generation"]), 0)
+
+    cond do
+      generation - count(status["observedGeneration"], 0) > 0 ->
+        {:error, "a new pod template was just applied"}
+
+      wanted - updated > 0 or total - updated > 0 ->
+        {:error, "#{updated} pods run the latest pod template, of #{total} (#{wanted} wanted)"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp count(n, _default) when is_integer(n), do: n
+  defp count(_, default), do: default
+
+  defp kubectl(t, args) do
+    {out, code} = System.cmd(kubectl(), base_args(t) ++ args, stderr_to_stdout: true)
+    {String.trim(out), code}
+  rescue
+    e in ErlangError -> {"#{kubectl()}: #{inspect(e.original)}", 127}
   end
 
   defp base_args(t),

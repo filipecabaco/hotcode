@@ -241,8 +241,63 @@ defmodule Hotcode.CLI do
   end
 
   @doc """
+  Before a deploy through a platform target: refused while the platform is replacing the nodes with
+  another image (`c:Hotcode.Target.ready/1`), unless `--during-rollout`. When the platform does not
+  say (no permission to read the workload), only a warning.
+  """
+  def platform_ready!(target, opts) do
+    with nil <- opts[:during_rollout],
+         resolved when resolved != nil <- resolve_target(target) do
+      case Hotcode.Target.ready(resolved) do
+        :ok ->
+          :ok
+
+        {:unknown, why} ->
+          IO.puts(:stderr, "warning: could not tell whether #{target} is rolling out: #{why}")
+
+        {:error, why} ->
+          fail(
+            :refused,
+            "deploy refused: #{target} is rolling out another image (#{why}). Deploy once it is " <>
+              "done, or pass --during-rollout",
+            %{reason: :rollout_in_progress, detail: why}
+          )
+      end
+    end
+
+    :ok
+  end
+
+  @doc """
+  The nodes of a cluster status that lack a patch another node runs:
+  `[{node, missing_versions | :no_answer}]`. By name: what a node hot-deployed, plus the releases
+  its image contains.
+  """
+  def behind(status) do
+    nodes = Map.get(status, "nodes", status)
+
+    all = for {_, st} <- nodes, v <- field(st, :history), uniq: true, do: v
+
+    for {node, st} <- nodes,
+        missing = missing(st, all),
+        missing != [],
+        do: {to_string(node), missing}
+  end
+
+  defp missing(st, all) do
+    if answered?(st), do: all -- (field(st, :history) ++ field(st, :releases)), else: :no_answer
+  end
+
+  defp answered?(%{} = st), do: is_map_key(st, :history) or is_map_key(st, "history")
+  defp answered?(_), do: false
+
+  # HTTP answers with string keys, distribution with atoms
+  defp field(%{} = st, key), do: Map.get(st, key) || Map.get(st, Atom.to_string(key)) || []
+  defp field(_, _key), do: []
+
+  @doc """
   After a deploy or a rollback through a platform target, let the platform record the release
-  the node now runs (`Hotcode.Target`: the `k8s://` adapter annotates the workload). Nothing for
+  the node now runs (`Hotcode.Target`: the `k8s://` adapter writes a ConfigMap). Nothing for
   URLs and node names, and nothing with `--no-record`. A failure only warns: the deploy or the
   rollback already happened.
   """

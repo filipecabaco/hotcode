@@ -13,8 +13,12 @@ defmodule Mix.Tasks.Hotcode.Push do
   name (`app@10.0.0.5`, cookie), or a platform target reached through a tunnel opened for the
   command: `k8s://NAMESPACE/KIND/NAME` (`kubectl port-forward`), `ssh://USER@HOST` (`ssh -L`),
   `cmd:COMMAND` (any forwarder of `{port}`), see `Hotcode.Target`. After a deploy, a `k8s://`
-  target records the release on the workload (`--no-record` to skip). Whatever the transport,
-  the node decides by the signatures inside the envelope.
+  target records the release in a ConfigMap (`--no-record` to skip), and before one it refuses
+  while the workload is rolling out another image (`--during-rollout` to deploy anyway). Whatever
+  the transport, the node decides by the signatures inside the envelope.
+
+  A roll is refused (`:nodes_differ`, exit 4, nothing touched) when the nodes do not all run the
+  same patched code: one missed an earlier patch. Let it catch up, or pass `--allow-uneven`.
 
   `--canary N` and/or `--canary-match KEY=VALUE` (repeatable; a key given twice matches either
   value) deploy only to the canaries of a release whose signed statement carries a rollout policy:
@@ -88,7 +92,9 @@ defmodule Mix.Tasks.Hotcode.Push do
     group_order: :string,
     rollback_file: :string,
     rollback: :boolean,
-    record: :boolean
+    record: :boolean,
+    during_rollout: :boolean,
+    allow_uneven: :boolean
   ]
 
   @fleet_flags [
@@ -144,7 +150,8 @@ defmodule Mix.Tasks.Hotcode.Push do
   @doc false
   def scope_opts(opts) do
     scope = scope(opts[:local], opts[:canary] || Keyword.has_key?(opts, :canary_match), opts)
-    with_wait(scope, Hotcode.CLI.wait_opt(opts))
+    scope = with_wait(scope, Hotcode.CLI.wait_opt(opts))
+    if opts[:allow_uneven], do: scope ++ [allow_uneven: true], else: scope
   end
 
   defp scope(local, canary, opts) do
@@ -174,6 +181,7 @@ defmodule Mix.Tasks.Hotcode.Push do
   @doc false
   def push(envelope, target, opts) do
     deploy_opts = scope_opts(opts)
+    unless opts[:dry_run], do: Hotcode.CLI.platform_ready!(target, opts)
     client = Hotcode.CLI.client(target, opts)
     plan = plan!(client, envelope)
 

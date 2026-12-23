@@ -56,6 +56,10 @@ defmodule Hotcode.Manifest do
 
     %{
       "node" => Atom.to_string(node()),
+      # the hot patch on top and the commit the image was built from (`config :hotcode, commit:`):
+      # what `--forward-only` compares with HEAD
+      "running" => Hotcode.Loader.status().version,
+      "commit" => Application.get_env(:hotcode, :commit),
       "audience" => Application.get_env(:hotcode, :audience),
       "allowed_prefixes" => Application.get_env(:hotcode, :allowed_prefixes, []),
       "otp" => System.otp_release(),

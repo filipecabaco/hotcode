@@ -60,8 +60,10 @@ Everything Hotcode does, with the guide that explains each item.
 | `--json` on the commands above, and exit codes 0 to 6 that say what changed | [Deploying from CI](ci.md) |
 | two transports: signed HTTPS requests (needs `plug` and `bandit`) and Erlang distribution (needs the cookie) | [Transports](getting-started.md#transports) |
 | `--key env:NAME` reads a private key from a CI secret; the node can be reached over Tailscale | [The key in a secret manager](ci.md#the-key-lives-in-the-secret-manager), [Tailscale](ci.md#tailscale) |
-| GitHub Actions workflows (one signer, or CI plus a human signer) and Argo Workflows / Argo CD manifests | [GitHub Actions](ci.md#github-actions), [Argo](ci.md#argo) |
-| targets reached through a tunnel the command opens: `k8s://NAMESPACE/KIND/NAME` (`kubectl port-forward`), `ssh://`, `cmd:`, or a project's own; the workload is annotated with the release that runs | [Containers and Kubernetes](containers.md#reach-the-pods-targets) |
+| GitHub Actions workflows (one signer, or CI plus a human signer) and an Argo Workflows template | [GitHub Actions](ci.md#github-actions), [Argo](ci.md#argo) |
+| `--forward-only`: an older pipeline job that runs late cannot put older code back | [Exit codes](ci.md#exit-codes-and---json) |
+| a hot deploy beside an image pipeline: when to use which, one lock, undo, alerts | [In a pipeline](containers.md#in-a-pipeline) |
+| targets reached through a tunnel the command opens: `k8s://NAMESPACE/KIND/NAME` (`kubectl port-forward`), `ssh://`, `cmd:`, or a project's own; a ConfigMap records the release, and a deploy is refused while the workload rolls out another image | [Containers and Kubernetes](containers.md#reach-the-pods-targets) |
 | `mix hotcode.gen.k8s`: StatefulSet, headless Service, NetworkPolicy, PodDisruptionBudget, deployer Role, `rel/env.sh.eex` | [Containers and Kubernetes](containers.md#start-from-the-generator) |
 
 ## Developer tooling

@@ -110,6 +110,11 @@ defmodule Hotcode.Loader do
   def versions, do: GenServer.call(__MODULE__, :versions)
 
   @doc false
+  # the live patches and the code each left, oldest first (`Hotcode.Live.entries/2`): what a peer
+  # reads to tell whether it runs that code already, and that a release is live here
+  def live, do: GenServer.call(__MODULE__, :live)
+
+  @doc false
   # %{app_name => why} of the dependencies the last deploy was asked to remove and did not
   def kept, do: GenServer.call(__MODULE__, :kept)
 
@@ -196,8 +201,9 @@ defmodule Hotcode.Loader do
   What this node has deployed: `%{node:, version:, history:, releases:, modules:, persisted:,
   last_seq:, accepting:, head:, required:, metadata:, spread:}`.
   `accepting` is false while the node is unconfigured,
-  locked or locked out. `releases` is `config :hotcode, releases: [...]`: the releases this node's
-  image already contains (see `Hotcode.Cluster`).
+  locked or locked out. `releases` is what this node's image already contains: the releases
+  `config :hotcode, releases: [...]` declares, and those it found by comparing its code with its
+  peers' (`Hotcode.Cluster.contained_releases/0`).
 
   `head` is the patch on top of the stack, or `nil`:
 
@@ -278,7 +284,8 @@ defmodule Hotcode.Loader do
     {vst, retry} = armed_retry(opts[:retry], st)
 
     with :ok <- Guard.check(),
-         {:ok, bundle, ctx} <- verify(envelope, vst, :deploy),
+         {:ok, bundle, ctx} <- verify(envelope, vst, deploy_mode(opts[:live])),
+         :ok <- check_live(opts[:live], ctx),
          :ok <- check_retry(retry, ctx),
          :ok <- check_spread(ctx, opts),
          :ok <- check_base(ctx.statement, bundle),
@@ -298,7 +305,7 @@ defmodule Hotcode.Loader do
           auto_rollback: ctx.auto_rollback,
           rollout: ctx.rollout
         )
-        |> Keyword.drop([:expect, :require_rollout, :retry])
+        |> Keyword.drop([:expect, :require_rollout, :retry, :live])
 
       {:reply, reply, st} = run_deploy(bundle, st, opts, ctx)
       st = if match?({:ok, _}, reply), do: bump_seq(st, ctx.seq), else: st
@@ -340,6 +347,10 @@ defmodule Hotcode.Loader do
 
   def handle_call(:tracked, _from, st), do: {:reply, st.current, st}
   def handle_call(:owners, _from, st), do: {:reply, st.owners, st}
+
+  def handle_call(:live, _from, st),
+    do: {:reply, Hotcode.Live.entries(st.stack, &Hotcode.Live.running(&1, st.current)), st}
+
   def handle_call(:versions, _from, st), do: {:reply, st.versions, st}
   def handle_call(:kept, _from, st), do: {:reply, Map.get(st, :kept, %{}), st}
 
@@ -420,7 +431,7 @@ defmodule Hotcode.Loader do
        node: node(),
        version: st.version,
        history: Enum.map(st.stack, & &1.version),
-       releases: configured_releases(),
+       releases: Hotcode.Cluster.contained_releases(),
        modules: st.current |> Map.keys() |> Enum.sort(),
        dependencies: dependencies(st),
        persisted: Store.enabled?(),
@@ -437,6 +448,7 @@ defmodule Hotcode.Loader do
   def handle_call(:reset, _from, _st) do
     :persistent_term.erase({__MODULE__, :seq})
     :persistent_term.erase({__MODULE__, :plan_atoms})
+    Hotcode.Cluster.put_verified([])
 
     st = %{current: %{}, stack: [], version: nil, last_seq: 0, owners: %{}, versions: %{}}
     {:reply, :ok, publish_modules(st)}
@@ -500,6 +512,14 @@ defmodule Hotcode.Loader do
   end
 
   defp remember_retryable(st, _reply, _opts), do: st
+
+  # `live: {version, seq}` (`Hotcode.Cluster.Members`, a node catching up): a connected peer's
+  # loader says that very statement is live there, so this node may apply it after its expiry.
+  # Everything else is checked as for any deploy, the replay counter included.
+  defp deploy_mode(nil), do: :deploy
+  defp deploy_mode({_version, _seq}), do: :catch_up
+
+  defp check_live(live, ctx), do: check_retry(live, ctx)
 
   # an armed retry is for exactly that statement
   defp check_retry(nil, _ctx), do: :ok
@@ -711,17 +731,16 @@ defmodule Hotcode.Loader do
   defp check_requires([], _st), do: :ok
 
   defp check_requires(requires, st) do
-    # live: every hot patch on the stack (a rolled-back one is no longer on it), plus the
-    # releases this node's image declares it was built with (a release folded into a cold deploy)
-    applied = [st.version | Enum.map(st.stack, & &1.version)] ++ configured_releases()
+    # live: every hot patch on the stack (a rolled-back one is no longer on it), plus the releases
+    # this node's image contains, declared or verified (a release folded into a cold deploy)
+    applied =
+      [st.version | Enum.map(st.stack, & &1.version)] ++ Hotcode.Cluster.contained_releases()
 
     case Enum.reject(requires, &(&1 in applied)) do
       [] -> :ok
       missing -> {:error, {:requires_not_applied, missing}}
     end
   end
-
-  defp configured_releases, do: Hotcode.Cluster.declared_releases()
 
   # A conditional undo (the roll that applied a patch undoing it) must hit that patch and no
   # other: another operator's patch may have landed on top in the meantime.

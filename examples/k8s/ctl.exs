@@ -30,7 +30,7 @@
 #
 #   mix hotcode.deploy   k8s://hotcode-demo/statefulset/demo --key ...   kubectl port-forward,
 #   mix hotcode.rollback k8s://hotcode-demo/statefulset/demo --key ...   then the release is
-#   mix hotcode.status   k8s://hotcode-demo/statefulset/demo --key ...   annotated on the workload
+#   mix hotcode.status   k8s://hotcode-demo/statefulset/demo --key ...   recorded in a ConfigMap
 #
 # The signing key is generated inside that container and never leaves it.
 #
@@ -364,17 +364,19 @@ defmodule Ctl do
     {out, _} = exec(["mix", "hotcode.status", @target, "--key", key()])
     show(out)
 
-    annotations =
+    # not there before the first deploy
+    record =
       sh!("kubectl", [
         "-n",
         @ns,
         "get",
-        "statefulset/demo",
+        "configmap/demo-hotcode-release",
+        "--ignore-not-found",
         "-o",
-        ~s|jsonpath={.metadata.annotations.hotcode\\.dev/version} at {.metadata.annotations.hotcode\\.dev/at}|
+        "jsonpath={.data.version} at {.data.at}"
       ])
 
-    IO.puts("\nrecorded on statefulset/demo: hotcode.dev/version=#{annotations}")
+    IO.puts("\nrecorded in configmap/demo-hotcode-release: #{record}")
   end
 
   # The clients count errors and reconnects for as long as they live. New clients start at
