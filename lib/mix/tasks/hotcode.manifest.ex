@@ -18,7 +18,8 @@ defmodule Mix.Tasks.Hotcode.Manifest do
   `audience` and `allowed_prefixes` come from `--audience` and `--allowed-prefix` (repeatable),
   else from `config :hotcode` as Mix loads it (`config/config.exs` and the environment's file),
   else from `config/runtime.exs` if it can be read here. Without an audience the task stops
-  (exit 2): a patch is bound to the audience it is built for.
+  (exit 2): a patch is bound to the audience it is built for. Whether the nodes let a signed patch
+  add and remove dependencies (`sync_deps: :signed`) is read from the same configuration.
 
   The node does not trust the manifest: it checks the patch's base code, OTP release, audience,
   policy and signatures against what it runs. A stale manifest makes it refuse the patch; it
@@ -43,7 +44,12 @@ defmodule Mix.Tasks.Hotcode.Manifest do
     manifest =
       Hotcode.Manifest.from_build(
         dirs,
-        [audience: audience, allowed_prefixes: prefixes, mix_env: Atom.to_string(Mix.env())] ++
+        [
+          audience: audience,
+          allowed_prefixes: prefixes,
+          sync_deps: config[:sync_deps] == :signed,
+          mix_env: Atom.to_string(Mix.env())
+        ] ++
           extra
       )
 

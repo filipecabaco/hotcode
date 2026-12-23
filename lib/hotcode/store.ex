@@ -518,6 +518,7 @@ defmodule Hotcode.Store do
              boot: true,
              restart_apps: restart_apps,
              accept_major: accept_major,
+             remove_apps: signed[:remove_apps] || %{},
              # the stack entry keeps what the statement signed, as it did before the restart
              requires: signed[:requires] || [],
              auto_rollback: signed[:auto_rollback],
@@ -629,7 +630,12 @@ defmodule Hotcode.Store do
   defp loaded(bundle, ctx) do
     {:ok, bundle, ctx.force, ctx.seq, ctx.statement["base"] || %{},
      existing_atoms(ctx.restart_apps), ctx.accept_major,
-     %{requires: ctx.requires, auto_rollback: ctx.auto_rollback, rollout: ctx.rollout}}
+     %{
+       requires: ctx.requires,
+       auto_rollback: ctx.auto_rollback,
+       rollout: ctx.rollout,
+       remove_apps: ctx.remove_apps
+     }}
   end
 
   # Unsigned patches written by `Hotcode.Loader.deploy/2` itself, read back only when the node

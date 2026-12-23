@@ -61,6 +61,9 @@ defmodule Hotcode.Manifest do
       "otp" => System.otp_release(),
       "elixir" => System.version(),
       "apps" => app_versions(Hotcode.Loader.versions()),
+      "requires" => requires(),
+      "sync_deps" => Hotcode.RemovedApps.allowed?(),
+      "kept_apps" => Hotcode.Loader.kept(),
       "modules" => modules
     }
   end
@@ -71,9 +74,30 @@ defmodule Hotcode.Manifest do
   the next patch is classified against what the node runs now, not what it booted with.
   """
   def app_versions(shipped \\ %{}) do
-    Application.loaded_applications()
+    loaded()
     |> Map.new(fn {app, _, vsn} -> {Atom.to_string(app), to_string(vsn)} end)
     |> Map.merge(shipped)
+  end
+
+  # without those a patch removed
+  defp loaded do
+    for {app, _, _} = loaded <- Application.loaded_applications(),
+        not Hotcode.RemovedApps.removed?(app),
+        do: loaded
+  end
+
+  # what each loaded application lists in its `.app` file: for the project's own ones, the runtime
+  # dependencies `mix.exs` had when the release was built
+  defp requires do
+    Map.new(loaded(), fn {app, _, _} ->
+      {Atom.to_string(app), required(Application.spec(app))}
+    end)
+  end
+
+  defp required(props) do
+    for key <- [:applications, :included_applications],
+        app <- props[key] || [],
+        do: Atom.to_string(app)
   end
 
   defp entry(md5, app, hash),
@@ -113,7 +137,7 @@ defmodule Hotcode.Manifest do
   A manifest of a build, computed from beams on disk: `dirs` is `[{app | :consolidated,
   ebin_dir}]` as for `Hotcode.Patch.build/3` (consolidated protocols win over the beam of the
   same name). Options: `:audience`, `:allowed_prefixes`, `:otp`, `:elixir` (default: this VM's),
-  `:mix_env`, `:release` (`%{"name" => _, "version" => _}`), `:built_at`.
+  `:sync_deps` (whether the nodes let a signed patch add and remove dependencies), `:mix_env`, `:release` (`%{"name" => _, "version" => _}`), `:built_at`.
 
   Besides what `local/0` reports it carries `"source" => "build"`, `"format"`, `"mix_env"`,
   `"built_at"` and `"release"`; `"node"` is `nil`. Each module entry has the MD5 the VM will
@@ -128,6 +152,12 @@ defmodule Hotcode.Manifest do
           vsn = app_vsn(app, dir),
           into: %{},
           do: {Atom.to_string(app), vsn}
+
+    requires =
+      for {app, dir} <- regular,
+          {:ok, props} <- [consult_app(app, dir)],
+          into: %{},
+          do: {Atom.to_string(app), required(props)}
 
     # a module's application from the .app files of the build, else from this VM (the protocols
     # of Elixir itself, consolidated in the build)
@@ -155,6 +185,8 @@ defmodule Hotcode.Manifest do
       "release" => opts[:release],
       "built_at" => opts[:built_at] || DateTime.utc_now() |> DateTime.to_iso8601(),
       "apps" => apps,
+      "requires" => requires,
+      "sync_deps" => opts[:sync_deps] == true,
       "modules" => modules
     }
   end

@@ -7,7 +7,7 @@ defmodule Mix.Tasks.Hotcode.Deploy do
   `hotcode.push`. If the node requires more signers than keys you hold here, use
   the three tasks separately and pass the file between people.
 
-  `--version`, `--keep-dep`, `--add-app`, `--requires`, `--restart-app`, `--accept-major`, `--auto-rollback-after`,
+  `--version`, `--keep-dep`, `--add-app`, `--sync-deps`, `--requires`, `--restart-app`, `--accept-major`, `--auto-rollback-after`,
   `--auto-rollback-attempts`, `--ttl-minutes`, `--cookie`, `--cacert`, `--require-promote` and
   the `--rollout-*` flags are as for `mix hotcode.build`; `--canary N`,
   `--canary-match KEY=VALUE` and
@@ -34,6 +34,7 @@ defmodule Mix.Tasks.Hotcode.Deploy do
               accept_major: [:string, :keep],
               keep_dep: [:string, :keep],
               add_app: [:string, :keep],
+              sync_deps: :boolean,
               requires: [:string, :keep],
               auto_rollback_after: :string,
               auto_rollback_attempts: :integer,

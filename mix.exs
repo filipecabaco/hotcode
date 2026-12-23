@@ -167,6 +167,7 @@ defmodule Hotcode.MixProject do
           Hotcode.Patch,
           Hotcode.Dependencies,
           Hotcode.NewApps,
+          Hotcode.RemovedApps,
           Hotcode.Manifest,
           Hotcode.Bundle,
           Hotcode.Hash,

@@ -20,6 +20,7 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `server` | none | `[port: 4747, ip: {127,0,0,1}, tls: [certfile: "...", keyfile: "..."]]` |
 | `public_urls` | `[]` | the URLs operators and CI use to reach THIS node (`["https://node-a.internal:4747", "https://10.0.0.5:4747"]`, as written in `--targets`). Every request signs the address it was sent to; with this set the node refuses a request signed for any other address, so a hostile fleet target cannot relay an operator's signed request to it. Empty: any address is accepted. See [The HTTP endpoint](security.md#the-http-endpoint) |
 | `allow_app_restart` | `[]` | applications that may be restarted in place (the signers must also ask) |
+| `sync_deps` | none | `:signed`: a signed patch may add and remove dependencies, whatever their names and prefixes. See [Dependencies](how-it-works.md#dependencies) |
 | `allow_new_apps` | `[]` | applications a patch may add and start (the signers must also ask). See [Adding an application](#adding-an-application) |
 | `retain_state` | `[]` | supervisor child ids whose state survives a spec change |
 | `supervision` | `:auto` | `:report` reports child changes instead of applying them |
@@ -70,7 +71,7 @@ and alerts after `attempts` pulls, `backoff_ms` apart and doubling.
 | task | purpose |
 |---|---|
 | `mix hotcode.gen_key NAME` | create an Ed25519 key pair (private key `0600`, never overwritten) |
-| `mix hotcode.build TARGET --out FILE` | diff your build against the live node and write an unsigned envelope. Options: `--restart-app APP` (repeatable), `--accept-major APP` (repeatable), `--add-app APP` (repeatable, [adds an application](#adding-an-application)), `--keep-dep APP` (repeatable, leaves a dependency out), `--requires VERSION` (repeatable), `--force`, `--ttl-minutes N`, `--version V`, `--auto-rollback-after D`, the `--rollout-*` flags and `--require-promote` ([Rolling out to a large cluster](epidemic-rollout.md#the-signed-policy)), `--cacert PEM`, `--json` |
+| `mix hotcode.build TARGET --out FILE` | diff your build against the live node and write an unsigned envelope. Options: `--restart-app APP` (repeatable), `--accept-major APP` (repeatable), `--sync-deps` ([adds the new dependencies](#adding-an-application) of `mix.exs` without asking), `--add-app APP` (repeatable, adds only that one), `--keep-dep APP` (repeatable, leaves a dependency out), `--requires VERSION` (repeatable), `--force`, `--ttl-minutes N`, `--version V`, `--auto-rollback-after D`, the `--rollout-*` flags and `--require-promote` ([Rolling out to a large cluster](epidemic-rollout.md#the-signed-policy)), `--cacert PEM`, `--json` |
 | `mix hotcode.build --manifest FILE --out FILE` | the same, against a manifest saved at release time instead of a live node ([Building without reaching the node](ci.md#building-without-reaching-the-node)) |
 | `mix hotcode.manifest --out FILE` | save the manifest of a build or of an assembled release (`--release DIR`), for `build --manifest` |
 | `mix hotcode.sign FILE --key K` | show what it authorizes, ask, add a signature. `--yes` skips the question |
@@ -444,18 +445,23 @@ application kept out means the code calling it fails. Your own applications are 
 as partial. Against a manifest saved from a build, a new OTP or Elixir application is not
 detected: that manifest lists only the applications in `_build`.
 
-A dependency you removed is listed too, but not refused: it
-[stays on the node](how-it-works.md#removing) until a release.
+A dependency you removed never refuses a build. The node [removes it](how-it-works.md#removing), or
+keeps it and says why.
 
 ### Adding an application
 
 A patch can add a new dependency to the running nodes and start its supervision tree:
 
-1. On each node, the operator allows it, and its prefix:
-   `config :hotcode, allow_new_apps: [:beacon]` with `"Beacon"` in `allowed_prefixes`. This is
-   node configuration, so it has to be in the release the node booted.
-2. Deploy with `--add-app beacon` (once for each application). The name is part of the signed
-   statement, and `mix hotcode.sign` shows it.
+1. On each node, the operator allows it. This is node configuration, so it has to be in the release
+   the node booted. Two ways:
+   * `config :hotcode, sync_deps: :signed`, once, for any dependency, added or removed. Whoever can
+     sign a patch can then add a library. It cannot replace a module the node already has.
+   * `config :hotcode, allow_new_apps: [:beacon]` with `"Beacon"` in `allowed_prefixes`, for each
+     one. You have to know the name when you cut the release.
+2. Add it to `mix.exs` and deploy. The build lists the new applications and asks. In CI pass
+   `--sync-deps`, or `--add-app beacon` (once for each application) to accept only those. A
+   `--dry-run` shows them without asking. The names are part of the signed statement, and
+   `mix hotcode.sign` shows them.
 
 The node loads the modules, loads the `.app` file and starts the application before any existing
 code is switched. If it does not start, the deploy fails and nothing has changed. A rollback
@@ -469,7 +475,8 @@ Limits:
   no `config/*.exs` value from your new build reaches it. Persistent environment the node already
   holds for it wins over the `.app` defaults.
 * It starts as `:temporary`: an exit does not take the node down, and nothing restarts it.
-* Every node needs Hotcode 0.2.0 or later. 0.1.0 ignores the added
+* A later bump of it follows `allowed_prefixes`, like any [bump](#dependency-bumps).
+* Every node needs Hotcode 0.2.0 or later (0.3.0 for `sync_deps`). 0.1.0 ignores the added
   application and would load its modules without starting it.
 
 The `examples/k8s` demo does this in v13.

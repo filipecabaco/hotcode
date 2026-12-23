@@ -87,8 +87,8 @@ must list `APP` in `allow_app_restart`. See
 | `{:app_restart_refused, app, reason}` | an in-place restart was not allowed or possible | `:not_permitted`: not in `allow_app_restart`. `:not_running`. `{:has_dependents, apps}`: another running app needs it. `{:has_included_applications, apps}` |
 | `{:app_restart_failed, app, reason}` | the new code could not start the app; **the deploy was undone** | fix `start/2` |
 | `{:app_restart_failed, app, reason, :undo_incomplete, _}` | the undo could not finish; **the node is locked** | follow the [runbook](operations.md#a-node-is-locked-node_locked-or-accepting-false-in-status) |
-| `{:new_app, app, reason}` | an [added application](operations.md#adding-an-application) was refused or did not start; **nothing changed** | `:not_permitted`: not in `allow_new_apps`. `{:start_failed, _}`: fix its `start/2` or `.app` env. `{:missing_application, a}`: add `a` too, or cut a release. `{:depends_on_hotcode, a}`, `{:native_or_on_load, mod}`, `:included_applications`: needs a release |
-| `{:unsigned_new_apps, apps}` | the patch adds applications its signed statement does not name | build again with `--add-app` for each, and sign again |
+| `{:new_app, app, reason}` | an [added application](operations.md#adding-an-application) was refused or did not start; **nothing changed** | `:not_permitted`: the node has neither `sync_deps: :signed` nor the name in `allow_new_apps`. `{:start_failed, _}`: fix its `start/2` or `.app` env. `{:missing_application, a}`: add `a` too, or cut a release. `{:depends_on_hotcode, a}`, `{:native_or_on_load, mod}`, `:included_applications`: needs a release |
+| `{:unsigned_new_apps, apps}` | the patch adds applications its signed statement does not name | build again with `--sync-deps`, and sign again |
 | `{:crashed, %{code_restored: bool}}` | an exception mid-deploy | read the Logger output for the stacktrace; if `code_restored: false` the node is locked |
 
 ## Rollback failures
@@ -137,8 +137,8 @@ def record, do: GenServer.cast(__MODULE__, :record)    # fire and forget: a gap 
 
 **The build says the dependencies cannot ship whole.** A dependency is new, or only part of it
 is allowed by `allowed_prefixes`. See [dependency bumps](operations.md#dependency-bumps) for the
-choices: a release, the missing prefix, [`--add-app APP`](operations.md#adding-an-application) for a
-new one, or `--keep-dep APP`. If many applications are listed as
+choices: a release, the missing prefix, [`--sync-deps`](operations.md#adding-an-application) for the
+new ones, or `--keep-dep APP`. If many applications are listed as
 new, check that `MIX_ENV` matches the node's.
 
 **`:major_bump` blocks a dependency update.** Read the changelog, then accept it:

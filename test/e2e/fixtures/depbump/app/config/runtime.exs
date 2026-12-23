@@ -10,6 +10,7 @@ if public_key = System.get_env("DEMO_PUBKEY") do
     threshold: String.to_integer(System.get_env("THRESHOLD", "1")),
     audience: "e2e",
     allowed_prefixes: String.split(System.get_env("ALLOWED", "DepApp"), ","),
+    allow_new_apps: [:lamp, :bulb],
     store_dir: System.get_env("DEMO_STORE"),
     server:
       [
@@ -25,6 +26,8 @@ if public_key = System.get_env("DEMO_PUBKEY") do
           else: []
         )
 end
+
+if System.get_env("SYNC_DEPS") == "1", do: config(:hotcode, sync_deps: :signed)
 
 # failures a test can switch on, per node:
 #   HEALTH_FAIL=1         the health check fails after this node takes a patch

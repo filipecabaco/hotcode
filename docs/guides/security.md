@@ -53,7 +53,8 @@ A deploy is a signed *statement* plus the patch it describes. The statement bind
 | `force` | overriding the analyzer's blocks without the signers saying so |
 | `restart_apps` | restarting an application in place without the signers saying so |
 | `accept_major` | a major bump, a downgrade or a non-semver version of an application without the signers saying so |
-| `add_apps` (only when the patch adds one) | a new application being loaded and started without the signers saying so. The node's `allow_new_apps` has to name it too |
+| `add_apps` (only when the patch adds one) | a new application being loaded and started without the signers saying so. The node has to allow it too: `allow_new_apps` names it, or `sync_deps: :signed` |
+| `remove_apps` (only when the patch removes one) | a dependency being stopped and unloaded without the signers saying so, by name and version. The node needs `sync_deps: :signed`, and keeps what is still used |
 | `requires` | applying a release before the one it depends on |
 | `auto_rollback` (optional) | an automatic cluster-wide undo its signers did not authorize ([below](#the-deadman-rollback-and-a-stolen-key)) |
 | `rollout` (optional) | nodes spreading the release among themselves without the signers saying so, or outside the limits they set ([below](#the-rollout-policy-and-a-compromised-node)) |
@@ -406,6 +407,8 @@ the signers set.
       real application tree
 - [ ] `allow_new_apps` lists only applications you intend to add; an added application is new code
       running its own processes, so review it like any dependency
+- [ ] `sync_deps: :signed` only if a signature is enough for you to add any library: a stolen signing
+      key could then load new modules outside `allowed_prefixes`, though not replace existing ones
 - [ ] `unsafe_allow_unsigned` **not** set (the node logs an error at boot if it is)
 - [ ] a documented procedure for revoking a key and for the [runbook](operations.md#runbook)
 
