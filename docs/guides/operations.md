@@ -35,10 +35,11 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 | `health_check` | none | `{module, function, args}` returning `:ok`/`true` or `{:error, _}`, run on each upgraded node |
 | `settle` | `0` | ms to wait before the health check |
 | `node_timeout` | `600_000` | ms to wait for one node during a rollout |
+| `commit` | none | the git commit this node's image was built from; `--forward-only` compares it with `HEAD` |
 | `releases` | `[]` | releases this node's image already contains (built in, not hot-patched). They count as live for `--requires` and `Hotcode.Cluster.applied?/2`, next to the live hot patches. See [Clusters](clusters.md) |
 | `expected_nodes` | `[]` | nodes the `applied?` gate must hear from; one that does not answer closes it |
 | `cluster_cache_ms` | `1_000` | how long `Hotcode.Cluster.applied?/2` keeps an answer |
-| `convergence` | `[mode: :report, after_ms: 60_000, interval_ms: 10_000, attempts: 3, backoff_ms: 5_000]` | what nodes do about a cluster on more than one release; see [Convergence modes](#convergence-modes) |
+| `convergence` | `[mode: :report, after_ms: 60_000, interval_ms: 10_000, attempts: 3, backoff_ms: 5_000, expired: :live]` | what nodes do about a cluster on more than one release; see [Convergence modes](#convergence-modes) |
 | `readiness` | `[settle_ms: 15_000]` | how long after boot `Hotcode.ready?/0` waits before it judges whether the node is behind. See [Containers and Kubernetes](containers.md#catch-up-and-only-then-take-traffic) |
 | `members_backend` | `:local` | how the version table is kept: `:local` (announcements and a probe of every node) or `:syn` (a `:syn` scope; needs the `:syn` dependency). Every node of a cluster must use the same. See `Hotcode.Cluster.Members.Backend` |
 | `syn_scope` | `:hotcode` | the `:syn` scope of `members_backend: :syn` |
@@ -64,7 +65,9 @@ deploy to be accepted: `trusted_keys`, `audience`, `allowed_prefixes`.
 
 `after_ms` is how long a cluster may stay on two releases after a roll before it is reported, and
 before a lagging node pulls. `interval_ms` is how often each node probes the others. A node gives up
-and alerts after `attempts` pulls, `backoff_ms` apart and doubling.
+and alerts after `attempts` pulls, `backoff_ms` apart and doubling. `expired: :live` lets a node catch
+up with a patch its peers run although the envelope has expired; `:refuse` does not
+([Security](security.md#the-store-directory)).
 
 ## Commands
 

@@ -378,8 +378,17 @@ the list [`store_fetch`](operations.md#ephemeral-disks-and-immutable-images) ret
 **Pulled envelopes are verified like any other.** With `convergence: [mode: :converge]`, a node that
 is behind reads the envelopes it lacks from a peer's store and deploys them through its own
 `Hotcode.Loader.deploy_binary/2`, against its own keys and configuration. A peer can at most offer
-bytes the node refuses. An expired envelope is refused, so convergence never goes past the deadline
-the signers set.
+bytes the node refuses.
+
+**Catching up is not held to the expiry.** The expiry stops someone who gets hold of a signed patch
+that was never deployed, or no longer is, from deploying it later. A node that catches up takes a
+patch the cluster runs now, which was accepted within its deadline, as a restart takes it from
+`store_dir`. So the check is waived for one case only: a pull by the node itself, from a connected
+peer whose loader names that exact statement (version and `seq`) among its live patches. Signatures,
+threshold, audience, hash, policy, base code and the replay counter are checked as always, and
+nothing sent to the HTTP endpoint can ask for the exception. The peer's word is what an attacker
+would have to forge, and whoever can do that holds the distribution cookie, which already runs code
+on every node. Set `convergence: [expired: :refuse]` to hold every pull to the signers' deadline.
 
 ## Key management
 
@@ -402,6 +411,7 @@ the signers set.
 - [ ] `public_urls` set on every node to the URLs operators and CI use to reach it
 - [ ] `store_dir` set, owned by the service user, mode `0700`, on durable storage
 - [ ] the distribution cookie secret, distribution not exposed, ideally TLS distribution
+- [ ] on Kubernetes, deployers have neither `pods/exec` nor patch on the workload
 - [ ] alerting on audit events `rejected`, `lockout`, `node_locked`, `deploy_crashed`
 - [ ] `allow_app_restart` **empty** unless you have tested in-place restarts against your
       real application tree

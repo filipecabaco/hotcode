@@ -159,7 +159,7 @@ defmodule Hotcode.TargetTest do
       #!/bin/sh
       printf "%s\\n" "$*" >> #{log}
       case "$*" in
-        *annotate*) [ -n "$FAKE_FAIL" ] && { echo 'forbidden' >&2; exit 1; }; echo annotated ;;
+        *configmap*) [ -n "$FAKE_FAIL" ] && { echo 'forbidden' >&2; exit 1; }; echo patched ;;
       esac
       """)
 
@@ -175,17 +175,17 @@ defmodule Hotcode.TargetTest do
       {:ok, log: log}
     end
 
-    test "what runs is recorded as annotations; the release is recorded as such", %{log: log} do
+    test "what runs is recorded in a ConfigMap; the release is recorded as such", %{log: log} do
       t = Target.resolve("k8s://shop/deploy/web")
       assert Target.record(t, "7") == :recorded
       assert Target.record(t, nil) == :recorded
 
       [first, second] = log |> File.read!() |> String.split("\n", trim: true)
 
-      assert first =~
-               ~r/-n shop annotate deployment\/web --overwrite hotcode.dev\/version=7 hotcode.dev\/at=\S+/
-
-      assert second =~ "hotcode.dev/version=release"
+      assert first =~ "-n shop patch configmap web-hotcode-release --type merge"
+      assert first =~ ~s("version":"7")
+      assert first =~ ~s("workload":"deployment/web")
+      assert second =~ ~s("version":"release")
     end
 
     test "kubectl failing: the record error is returned, not raised", %{log: log} do
@@ -194,7 +194,7 @@ defmodule Hotcode.TargetTest do
       assert {:error, out} = Target.record(t, "7")
       assert out =~ "forbidden"
       # the context reaches kubectl
-      assert File.read!(log) =~ "-n shop --context prod annotate statefulset/web"
+      assert File.read!(log) =~ "-n shop --context prod patch configmap web-hotcode-release"
     end
 
     test "the tunnel is kubectl port-forward to the workload's endpoint port" do
@@ -298,6 +298,10 @@ defmodule Hotcode.TargetTest do
         assert yaml =~ "value: web-headless.shop.svc.cluster.local"
         assert yaml =~ "publishNotReadyAddresses: true"
         assert yaml =~ "resources: [pods/portforward]"
+        # a deployer who could patch the workload could run any image
+        assert yaml =~ "resourceNames: [web]\n    verbs: [get] #"
+        assert yaml =~ "resourceNames: [web-hotcode-release]\n    verbs: [get, patch]"
+        assert yaml =~ "kind: Group, name: hotcode-deployers"
         refute yaml =~ "pods/exec\n"
         assert yaml =~ "path: /readyz"
 
@@ -325,6 +329,17 @@ defmodule Hotcode.TargetTest do
         assert env =~ "inet_dist_listen_min 9100"
 
         assert_raise Mix.Error, ~r/exists/, fn -> Mix.Tasks.Hotcode.Gen.K8s.run([]) end
+
+        Mix.Tasks.Hotcode.Gen.K8s.run([
+          "--namespace",
+          "shop",
+          "--service-account",
+          "ci/deployer",
+          "--force"
+        ])
+
+        assert File.read!("k8s/hotcode.yaml") =~
+                 "- {kind: ServiceAccount, name: deployer, namespace: ci}"
       end)
     after
       Mix.shell(Mix.Shell.IO)

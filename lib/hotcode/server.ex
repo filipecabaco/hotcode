@@ -222,7 +222,9 @@ if Code.ensure_loaded?(Plug.Router) do
 
     defp opts(conn) do
       q = Plug.Conn.fetch_query_params(conn).query_params
-      scope_opts(q) ++ wait_opts(q)
+
+      scope_opts(q) ++
+        wait_opts(q) ++ if(q["uneven"] == "allow", do: [allow_uneven: true], else: [])
     end
 
     # `?wait_for_old_code=MS`: see `Hotcode.Drain` (capped at its maximum)

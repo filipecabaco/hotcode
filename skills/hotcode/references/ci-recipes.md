@@ -39,8 +39,8 @@ Every `mix hotcode.*` and `hotcode` command:
 | 1 | unexpected error | unknown: read the log |
 | 2 | usage: bad flag, missing or unreadable key or file | nothing |
 | 3 | node unreachable (network, TLS, cookie, epmd, 502/503/504) | nothing; safe to retry |
-| 4 | refused (signatures, audience, expiry, replay, base, requires, major bump, preflight) | nothing ran |
-| 5 | a roll started and failed, or the request timed out or lost its connection (outcome unknown); `hotcode wait`: halted | rolled back where possible; read `rolled_back`, `needs_attention` |
+| 4 | refused (signatures, audience, expiry, replay, base, requires, major bump, preflight, uneven nodes, an image rollout, `--forward-only`), or nothing to deploy while another node lacks a patch | nothing ran |
+| 5 | a roll started and failed, a rollback that only some nodes accepted, or the request timed out or lost its connection (outcome unknown); `hotcode wait`: halted | rolled back where possible; read `rolled_back`, `needs_attention` |
 | 6 | `hotcode wait` only: time ran out, the spread is still going | as reported |
 
 `mix hotcode.check` exits 0, or 16 when a rule found something (Credo's codes).
@@ -211,25 +211,24 @@ In `:spread` mode a halted release is undone only if it was built with `--auto-r
 
 ## Argo CD
 
-A hot deploy is an action, not a state. Run it as a `PostSync` hook `Job` with `backoffLimit: 0`
-(never retry automatically), from a builder image that already has the app compiled (so the key is
-not present while dependencies compile), with the key from a Kubernetes Secret as an env var and
-the node's CA mounted for `--cacert`. Argo CD must not compile code. The manifests in Hotcode's
-`docs/guides/ci.md` have not been run on those systems.
+Leave it to the manifests. A hot deploy is an action, not a state: run it from the pipeline (below),
+never from a sync hook. A `PostSync` hook runs after the new image has rolled out, when there is
+nothing left to patch, and a retried sync runs it again.
 
 ## Kubernetes: the deploy job
 
 The job's image is the release Dockerfile's build stage plus `kubectl` (same OTP, Elixir and
 paths as the image the pods run), with a kubeconfig or service account bound to the deployer Role
-(`pods/portforward`, the workload get/patch). Then:
+(`mix hotcode.gen.k8s --service-account NAME` binds one). Then, with the full git history and in the
+same concurrency group as the image rollout:
 
 ```
-MIX_ENV=prod mix hotcode.deploy k8s://NS/statefulset/APP --key env:HOTCODE_KEY --json
-# 0 deployed (the workload is annotated with the release), 3 the tunnel did not open,
+MIX_ENV=prod mix hotcode.deploy k8s://NS/statefulset/APP --key env:HOTCODE_KEY --json \
+  --version "$(git rev-parse --short=12 HEAD)" --forward-only
+# 0 deployed (recorded in the ConfigMap APP-hotcode-release), 3 the tunnel did not open,
 # 4 refused (nothing ran), 5 the roll failed: read rolled_back and needs_attention
 ```
 
-After a successful hot deploy, the same pipeline (or the next merge) builds the next image from
-that tree, passes the pods' releases (`mix hotcode.status ... --json`, `history`) as
-`--build-arg HOTCODE_RELEASES=...`, and rolls the image out with a new tag. See `kubernetes.md`.
+Every image build passes `HOTCODE_COMMIT` and `HOTCODE_RELEASES` (from `git log`), and the image is
+rolled out with a new tag. See `kubernetes.md`.
 

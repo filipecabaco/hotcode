@@ -196,8 +196,8 @@ which exits with Credo's status (0 when no rule found anything):
 | `1` | unexpected error, including a plain HTTP 500 | unknown: read the log |
 | `2` | usage: a bad flag, a missing or unreadable key or file | nothing |
 | `3` | the node cannot be reached: network, TLS, cookie, epmd, a gateway (502/503/504) | nothing |
-| `4` | **refused**: signatures, audience, expiry, replay, base, `requires`, a major bump, the preflight (including a node that did not answer it) | **nothing**, no node ran the new code |
-| `5` | a roll **started and failed**: health check, a load error, a node timeout; or the request for a deploy or rollback timed out or lost its connection (**outcome unknown**: check `status`). For `hotcode wait`: the spread of the release **halted** | rolled back where possible; the report lists `rolled_back` and `needs_attention`. After a halt: undone if the release carries `auto_rollback` (`detail.undone`) |
+| `4` | **refused**: signatures, audience, expiry, replay, base, `requires`, a major bump, the preflight (including a node that did not answer it), nodes on different patches, an image rollout in progress, `--forward-only`; or nothing to deploy to the node asked while another lacks a patch | **nothing**, no node ran the new code |
+| `5` | a roll **started and failed**: health check, a load error, a node timeout; a rollback that **some nodes refused**; or the request for a deploy or rollback timed out or lost its connection (**outcome unknown**: check `status`). For `hotcode wait`: the spread of the release **halted** | rolled back where possible; the report lists `rolled_back` and `needs_attention`. After a halt: undone if the release carries `auto_rollback` (`detail.undone`) |
 | `6` | `hotcode wait` only: the time ran out and the spread is **still going**; with `--halted`, also a spread that finished without halting | as reported in `detail` |
 
 `--json` prints the result as one JSON line, **the last line of stdout**. Human text goes to
@@ -241,8 +241,15 @@ the pipeline has exited. Watch the audit event `:cluster_auto_rollback` or the t
 `[:hotcode, :cluster, :auto_rollback]` for it. The duration is whole seconds or minutes, from 10 s
 to 24 h; a bad value (`0s`, `2h`, `120`) exits `2` before anything is built or sent.
 
-A rollback answers once per node. If any node refused it, `rollback` exits `4` and `detail` has
-the per-node results.
+A rollback answers once per node, and `detail` has the per-node results. If every node refused it,
+nothing changed and `rollback` exits `4`. If some did, or one did not answer in time, it exits `5`: the
+cluster is on two releases, and the output names the nodes that were not rolled back.
+
+`--forward-only`, on `mix hotcode.deploy` and `mix hotcode.build`, refuses unless the commit the node
+runs is an ancestor of `HEAD`. Use it in every pipeline: jobs can finish out of order, and a patch
+built from an older commit is a valid patch. It needs the full git history (`fetch-depth: 0` with
+`actions/checkout`), releases named after their commit (the default) and `config :hotcode, commit:` in
+the image.
 
 ## A large cluster: deploy to the canaries, then wait
 
@@ -509,70 +516,42 @@ the approver longer.
 
 ## Argo
 
-**Argo Workflows** runs the same steps as pods. Give the pod the secret as an environment variable
-and, for `https`, the CA that signed the node's certificate, mounted as a file. The node serves
-plain HTTP on loopback only, also inside the cluster.
+**Argo Workflows** runs the same steps as pods. Hotcode's endpoint is on each pod's loopback, so the
+step uses a `k8s://` target, and its ServiceAccount needs the deployer Role
+(`mix hotcode.gen.k8s --service-account hotcode-ci`):
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
 kind: WorkflowTemplate
-metadata: { name: hotcode-deploy }
+metadata: { name: hotcode-deploy, namespace: shop }
 spec:
   entrypoint: deploy
+  serviceAccountName: hotcode-ci
+  synchronization:
+    mutexes: [{ name: deploy-shop }]        # the image rollout takes the same one
   templates:
     - name: deploy
+      retryStrategy: { limit: "0" }         # never retry a deploy automatically: see the exit codes
       container:
-        image: ghcr.io/<owner>/your-app-builder:otp29-elixir1.20   # your sources + deps compiled, FROM the CI image
+        image: ghcr.io/<owner>/your-app-builder:<commit>   # sources with .git, deps compiled, kubectl
         command: [sh, -c]
-        args: ["mix hotcode.deploy https://app.prod.svc:4747 --cacert /etc/hotcode/ca.pem --key env:HOTCODE_KEY --json"]
+        args:
+          - >-
+            mix hotcode.deploy k8s://shop/statefulset/web --key env:HOTCODE_KEY --json
+            --version "$(git rev-parse --short=12 HEAD)" --forward-only
         env:
           - { name: MIX_ENV, value: prod }
           - name: HOTCODE_KEY
             valueFrom: { secretKeyRef: { name: hotcode-ci, key: private.key } }
-        volumeMounts:
-          - { name: ca, mountPath: /etc/hotcode }
-  volumes:
-    - name: ca
-      configMap: { name: hotcode-ca }
 ```
 
 The builder image has the app compiled in it, so the key is not present while dependencies
 compile. The pod's non-zero exit fails the workflow step.
 
-**Argo CD** reconciles declared state, and a hot deploy is a one-off action. Run it as a
-**PostSync hook**, a `Job` that Argo CD starts after a sync and reports on:
-
-```yaml
-apiVersion: batch/v1
-kind: Job
-metadata:
-  generateName: hotcode-deploy-
-  annotations:
-    argocd.argoproj.io/hook: PostSync
-    argocd.argoproj.io/hook-delete-policy: HookSucceeded
-spec:
-  backoffLimit: 0                 # never retry a deploy automatically: see the exit codes
-  template:
-    spec:
-      restartPolicy: Never
-      containers:
-        - name: deploy
-          image: ghcr.io/<owner>/your-app-builder:otp29-elixir1.20
-          command: [sh, -c]
-          args: ["mix hotcode.deploy https://app.prod.svc:4747 --cacert /etc/hotcode/ca.pem --key env:HOTCODE_KEY"]
-          env:
-            - { name: MIX_ENV, value: prod }
-            - name: HOTCODE_KEY
-              valueFrom: { secretKeyRef: { name: hotcode-ci, key: private.key } }
-          volumeMounts:
-            - { name: ca, mountPath: /etc/hotcode }
-      volumes:
-        - name: ca
-          configMap: { name: hotcode-ca }
-```
-
-Build the app's builder image in CI and let the hook only run it. Without a hook, run the deploy
-from the pipeline that builds the image and leave Argo CD to the manifests.
+**Argo CD** reconciles declared state, and a hot deploy is a one-off action, so leave it to the
+manifests and deploy from the pipeline. In particular do not deploy from a sync hook: a `PostSync`
+hook runs after the new image has rolled out, when there is nothing left to patch, and runs again
+whenever the sync does. See [In a pipeline](containers.md#in-a-pipeline).
 
 ## What is tested, and what is not
 

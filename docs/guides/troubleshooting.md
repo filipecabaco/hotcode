@@ -32,6 +32,9 @@ every analyzer finding without changing anything.
 | `{:policy_denied, modules}` | the patch touches modules outside `allowed_prefixes`, or core/Hotcode modules | allow the prefix, or do not patch those modules |
 | `{:base_mismatch, modules}` | the node runs different code than the patch was built against | rebuild against the node as it is now (someone else deployed, or a node is out of step) |
 | `{:requires_not_applied, versions}` | the patch was built with `--requires` a release that is not live here | deploy that release first, or list it in `releases` if the image contains it |
+| `{:nodes_differ, %{versions:, modules:}}` | the nodes do not all run the same patched code: one missed a patch | `mix hotcode.status`; with `convergence: [mode: :converge]` wait until the node caught up, else restart it. `--allow-uneven` deploys anyway |
+| `deploy refused: ... is rolling out another image` | the Kubernetes workload has pods on two pod templates | wait for `kubectl rollout status`, or `--during-rollout` |
+| `--forward-only: ...` | the pods run a commit that is not an ancestor of this one, or it cannot be told | a newer deploy happened: nothing to do. "Not in this clone": fetch the full history. "Names no commit": set `config :hotcode, commit:` |
 | `:roll_in_progress` | another roll, pull or undo holds the cluster's roll lock | run it again when that one has ended |
 | `{:too_many_atoms, count, limit}` | a plan signed by fewer than `threshold` keys would create too many new atoms | have the other signers sign before planning, or raise `plan_new_atoms` |
 | `{:unbound_modules, modules}` | the signed `base` does not cover every module the patch touches | rebuild with `mix hotcode.build` |
@@ -195,10 +198,19 @@ The body says why (`Hotcode.Readiness.reason/0`):
 - `not ready: behind`: its release is behind its cluster's head and convergence has not caught it
   up yet. It pulls after `convergence: [after_ms: ...]`; `Hotcode.Cluster.Members.report/0`
   shows `converge` (`:pulling`, `:failed` with `last_error`). `:no_stored_envelope` means no peer
-  kept the envelope: give every pod a `store_dir`. `:expired` means the envelope is past its
-  `--ttl-minutes`: deploy the release again, or bake it. If the pod runs an image baked with the
-  head release, declare it (`config :hotcode, releases: [...]`): see
-  [Containers and Kubernetes](containers.md).
+  kept the envelope: give every pod a `store_dir`. `{:base_mismatch, _}` on a new image usually means
+  that it contains the head release and does not say so: declare it (`config :hotcode, releases:
+  [...]`), see [Containers and Kubernetes](containers.md#bake-and-tell-the-image-what-it-contains).
+  `:expired` appears only with `convergence: [expired: :refuse]`: deploy the release again, or bake
+  it.
+- `not ready: behind` with `converge` at `:idle`: look at `Hotcode.Cluster.Members.lineage/0`. If the
+  pod is in `partial`, it runs the latest release without an earlier one and cannot catch up by
+  itself. Delete the pod, with its volume if `store_dir` is on one.
+
+### "Nothing to deploy", and exit 4
+
+The pod that was asked runs this build already, but another one lacks a patch it has. The message
+names it. It usually catches up within `convergence: [after_ms: ...]`; run the command again.
 
 ### A `k8s://` command exits 3 at once
 

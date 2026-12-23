@@ -162,8 +162,10 @@ defmodule Hotcode.Trust do
   @doc """
   Verifies an envelope. Options: `:last_seq` (reject `seq` at or below it),
   `:mode` (`:deploy` default; `:preflight` checks everything a deploy checks, and changes
-  nothing; `:plan` skips the replay check and needs one signature, not the threshold; `:stored` re-checks a
-  patch read back from disk: signatures, hash and policy, but not time or replay).
+  nothing; `:plan` skips the replay check and needs one signature, not the threshold; `:catch_up`
+  is a deploy without the expiry, for a release a peer runs (`Hotcode.Cluster.Members`);
+  `:stored` re-checks a patch read back from disk: signatures, hash and policy, but not time or
+  replay).
   """
   def verify(envelope_binary, opts \\ []) do
     mode = Keyword.get(opts, :mode, :deploy)
@@ -547,13 +549,14 @@ defmodule Hotcode.Trust do
 
   defp check_times(st, mode, now, last_seq) do
     cond do
-      expired?(st, now) ->
+      # a release that a connected peer runs was accepted there within its deadline
+      mode != :catch_up and expired?(st, now) ->
         {:error, :expired}
 
       issued_in_the_future?(st, now) ->
         {:error, :issued_in_the_future}
 
-      mode in [:deploy, :preflight] and not fresh_seq?(st, last_seq) ->
+      mode in [:deploy, :preflight, :catch_up] and not fresh_seq?(st, last_seq) ->
         {:error, {:replayed_or_stale, last_seq}}
 
       true ->

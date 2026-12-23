@@ -12,7 +12,7 @@ defmodule Hotcode.Target do
 
   | target | tunnel | records what runs |
   |---|---|---|
-  | `k8s://NAMESPACE/KIND/NAME[?context=C&port=P]` | `kubectl port-forward` | annotations on the workload |
+  | `k8s://NAMESPACE/KIND/NAME[?context=C&port=P]` | `kubectl port-forward` | a ConfigMap |
   | `ssh://[USER@]HOST[:PORT]` | `ssh -L` | no |
   | `cmd:COMMAND` | any command that forwards `{port}` to the node's 4747 | no |
 
@@ -65,7 +65,13 @@ defmodule Hotcode.Target do
   """
   @callback record(t, String.t() | nil) :: :recorded | :ok | {:error, term()}
 
-  @optional_callbacks record: 2
+  @doc """
+  Is the platform in a state to take a deploy? `{:error, why}` refuses it before anything is sent
+  (the platform is replacing the nodes with another image); `{:unknown, why}` only warns.
+  """
+  @callback ready(t) :: :ok | {:error, String.t()} | {:unknown, String.t()}
+
+  @optional_callbacks record: 2, ready: 1
 
   @builtin %{
     "k8s" => Hotcode.Target.Kube,
@@ -100,6 +106,13 @@ defmodule Hotcode.Target do
       {:url, url} -> {url, nil}
       {:command, command} -> Hotcode.Tunnel.open(command)
     end
+  end
+
+  @doc "Ask the adapter whether a deploy may start now. `:ok` when it does not say."
+  def ready({adapter, t}) do
+    if Code.ensure_loaded?(adapter) and function_exported?(adapter, :ready, 1),
+      do: adapter.ready(t),
+      else: :ok
   end
 
   @doc "Ask the adapter to record what runs. `:ok` when it cannot record."

@@ -303,10 +303,11 @@ Details and full workflow files: `references/ci-recipes.md`.
   and pin the newest `node24` major. Never guess a version.
 * The key lives in a protected environment and reaches only the step that signs or deploys, never
   the one that runs `deps.get` or compiles.
-* Argo CD: a `PostSync` hook Job, `backoffLimit: 0`, from a pre-built builder image.
+* In a pipeline pass `--forward-only` (needs the full git history). Never deploy hot from an Argo CD
+  hook: it runs after the image has rolled out.
 * Kubernetes: the deploy job runs the image's build stage plus kubectl, and targets
-  `k8s://NS/statefulset/APP`; after every hot deploy, bake the next image and declare its
-  `releases:` (`references/kubernetes.md`).
+  `k8s://NS/statefulset/APP`; after every hot deploy, bake the next image. Every image declares its
+  `commit:` and `releases:` (`references/kubernetes.md`).
 * Add a gate that sends changes to restart-only paths to the normal release pipeline
   (`references/ci-recipes.md`).
 

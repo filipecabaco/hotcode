@@ -73,6 +73,16 @@ defmodule Mix.Tasks.Hotcode.Build do
   (also when there is nothing to deploy), 2 usage, 3 node unreachable, 4 refused (a major
   bump, a module the node does not allow...). See the CI guide.
 
+  `--forward-only` refuses (exit 4) unless what the node runs is an ancestor of `HEAD`, or `HEAD`
+  itself, so a pipeline job for an older commit that runs late cannot put the older code back. What
+  the node runs is the name of its last hot patch (the git short SHA, unless `--version` said
+  otherwise) and the commit its image was built from:
+
+      config :hotcode, commit: System.get_env("HOTCODE_COMMIT")
+
+  A node that names neither, or a commit this clone does not have (a shallow one: `fetch-depth: 0`),
+  is refused too, because nothing can be said about it.
+
   `--force` records, inside the signed statement, that the signers accept
   overriding analyzer blocks. A caller cannot add it later.
   """
@@ -95,7 +105,8 @@ defmodule Mix.Tasks.Hotcode.Build do
               sync_deps: :boolean,
               requires: [:string, :keep],
               auto_rollback_after: :string,
-              auto_rollback_attempts: :integer
+              auto_rollback_attempts: :integer,
+              forward_only: :boolean
             ] ++ Hotcode.CLI.rollout_switches()
 
   @impl true
@@ -162,6 +173,7 @@ defmodule Mix.Tasks.Hotcode.Build do
   @doc false
   def build(target, opts) do
     with {:ok, remote} <- remote_manifest(target, opts),
+         :ok <- if(opts[:forward_only], do: forward_only!(remote), else: :ok),
          audience when is_binary(audience) <-
            opts[:audience] || remote["audience"] || no_audience(target),
          {:ok, bundle, summary} <- patch(remote, opts) do
@@ -186,6 +198,46 @@ defmodule Mix.Tasks.Hotcode.Build do
       {:no_changes, skipped} -> {:no_changes, skipped}
       {:error, {:dependencies, blocked} = reason} -> refuse_dependencies(blocked, reason)
       {:error, reason} -> Hotcode.CLI.fail_reason("hotcode", reason)
+    end
+  end
+
+  @doc false
+  def forward_only!(remote) do
+    running = for key <- ["commit", "running"], name = remote[key], uniq: true, do: name
+    # a release name that is not a commit says nothing about order
+    commits = Enum.filter(running, &(&1 =~ ~r/\A[0-9a-f]{7,40}\z/))
+
+    if commits == [],
+      do:
+        not_forward!(
+          "the node names no commit it runs (#{inspect(running)}): set config :hotcode, commit:"
+        )
+
+    for commit <- commits do
+      cond do
+        not git?(["cat-file", "-e", commit <> "^{commit}"]) ->
+          not_forward!("commit #{commit}, which the node runs, is not in this clone")
+
+        not git?(["merge-base", "--is-ancestor", commit, "HEAD"]) ->
+          not_forward!("the node runs #{commit}, which is not an ancestor of HEAD")
+
+        true ->
+          :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp not_forward!(why),
+    do: Hotcode.CLI.fail(:refused, "--forward-only: #{why}", %{reason: :not_forward})
+
+  # `git` is the executable found on PATH; the only argument from outside is a hexadecimal name.
+  # sobelow_skip ["CI.System"]
+  defp git?(args) do
+    case System.find_executable("git") do
+      nil -> Hotcode.CLI.fail(:usage, "--forward-only needs git")
+      git -> match?({_, 0}, System.cmd(git, args, stderr_to_stdout: true))
     end
   end
 

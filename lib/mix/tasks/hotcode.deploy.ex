@@ -12,7 +12,16 @@ defmodule Mix.Tasks.Hotcode.Deploy do
   the `--rollout-*` flags are as for `mix hotcode.build`; `--canary N`,
   `--canary-match KEY=VALUE` and
   `--wait-for-old-code 60s` as for `mix hotcode.push`. `TARGET` takes the same forms as for
-  `mix hotcode.push`, `k8s://` included (`--no-record` to skip recording the release).
+  `mix hotcode.push`, `k8s://` included (`--no-record`, `--during-rollout`, `--allow-uneven` as
+  there).
+
+  `--forward-only` is for pipelines, where an older job can run after a newer one: refused (exit
+  4) unless the commit the node runs is an ancestor of `HEAD`, or `HEAD` itself. See
+  `mix hotcode.build`.
+
+  When the node runs this build already but another node of its cluster lacks a patch it has, there
+  is still nothing to deploy, and the command says which node and exits 4: the cluster is not on
+  this build yet (`--local` asks the one node only).
 
   `--key` takes a file or `env:NAME`; `--json` and the exit codes are as for
   `mix hotcode.push`. In CI see the CI guide.
@@ -42,7 +51,10 @@ defmodule Mix.Tasks.Hotcode.Deploy do
               canary: :integer,
               canary_match: [:string, :keep],
               wait_for_old_code: :string,
-              record: :boolean
+              record: :boolean,
+              forward_only: :boolean,
+              during_rollout: :boolean,
+              allow_uneven: :boolean
             ] ++ Hotcode.CLI.rollout_switches()
 
   @impl true
@@ -67,15 +79,45 @@ defmodule Mix.Tasks.Hotcode.Deploy do
         )
 
       :no_changes ->
+        everywhere!(target, opts)
         Hotcode.CLI.say("nothing to deploy: the node already runs this build")
         Hotcode.CLI.ok(%{status: :no_changes})
 
       {:no_changes, skipped} ->
+        everywhere!(target, opts)
+
         Hotcode.CLI.say(
           "nothing to deploy; #{length(skipped)} module(s) differ but are not allowed by the node"
         )
 
         Hotcode.CLI.ok(%{status: :no_changes, not_allowed: skipped})
     end
+  end
+
+  # The patch was built against one node: that it needs nothing says nothing about the others.
+  defp everywhere!(target, opts) do
+    unless opts[:local] do
+      case target |> Hotcode.CLI.client(opts) |> Hotcode.Client.status() do
+        {:ok, status} -> status |> Hotcode.CLI.behind() |> all_there!()
+        {:error, reason} -> Hotcode.CLI.fail_reason("could not ask the other nodes", reason)
+      end
+    end
+  end
+
+  defp all_there!([]), do: :ok
+
+  defp all_there!(behind) do
+    lines =
+      Enum.map_join(behind, "\n", fn
+        {node, :no_answer} -> "  #{node} did not answer"
+        {node, versions} -> "  #{node} lacks #{Enum.join(versions, ", ")}"
+      end)
+
+    Hotcode.CLI.fail(
+      :refused,
+      "nothing to deploy: the node asked runs this build, but not every node does:\n#{lines}\n" <>
+        "With convergence: [mode: :converge] a node that is behind catches up by itself.",
+      %{status: :no_changes, behind: Map.new(behind)}
+    )
   end
 end

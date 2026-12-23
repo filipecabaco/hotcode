@@ -155,7 +155,7 @@ mix hotcode.status   k8s://hotcode-demo/statefulset/demo --key operator.key
 ```
 
 Each opens a port-forward for the command. A deploy plans on every pod before touching any, rolls
-pod by pod behind the health check, and annotates the StatefulSet with the release that runs. The app
+pod by pod behind the health check, and records the release in the ConfigMap `demo-hotcode-release`. The app
 uses `plug Hotcode.Probes` and `convergence: [mode: :converge]`; `mix hotcode.gen.k8s` generates
 the same shape of manifest for your app. The guide
 [Containers and Kubernetes](../../docs/guides/containers.md) explains each part.
@@ -192,7 +192,7 @@ the same shape of manifest for your app. The guide
 | practice | in `k8s/demo.yaml` | why it matters for hot upgrades |
 |---|---|---|
 | deploy through `kubectl port-forward pod/<name>` | Hotcode's endpoint on loopback, no Service | the endpoint is never on the network, so it needs no TLS |
-| least-privilege deployers | Role `hotcode-deployer`: `pods` get/list, `pods/portforward` create, StatefulSet get/patch | `pods/exec` runs anything with no signature checked: never grant it to deployers |
+| least-privilege deployers | Role `hotcode-deployer`: `pods` get/list, `pods/portforward` create, StatefulSet get, the record's ConfigMap | `pods/exec` runs anything with no signature checked, and patch on the StatefulSet runs any image: never grant them to deployers |
 | distribution locked down | port pinned to 9100; NetworkPolicy: default deny, EPMD + 9100 from the app's pods only | with the cookie, distribution is full remote code execution |
 | secrets | cookie, public key and database password in a Secret | the node holds only the PUBLIC key; the private one stays in the builder |
 | restricted Pod Security | namespace enforces `restricted`; non-root uid, no capabilities, seccomp, read-only root | the release writes only to `RELEASE_TMP=/tmp` (emptyDir) and `store_dir` |
@@ -203,7 +203,7 @@ the same shape of manifest for your app. The guide
 | shutdown | `preStop: sleep 5`, `terminationGracePeriodSeconds: 45` | a rolling restart (not a hot deploy) drains sockets cleanly |
 | resources | requests, a memory limit, no CPU limit | CFS throttling stalls BEAM schedulers |
 | `enableServiceLinks: false` | on every pod | the `demo` Service would inject `DEMO_PORT=tcp://…` and clash with your variables |
-| record what runs | `mix hotcode.deploy k8s://…` annotates the StatefulSet `hotcode.dev/version` | Argo CD and Flux compare manifests and image tags, never loaded code |
+| record what runs | `mix hotcode.deploy k8s://…` writes the ConfigMap `demo-hotcode-release` | Argo CD and Flux compare manifests and image tags, never loaded code |
 | bake after deploying | `ctl.exs bake`: the image is built with the patches, and declares their names (`releases:`) | restarts no longer depend on the stored patches (dropped as `superseded`); a baked pod is not taken for one that is behind its peers |
 
 This is a local demo. In production, also:
@@ -221,4 +221,4 @@ This is a local demo. In production, also:
   stage (build + kubectl) is what a CI deploy job should run.
 * Long-lived connections never rebalance. Clients stay on the pods that were Ready when they
   connected. A hot deploy keeps them there; a rolling restart reshuffles them.
-* GitOps tools do not see hot patches. Record them (the annotation) and bake them.
+* GitOps tools do not see hot patches. Record them (the ConfigMap) and bake them.

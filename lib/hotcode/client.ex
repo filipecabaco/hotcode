@@ -121,7 +121,7 @@ defmodule Hotcode.Client do
       c
       |> roll_rpc(:deploy_cluster, [
         envelope,
-        Keyword.take(opts, [:scope, :canary, :canary_match, :wait_for_old_code])
+        Keyword.take(opts, [:scope, :canary, :canary_match, :wait_for_old_code, :allow_uneven])
       ])
       |> unwrap()
 
@@ -150,10 +150,16 @@ defmodule Hotcode.Client do
   def rollback(%{transport: :node} = c, envelope, opts),
     do: roll_rpc(c, :rollback_cluster, [envelope, Keyword.take(opts, [:scope])])
 
-  # `?scope=local`, `?scope=canary&canary=N&canary_match[KEY][]=VALUE`, and `wait_for_old_code=MS` with any
-  # of them. The query is part of what the request signs.
+  # `?scope=local`, `?scope=canary&canary=N&canary_match[KEY][]=VALUE`, and `wait_for_old_code=MS`
+  # and `uneven=allow` with any of them. The query is part of what the request signs.
   defp query(opts) do
-    params = scope_params(opts[:scope], opts) ++ [wait_for_old_code: opts[:wait_for_old_code]]
+    params =
+      scope_params(opts[:scope], opts) ++
+        [
+          wait_for_old_code: opts[:wait_for_old_code],
+          uneven: if(opts[:allow_uneven], do: "allow")
+        ]
+
     params |> Enum.reject(&is_nil(elem(&1, 1))) |> query_string()
   end
 

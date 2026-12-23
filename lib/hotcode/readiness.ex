@@ -20,19 +20,19 @@ defmodule Hotcode.Readiness do
     * for `settle_ms` after the VM started: not ready. Peers connect one by one, and the one that
       is ahead may not be in this node's table yet;
     * after that: ready unless this node is behind the cluster's head release
-      (`Hotcode.Cluster.Members.lineage/0`). A fork, or no peer at all, does not hold it back,
-      and neither does a head release this node's image declares it contains
-      (`config :hotcode, releases: [...]`, an image baked after hot deploys: see
-      `Hotcode.Cluster.declared_releases/0`).
+      (`Hotcode.Cluster.Members.lineage/0`), or runs it without an earlier patch the others have.
+      A fork, or no peer at all, does not hold it back, and neither does a head release this
+      node's image contains, declared (`config :hotcode, releases: [...]`) or found by comparing
+      its code with a peer's (see `Hotcode.Cluster.contained_releases/0`).
 
       config :hotcode,
         convergence: [mode: :converge, after_ms: 10_000],
         readiness: [settle_ms: 15_000]
 
   A node behind pulls after the convergence `after_ms` (60 s by default; for pods, 10 s keeps a
-  scale-up short). If the pull fails (`converge.state == :failed`, an expired envelope, no peer
-  with a `store_dir`), the node stays not ready: it never serves an older release beside the
-  cluster's. See the guide "Containers and Kubernetes".
+  scale-up short). If the pull fails (`converge.state == :failed`: the patch does not fit this
+  image, no peer has a `store_dir`), the node stays not ready: it never serves an older release
+  beside the cluster's. See the guide "Containers and Kubernetes".
 
   `ready?/0` reads the membership table (ETS) and a `:persistent_term`: it never waits on a
   process, so a probe answers at once whatever the cluster is doing.
@@ -72,10 +72,13 @@ defmodule Hotcode.Readiness do
   # for tests: forget the latch, as a freshly started VM would
   def reset, do: :persistent_term.erase(@latch)
 
-  # behind the head release, unless this node's image declares it contains it (baked)
+  # behind the head release, unless this node's image contains it (baked); or on the head release
+  # without an earlier patch that the others run
   defp behind? do
     lin = Hotcode.Cluster.Members.lineage()
-    node() in lin.behind and lin.head not in Hotcode.Cluster.declared_releases()
+
+    node() in lin.partial or
+      (node() in lin.behind and lin.head not in Hotcode.Cluster.contained_releases())
   end
 
   defp latch do

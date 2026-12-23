@@ -64,12 +64,35 @@ defmodule Hotcode.Cluster.Members do
   node that is ahead and reachable, read from that node's `store_dir` (`Hotcode.Store.stored/0`,
   `Hotcode.Store.envelope/1`). A node without `store_dir` keeps no envelope after a deploy and
   cannot be pulled from. The bytes are not trusted: each one goes through this node's own
-  `Hotcode.Loader.deploy_binary/2`, with its threshold, audience, expiry, replay counter, base,
+  `Hotcode.Loader.deploy_binary/2`, with its threshold, audience, replay counter, base,
   `requires`, policy, analyzer blocks and `before_deploy` hook (no `Hotcode.Health` gate: that
-  belongs to a roll, and this is one node deploying for itself). An envelope expires
-  (`--ttl-minutes`, 15 by default): pulled after that, it is refused as `:expired`. That is the
-  signers' deadline, not a bug, and it is final (every copy carries the same expiry), so it is
-  reported at once instead of retried.
+  belongs to a roll, and this is one node deploying for itself).
+
+  An envelope expires (`--ttl-minutes`, 15 by default), which limits how long a signed patch may
+  be deployed. A patch that is **live** on the peer it is pulled from was deployed in time, so its
+  expiry does not stop a node from catching up with it: the peer's loader must name that exact
+  statement (version and `seq`) among its live patches, and one that was rolled back there is not
+  pulled. `convergence: [expired: :refuse]` holds a catch-up to the deadline too: an envelope
+  pulled after it is refused as `:expired`, at once and for good, and a node that starts later
+  than that stays behind.
+
+  A node that joins during a roll waits for it to end: the peer it would pull from is asked first.
+  When the process or the node that runs a roll dies in the middle of it, the others notice, record
+  `:cluster_roll_interrupted`, and converge as after any roll.
+
+  ## What the image already contains
+
+  When a peer runs a patch this node does not list, the node compares the code: if every module
+  the peer's patches touched is the same here, its image was built with them, and they count as
+  releases of this node (`Hotcode.Cluster.contained_releases/0`). An image that contains more than
+  the patches (newer commits) must still declare them: `config :hotcode, releases: [...]`.
+
+  A node on the head release **without** an earlier patch that the others run (it was away when
+  that one rolled, and a later one to other modules still fitted) is in `lineage().partial`. It is
+  not ready, and it cannot catch up by itself, because its replay counter is past the missing patch:
+  `[:hotcode, :cluster, :release_missing]`, audit `:cluster_release_missing`, once, after
+  `after_ms`. `Hotcode.Rollout` refuses a roll over nodes that do not run the same code, so this
+  takes a deploy to single nodes.
 
   At most `attempts` pulls, `backoff_ms` apart and doubling each time; then the node stops and
   alerts: `[:hotcode, :cluster, :converge_failed]`, audit `:cluster_converge_failed` with the
@@ -126,7 +149,8 @@ defmodule Hotcode.Cluster.Members do
     after_ms: 60_000,
     interval_ms: 10_000,
     attempts: 3,
-    backoff_ms: 5_000
+    backoff_ms: 5_000,
+    expired: :live
   ]
   # a roll that never says it ended (the coordinator died) stops being a roll after this long
   @roll_max_ms 900_000
@@ -175,11 +199,30 @@ defmodule Hotcode.Cluster.Members do
         heads: [version],      # releases nothing is ahead of (more than one: :forked)
         ahead: [node],         # reachable nodes on `head`
         behind: [node],        # reachable nodes behind it
+        partial: [node],       # nodes on `head` without an earlier patch that others on it run
         up: n, known: n}       # nodes reachable now / nodes in the table
 
   `:behind` means a clean chain: every node not on `head` runs a release in `head`'s history.
   """
-  def lineage, do: lineage(safe_tab2list(@table))
+  def lineage do
+    rows = safe_tab2list(@table)
+    lin = lineage(rows)
+    Map.put(lin, :partial, partial(rows, lin))
+  end
+
+  # On the head release by name, but without the code of a patch that another node on it runs: the
+  # patch rolled while this node was away, and a later one to other modules still fitted.
+  # Every node lists what it runs or was found to contain, so names are enough here.
+  defp partial(_rows, %{head: nil}), do: []
+
+  defp partial(rows, %{head: head}) do
+    on_head = for {n, %{status: :up, version: ^head} = r} <- rows, do: {n, r}
+    hot = on_head |> Enum.flat_map(fn {_, r} -> hot(r) end) |> Enum.uniq()
+    for {n, r} <- on_head, hot -- r.releases != [], do: n
+  end
+
+  # the patches hot-deployed on a node (`releases` also has those its image contains)
+  defp hot(row), do: Map.get(row, :hot) || []
 
   @doc false
   # the raw rows of the table, `[{node, row}]` (what `Hotcode.Spread` reads its view from)
@@ -212,8 +255,9 @@ defmodule Hotcode.Cluster.Members do
   end
 
   @doc false
-  def rolling(nodes, on?) do
-    for n <- nodes, do: GenServer.cast({__MODULE__, n}, {:rolling, on?, node()})
+  # `by`: the process that runs the roll (or its node). When it dies the roll is over.
+  def rolling(nodes, on?, by \\ node()) do
+    for n <- nodes, do: GenServer.cast({__MODULE__, n}, {:rolling, on?, by})
     :ok
   end
 
@@ -247,7 +291,11 @@ defmodule Hotcode.Cluster.Members do
     {:ok,
      %{
        rolling_until: nil,
+       # who runs that roll: {node, monitor | nil}
+       roller: nil,
        alerted?: false,
+       compare: %{ref: nil, key: nil, next_at: nil},
+       partial: %{since: nil, alerted?: false},
        alerted_down: MapSet.new(),
        majority: nil,
        last_probe: now(),
@@ -292,17 +340,13 @@ defmodule Hotcode.Cluster.Members do
   end
 
   @impl true
-  def handle_cast({:rolling, true, _origin}, st) do
+  def handle_cast({:rolling, true, by}, st) do
     # a new roll: whatever this node was trying to catch up to is no longer the question
+    st = watch_roller(st, by)
     {:noreply, %{st | rolling_until: now() + @roll_max_ms, converge: restart_converge(st)}}
   end
 
-  def handle_cast({:rolling, false, _origin}, st) do
-    # the clock of "diverged for too long" starts when the roll ends
-    for {node, row} <- safe_tab2list(@table), do: put(node, %{row | diverged_since: nil})
-    send(self(), :probe)
-    {:noreply, %{st | rolling_until: nil, converge: restart_converge(st)}}
-  end
+  def handle_cast({:rolling, false, _by}, st), do: {:noreply, roll_ended(st)}
 
   # the coordinator of an auto rollback tells every node what it did: each one reports it, and
   # none of them acts again on a release applied before it (no cascade down the stack)
@@ -370,8 +414,17 @@ defmodule Hotcode.Cluster.Members do
       [] -> :ok
     end
 
+    st = if match?({^node, _}, st.roller), do: roller_lost(st), else: st
     {:noreply, evaluate(st)}
   end
+
+  # the process that ran the roll ended without saying the roll had
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{roller: {_node, ref}} = st),
+    do: {:noreply, roller_lost(st)}
+
+  # the end of a comparison with the peers' live patches
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{compare: %{ref: ref}} = st),
+    do: {:noreply, compared(st, reason)}
 
   # the end of a pull
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{converge: %{ref: ref}} = st) do
@@ -402,6 +455,46 @@ defmodule Hotcode.Cluster.Members do
 
   def handle_info(_other, st), do: {:noreply, st}
 
+  # -- a roll in progress ---------------------------------------------------------------------
+
+  defp watch_roller(st, by) do
+    st = forget_roller(st)
+
+    case by do
+      pid when is_pid(pid) -> %{st | roller: {node(pid), Process.monitor(pid)}}
+      # a peer on an older Hotcode names its node only
+      node when is_atom(node) -> %{st | roller: {node, nil}}
+    end
+  end
+
+  defp forget_roller(%{roller: {_node, ref}} = st) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    %{st | roller: nil}
+  end
+
+  defp forget_roller(st), do: %{st | roller: nil}
+
+  defp roll_ended(st) do
+    # the clock of "diverged for too long" starts when the roll ends
+    for {node, row} <- safe_tab2list(@table), do: put(node, %{row | diverged_since: nil})
+    send(self(), :probe)
+    st = forget_roller(st)
+    %{st | rolling_until: nil, converge: restart_converge(st)}
+  end
+
+  # Whoever ran the roll is gone in the middle of it: nobody will finish it or undo it, so what
+  # this node does about being behind starts now, not when the roll would have timed out.
+  defp roller_lost(%{roller: {node, _}} = st) do
+    Logger.warning(
+      "hotcode: the roll run by #{node} was interrupted: its process or node went away; " <>
+        "nodes may be on different releases"
+    )
+
+    :telemetry.execute([:hotcode, :cluster, :roll_interrupted], %{}, %{coordinator: node})
+    Hotcode.Audit.record(:cluster_roll_interrupted, %{coordinator: node})
+    roll_ended(st)
+  end
+
   # -- probing --------------------------------------------------------------------------------
 
   defp probe(st) do
@@ -426,6 +519,7 @@ defmodule Hotcode.Cluster.Members do
     now = now()
     # the patch on top there (with its signed deadman policy), and what its stack depends on
     signed = %{
+      hot: Map.get(status, :history, []),
       head: Map.get(status, :head),
       required: Map.get(status, :required, []),
       # what the node says about itself (`Hotcode.Spread.Metadata`) and about the spread of a
@@ -469,6 +563,7 @@ defmodule Hotcode.Cluster.Members do
           status: status,
           version: nil,
           releases: [],
+          hot: [],
           seen: now(),
           since: now(),
           diverged_since: nil,
@@ -490,15 +585,20 @@ defmodule Hotcode.Cluster.Members do
     cond do
       mode == :off -> %{st | alerted?: false}
       rolling?(st) -> st
-      mode == :converge -> st |> judge(rows) |> converge()
-      mode == :auto -> st |> judge(rows) |> converge() |> deadman()
-      # a release spreading by its signed policy is diverged on purpose: `Hotcode.Spread` drives
-      # it, and reports it; releases without a policy converge forward as in :converge
-      mode == :spread and Hotcode.Spread.active?() -> converge(st)
-      mode == :spread -> st |> judge(rows) |> converge()
-      true -> judge(st, rows)
+      true -> st |> compare(rows) |> alert_partial(rows) |> act(rows, mode)
     end
   end
+
+  defp act(st, rows, :converge), do: st |> judge(rows) |> converge()
+  defp act(st, rows, :auto), do: st |> judge(rows) |> converge() |> deadman()
+
+  # a release spreading by its signed policy is diverged on purpose: `Hotcode.Spread` drives it,
+  # and reports it; releases without a policy converge forward as in :converge
+  defp act(st, rows, :spread) do
+    if Hotcode.Spread.active?(), do: converge(st), else: st |> judge(rows) |> converge()
+  end
+
+  defp act(st, rows, _alert), do: judge(st, rows)
 
   defp judge(st, rows) do
     up = for {n, %{status: :up} = r} <- rows, do: {n, r}
@@ -581,6 +681,103 @@ defmodule Hotcode.Cluster.Members do
     end
 
     %{st | alerted_down: MapSet.new(down)}
+  end
+
+  # -- what this node's image contains ----------------------------------------------------------
+
+  # A peer runs patches this node does not list. Either it lacks them, or its image was built with
+  # their code: told apart once per change by comparing the code (`Hotcode.Live`), which changes
+  # nothing on either node. What is found is published with this node's status.
+  defp compare(%{compare: c} = st, rows) do
+    mine = for {n, r} <- rows, n == node(), v <- hot(r), do: v
+    peers = for {n, %{status: :up} = r} <- rows, n != node(), hot(r) != [], do: {hot(r), n}
+    stacks = peers |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> Enum.sort()
+    missing = List.flatten(stacks) -- (mine ++ Hotcode.Cluster.declared_releases())
+    key = {stacks, mine}
+
+    cond do
+      missing == [] or c.ref != nil or key == c.key ->
+        st
+
+      c.next_at != nil and now() < c.next_at ->
+        st
+
+      true ->
+        # one peer per distinct stack is enough
+        sources = peers |> Enum.shuffle() |> Enum.uniq_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+        {_pid, ref} = spawn_monitor(fn -> exit({:compared, compare_with(sources)}) end)
+        %{st | compare: %{ref: ref, key: key, next_at: nil}}
+    end
+  end
+
+  # -> {:ok, versions compared, versions this node contains} | {:error, reason}
+  defp compare_with(sources) do
+    here = Hotcode.Live.here(Hotcode.Loader.tracked())
+    mine = Hotcode.Loader.status().history
+
+    Enum.reduce_while(sources, {:ok, [], []}, fn n, {:ok, asked, contained} ->
+      case remote(n, Hotcode.Loader, :live, []) do
+        entries when is_list(entries) ->
+          {:cont,
+           {:ok, Enum.map(entries, & &1.version) ++ asked,
+            (Hotcode.Live.contained(entries, here) -- mine) ++ contained}}
+
+        other ->
+          {:halt, {:error, other}}
+      end
+    end)
+  end
+
+  defp compared(%{compare: c} = st, {:compared, {:ok, asked, contained}}) do
+    before = Hotcode.Cluster.verified_releases()
+    now = Enum.uniq((before -- asked) ++ contained)
+    Hotcode.Cluster.put_verified(now)
+
+    if now -- before != [] do
+      Logger.info("hotcode: this node already runs the code of #{inspect(now -- before)}")
+      Hotcode.Audit.record(:cluster_code_contained, %{releases: now -- before})
+    end
+
+    if now != before, do: send(self(), :announce)
+    %{st | compare: %{c | ref: nil}}
+  end
+
+  # asked again later: a peer that went away, was busy, or runs an older Hotcode
+  defp compared(%{compare: c} = st, reason) do
+    Logger.debug("hotcode: could not compare code with a peer (#{inspect(reason, limit: 6)})")
+    %{st | compare: %{c | ref: nil, key: nil, next_at: now() + setting(:interval_ms)}}
+  end
+
+  # A node on the head release that lacks an earlier one never gets it by itself (its replay
+  # counter is past it): said once, after `after_ms`, and again only after it was solved.
+  defp alert_partial(%{partial: p} = st, rows) do
+    case partial(rows, lineage(rows)) do
+      [] ->
+        %{st | partial: %{since: nil, alerted?: false}}
+
+      nodes ->
+        since = p.since || now()
+        late? = now() - since >= setting(:after_ms)
+        if late? and not p.alerted?, do: release_missing(rows, nodes)
+        %{st | partial: %{since: since, alerted?: p.alerted? or late?}}
+    end
+  end
+
+  defp release_missing(rows, nodes) do
+    all = for {n, r} <- rows, r.status == :up, into: %{}, do: {n, r.releases}
+    hot = for {_, r} <- rows, r.status == :up, v <- hot(r), uniq: true, do: v
+    missing = Map.new(nodes, &{&1, hot -- all[&1]})
+
+    Logger.error(
+      "hotcode: nodes run the latest release without an earlier one (#{inspect(missing)}); " <>
+        "they do not catch up by themselves: replace them (without their store_dir), or roll back"
+    )
+
+    :telemetry.execute([:hotcode, :cluster, :release_missing], %{nodes: length(nodes)}, %{
+      missing: missing
+    })
+
+    Hotcode.Audit.record(:cluster_release_missing, %{missing: missing})
   end
 
   # -- lineage --------------------------------------------------------------------------------
@@ -685,9 +882,9 @@ defmodule Hotcode.Cluster.Members do
       setting(:mode) == :spread and spread_policy?(rows, lin.head) ->
         %{cv | lag_since: nil, next_at: nil}
 
-      # an image baked from a tree with the head release in it, declared in its config: the
-      # node runs that code already (cold), and its replay counter would refuse every envelope
-      lin.head in Hotcode.Cluster.declared_releases() ->
+      # an image baked from a tree with the head release in it: the node runs that code already
+      # (cold), and the envelopes no longer fit it
+      lin.head in Hotcode.Cluster.contained_releases() ->
         %{cv | lag_since: nil, next_at: nil}
 
       node() in lin.behind ->
@@ -797,7 +994,32 @@ defmodule Hotcode.Cluster.Members do
 
   defp pull_locked(sources, head, mine) do
     with {:ok, source, versions} <- plan(sources, head, mine, []),
-         do: deploy_all(source, versions, [])
+         :ok <- roll_over(source),
+         {:ok, live} <- live_on(source, head),
+         do: deploy_all(source, versions, live, [])
+  end
+
+  # A node that joined during a roll was not told about it, and the release it sees on a peer may
+  # be about to be undone: pulled now, this node would keep it and give it back to the others.
+  defp roll_over(source) do
+    case remote(source, __MODULE__, :report, []) do
+      %{rolling?: true} -> {:skip, {:roll_in_progress, source}}
+      _ -> :ok
+    end
+  end
+
+  # [{version, seq}] the source runs now, asked after its roll ended. A head that is gone from
+  # there was undone since the table was read. A peer on an older Hotcode cannot say: nothing it
+  # sends may then have expired.
+  defp live_on(source, head) do
+    case remote(source, Hotcode.Loader, :live, []) do
+      entries when is_list(entries) ->
+        live = for %{version: v, seq: s} <- entries, do: {v, s}
+        if List.keymember?(live, head, 0), do: {:ok, live}, else: {:skip, {:undone, head}}
+
+      _ ->
+        {:ok, []}
+    end
   end
 
   @doc false
@@ -851,20 +1073,29 @@ defmodule Hotcode.Cluster.Members do
 
   defp plan_from(versions, source, _next), do: {:ok, source, versions}
 
-  defp deploy_all(source, [], done),
+  defp deploy_all(source, [], _live, done),
     do: {:ok, %{source: source, versions: Enum.reverse(done)}}
 
-  defp deploy_all(source, [version | rest], done) do
+  defp deploy_all(source, [version | rest], live, done) do
     info = %{source: source, version: version, applied: Enum.reverse(done)}
 
     with {:ok, envelope} when is_binary(envelope) <-
            remote(source, Hotcode.Store, :envelope, [version]),
          # untrusted bytes: verified here exactly like any deploy that reaches this node
-         {:ok, _report} <- Hotcode.Loader.deploy_binary(envelope) do
-      deploy_all(source, rest, [version | done])
+         {:ok, _report} <- Hotcode.Loader.deploy_binary(envelope, live_opt(live, version)) do
+      deploy_all(source, rest, live, [version | done])
     else
       {:error, reason} -> {:error, reason, info}
       other -> {:error, {:unexpected, other}, info}
+    end
+  end
+
+  # The expiry limits how long a signed patch may be deployed. One that a peer runs was deployed
+  # in time, so catching up with it is not held to the deadline, unless the operator says so.
+  defp live_opt(live, version) do
+    case setting(:expired) != :refuse && List.keyfind(live, version, 0) do
+      {_, seq} = statement when is_integer(seq) -> [live: statement]
+      _ -> []
     end
   end
 
@@ -920,7 +1151,8 @@ defmodule Hotcode.Cluster.Members do
 
     cv = %{cv | ref: nil, attempts: attempt, last_error: reason, source: info[:source]}
 
-    # an expired envelope is expired everywhere (every copy carries the signers' deadline)
+    # refused as expired (`expired: :refuse`): it is expired everywhere, every copy carries the
+    # signers' deadline
     if attempt >= max or reason == :expired do
       converge_failed(reason, attempt, info)
       %{cv | state: :failed, next_at: nil}

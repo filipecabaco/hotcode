@@ -89,8 +89,9 @@ defmodule Hotcode.CLI.Main do
 
     TARGET is https://host:4747, a node name (app@host), or a target reached through a tunnel:
     k8s://NAMESPACE/KIND/NAME (kubectl port-forward), ssh://USER@HOST (ssh -L), cmd:COMMAND
-    (any command forwarding {port}). After a deploy or rollback, k8s:// records the release on
-    the workload (--no-record to skip). Building a patch runs in your
+    (any command forwarding {port}). After a deploy or rollback, k8s:// records the release in a
+    ConfigMap (--no-record to skip). A push is refused while the workload rolls out another image
+    (unless --during-rollout), and over nodes on different patches (unless --allow-uneven). Building a patch runs in your
     project: mix hotcode.build TARGET --out patch.hcp (or --manifest manifest.json, saved with
     mix hotcode.manifest when the release was built). --targets pushes to a fleet of nodes that
     are not an Erlang cluster, one by one: canary, soak, health checks, undo on failure.

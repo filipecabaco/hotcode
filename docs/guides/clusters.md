@@ -28,13 +28,18 @@ targets.
    node would refuse, the roll stops with
    `{:error, %{node: n, stage: :plan, reason: r, rolled_back: []}}` and no node has run the new
    code.
+   The nodes must also run the **same code** in every module their live patches touched. A patch to
+   other modules would fit a node that missed an earlier one, which would then carry the new name
+   without the earlier code. Such a roll stops with `reason: {:nodes_differ, %{versions: ...,
+   modules: ...}}`. Let the node catch up and roll again; `--allow-uneven` rolls anyway.
 2. **Deploy, node by node.** Each node verifies the signed envelope itself and does not trust the
    coordinator.
 3. **Health check** after each node. If it fails, or the deploy fails in a way the dry run cannot
    predict (a crash while loading), the nodes already done are put back and the error says
    `stage: :health` or `:deploy`. The undo only touches **this roll's patch** (its version and
    signed `seq`). A node where something else is on top by then is left alone and listed under
-   `needs_attention`.
+   `needs_attention`. A node that was not a target but got the patch from a peer meanwhile is put
+   back too.
 
 A roll holds a cluster-wide lock (`:global`, on the coordinator and every connected target) from
 its preflight to its last health check or undo. A second roll, started from any node meanwhile,
@@ -45,7 +50,11 @@ touches nothing and returns:
 ```
 
 Run it again when the first one has returned. It does not queue, because its preflight answers
-would be stale by then. The lock goes when the roll returns or its process dies. A signed rollback
+would be stale by then. The lock goes when the roll returns or its process dies. Every target watches
+that process: if it, or its node, dies in the middle of a roll, the others record
+`:cluster_roll_interrupted` (telemetry `[:hotcode, :cluster, :roll_interrupted]`) and judge the
+cluster as after any roll. Nobody undoes such a roll, so some nodes have the patch and others do not:
+with `mode: :converge` the others move forward to it. A signed rollback
 does not take it, so undoing an incident never waits for a roll.
 
 A roll is not a transaction:
@@ -63,16 +72,18 @@ A roll is not a transaction:
 Known limits of `requires` and `Hotcode.Cluster.applied?/2`:
 
 * **Releases a node got cold.** They count the hot patches live on a node (applied and not rolled
-  back, since boot or restored from its store) plus the releases the node's image *declares*. A
-  release folded into a new image without the declaration is never "applied", and a later
-  `--requires` on it is refused forever. Declare it in the image's config:
+  back, since boot or restored from its store) plus the releases the node's image *contains*: those
+  it declares, and those it recognised by comparing its code with a peer that runs them hot. Once
+  no peer does, there is nothing to compare with, so a release folded into a new image without the
+  declaration may never be "applied", and a later `--requires` on it is refused. Declare it in the
+  image's config:
 
   ```elixir
   # this image was built from a tree that includes r1 and r2
   config :hotcode, releases: ["r1", "r2"]
   ```
 
-  `Hotcode.Loader.status/0` reports it as `releases`. The node takes the list on trust, so list
+  `Hotcode.Loader.status/0` reports both as `releases`. The node takes the list on trust, so list
   only what the image contains.
 * **Names, not contents.** They match the **name** of a release (the bundle version), which by
   default is the git short SHA, and two builds of one dirty commit share it. Build any release
@@ -245,13 +256,30 @@ pull takes the roll lock on its own node), while it is locked or in failure lock
 
 **What is pulled.** The node pulls the **signed envelopes** of the releases it lacks, in order,
 from the source's `store_dir`. A node without a `store_dir` keeps no envelope after a deploy and
-cannot be a source (`:no_stored_envelope`). Each envelope goes through the lagging node's own
+cannot be a source (`:no_stored_envelope`). If the source is in the middle of a roll, the node waits
+for the end: what it would take may be about to be undone. Each envelope goes through the lagging node's own
 `Hotcode.Loader.deploy_binary/2`, with every check an upload gets, so a node configured for two
 signatures refuses a one-signature envelope that its peer accepted.
 
-**The TTL is a hard limit.** An envelope expires (`mix hotcode.build --ttl-minutes`, 15 by
-default). A node that lags for longer cannot catch up from it: the deploy is refused as `:expired`,
-which is reported at once and not retried. Such a node needs a new signed envelope or a new image.
+**After the deadline.** An envelope expires (`mix hotcode.build --ttl-minutes`, 15 by default),
+which limits how long a signed patch can be deployed. A node may still catch up after that, with a
+patch that the source runs at that moment: the source's loader must name that exact statement
+(version and `seq`) among its live patches. A patch that was rolled back there is not taken. With
+`convergence: [expired: :refuse]` the deadline holds for catching up too: the pull is refused as
+`:expired`, at once and not retried, and a node that starts later than that needs a new envelope or a
+new image. A release spreading by its signed policy (`mode: :spread`) always keeps to its deadline.
+
+**What the image already contains.** When a peer runs a patch this node does not list, the node
+compares the modules it touched with its own. If they are the same code, the image was built with it,
+and it counts as one of the node's `releases` (audit `:cluster_code_contained`). An image with newer
+code than the patch does not match, so it must declare what it contains.
+
+**A gap.** A node can be on the head release and lack an earlier one, if it was away for that roll
+and the next patch touched other modules. Rolls refuse to do that, but `--allow-uneven` or a deploy
+to single nodes can. Such a node is in `lineage().partial` and is not ready. It does not catch up,
+because its replay counter is past the missing patch: after `after_ms` every node reports it once,
+with `[:hotcode, :cluster, :release_missing]` and the audit event `:cluster_release_missing`. Restart
+it without its `store_dir`, or roll the head back.
 
 **Bounded.** A node makes at most `attempts` pulls, `backoff_ms` apart and doubling each time. Then
 it stops and alerts with `[:hotcode, :cluster, :converge_failed]` and the audit event
@@ -265,7 +293,7 @@ moment later.
 
 ```elixir
 Hotcode.Cluster.Members.report().converge
-#=> %{state: :failed, attempts: 1, last_error: :expired, auto_rollback: nil}
+#=> %{state: :failed, attempts: 3, last_error: {:base_mismatch, ["Elixir.MyApp.Cart"]}, auto_rollback: nil}
 ```
 
 `state` is `:idle`, `:pulling`, `:done` (caught up by pulling), `:failed` (gave up until
@@ -413,8 +441,11 @@ All of these run on real nodes:
   store, and two operators at once.
 * `test/cluster_gaps_test.exs`: the limits above, such as a second roll refused, fifty gate callers
   sharing one refresh, and a frozen node kept as a target.
-* `test/cluster_converge_test.exs`: catching up from a peer's store, and refusing a tampered, an
-  under-signed and an expired envelope.
+* `test/cluster_converge_test.exs`: catching up from a peer's store, and refusing a tampered and an
+  under-signed envelope, and an expired one under `expired: :refuse`.
+* `test/cluster_catch_up_test.exs`: catching up after the deadline, an image that contains the
+  patch, nodes on different code, a coordinator that dies in the middle of a roll, and nodes that
+  join while a roll fails.
 * `test/cluster_autorollback_test.exs`: the deadman under client traffic, and one test per rail.
 * `test/e2e/cluster_e2e_test.exs`: two `mix run` nodes driven by the `mix hotcode.*` tasks over
   HTTP and distribution.
