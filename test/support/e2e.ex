@@ -131,8 +131,15 @@ defmodule Hotcode.E2E do
   end
 
   def stop_node(%{port: port, ports: ports}) do
-    with {:os_pid, pid} <- Port.info(port, :os_pid),
-         do: System.cmd("kill", [Integer.to_string(pid)])
+    started =
+      case Port.info(port, :os_pid) do
+        {:os_pid, pid} -> [Integer.to_string(pid)]
+        nil -> []
+      end
+
+    # looked up while the ports are still open: afterwards nothing leads to the VM
+    pids = Enum.uniq(started ++ Enum.flat_map(ports, &listeners/1))
+    for pid <- started, do: System.cmd("kill", [pid])
 
     Process.sleep(400)
 
@@ -150,20 +157,41 @@ defmodule Hotcode.E2E do
         wait_closed(p, 40)
       end
     end
-  end
 
-  defp kill_listeners(ports, kill_args) do
-    if lsof = System.find_executable("lsof") do
-      for p <- ports do
-        {pids, _} =
-          System.cmd(lsof, ["-nP", "-t", "-iTCP:#{p}", "-sTCP:LISTEN"], stderr_to_stdout: true)
-
-        for pid <- String.split(pids, "\n", trim: true),
-            do: System.cmd("kill", kill_args ++ [pid])
-      end
+    # a VM closes its ports before it exits, and keeps its node name until it has: a new node of
+    # that name started in between is refused ("seems to be in use by another Erlang node")
+    for pid <- pids, not exited?(pid, 75) do
+      System.cmd("kill", ["-9", pid], stderr_to_stdout: true)
+      exited?(pid, 25)
     end
 
     :ok
+  end
+
+  defp exited?(pid, tries) do
+    case System.cmd("kill", ["-0", pid], stderr_to_stdout: true) do
+      {_, 0} when tries > 0 ->
+        Process.sleep(200)
+        exited?(pid, tries - 1)
+
+      {_, status} ->
+        status != 0
+    end
+  end
+
+  defp kill_listeners(ports, kill_args) do
+    for p <- ports, pid <- listeners(p), do: System.cmd("kill", kill_args ++ [pid])
+    :ok
+  end
+
+  # the OS pids listening on `port`; none without `lsof`
+  defp listeners(port) do
+    if lsof = System.find_executable("lsof") do
+      {pids, _} = System.cmd(lsof, ["-nP", "-t", "-iTCP:#{port}", "-sTCP:LISTEN"])
+      String.split(pids, "\n", trim: true)
+    else
+      []
+    end
   end
 
   defp closed?(port, tries) do
